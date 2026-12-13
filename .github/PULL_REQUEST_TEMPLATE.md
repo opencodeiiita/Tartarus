@@ -1,5 +1,4 @@
 Issue: #<issue_number>
-Closes #<issue_number>
 
 ## What I changed
 <!-- 2-5 bullet points, in your own words -->
