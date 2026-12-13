@@ -1,0 +1,6 @@
+{
+  "technique": "png-chunk",
+  "tool": "pngcheck / exiftool / python struct",
+  "password": null,
+  "flag": "TARTARUS{k41z3n_png_chunk_st3g0_26}"
+}
