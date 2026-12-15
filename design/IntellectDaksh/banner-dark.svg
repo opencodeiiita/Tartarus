@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 320" width="1024" height="320">
+  <rect width="1024" height="320" rx="16" fill="#141312" stroke="#F5F0E6" stroke-opacity="0.18" stroke-width="3"/>
+  <g transform="translate(56, 52) scale(0.21)">
+    <circle cx="512" cy="512" r="460" fill="#141312" stroke="#F5F0E6" stroke-width="28"/>
+    <circle cx="512" cy="392" r="142" fill="#DC2626"/>
+    <path d="M 320 340 L 704 340 L 688 380 L 336 380 Z" fill="#F5F0E6"/>
+    <rect x="404" y="380" width="38" height="260" fill="#F5F0E6"/>
+    <rect x="582" y="380" width="38" height="260" fill="#F5F0E6"/>
+    <path d="M 164 624 Q 338 552 512 624 T 860 624 L 860 720 Q 512 880 164 720 Z" fill="#F5F0E6"/>
+  </g>
+  <text x="308" y="168" font-family="Georgia, serif" font-size="84" font-weight="700" fill="#F5F0E6" letter-spacing="10">TARTERUS</text>
+  <line x1="308" y1="190" x2="940" y2="190" stroke="#DC2626" stroke-width="3"/>
+  <text x="310" y="232" font-family="Georgia, serif" font-size="24" font-style="italic" fill="#A8A29E">Nothing stays hidden in the abyss.</text>
+</svg>

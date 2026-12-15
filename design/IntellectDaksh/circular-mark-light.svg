@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <circle cx="512" cy="512" r="476" fill="#F5F0E6" stroke="#141312" stroke-width="22"/>
+  <circle cx="512" cy="512" r="420" fill="none" stroke="#B91C1C" stroke-width="6" stroke-dasharray="20 12"/>
+  <!-- Crimson Abyss Sun / Eye -->
+  <circle cx="512" cy="392" r="142" fill="#B91C1C"/>
+  <!-- Ink Abyss Gate / Pillar -->
+  <path d="M 320 340 L 704 340 L 688 380 L 336 380 Z" fill="#141312"/>
+  <rect x="404" y="380" width="38" height="260" fill="#141312"/>
+  <rect x="582" y="380" width="38" height="260" fill="#141312"/>
+  <!-- Layered Ink Waves rising from the abyss -->
+  <path d="M 164 624 Q 338 552 512 624 T 860 624 L 860 720 Q 512 880 164 720 Z" fill="#141312"/>
+  <path d="M 210 680 Q 360 628 512 680 T 814 680" fill="none" stroke="#F5F0E6" stroke-width="14" stroke-linecap="round"/>
+  <!-- Falling Cherry Blossom Petals -->
+  <ellipse cx="326" cy="274" rx="18" ry="10" transform="rotate(-32 326 274)" fill="#B91C1C"/>
+  <ellipse cx="694" cy="296" rx="16" ry="9" transform="rotate(28 694 296)" fill="#B91C1C"/>
+  <ellipse cx="654" cy="520" rx="14" ry="8" transform="rotate(-18 654 520)" fill="#B91C1C"/>
+</svg>
