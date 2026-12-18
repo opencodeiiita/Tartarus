@@ -49,6 +49,6 @@ You can inspect individual RGB bit planes directly using the planned **Tartarus 
 
 ## Sources
 
-- [HackTricks – Stego Tricks](https://book.hacktricks.wiki/en/crypto-stego/stego-tricks.html)
-- [CTF101 – Steganography](https://ctf101.org/forensics/what-is-steganography/)
+- [HackTricks – Stego Tricks]([https://book.hacktricks.wiki/en/crypto-stego/stego-tricks.html](https://github.com/HackTricks-wiki/hacktricks/blob/master/src/stego/images/README.md))
+- [CTF101 – Steganography]([https://ctf101.org/forensics/what-is-steganography/](https://github.com/osirislab/ctf101/blob/main/docs/forensics/what-is-stegonagraphy.md))
 - [Wikipedia – Bit plane](https://en.wikipedia.org/wiki/Bit_plane) 
