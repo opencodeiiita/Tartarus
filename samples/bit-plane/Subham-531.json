@@ -1,0 +1,6 @@
+{
+  "technique": "bit-plane",
+  "tool": "python3-pillow",
+  "password": null,
+  "flag": "TARTARUS{blue_plane_secret_531}"
+}
