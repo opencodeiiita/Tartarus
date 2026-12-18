@@ -1,0 +1,6 @@
+{
+  "technique": "bit-plane",
+  "tool": "custom_python_extractor",
+  "password": null,
+  "flag": "TARTARUS{yug_bitplane_2026}"
+}
