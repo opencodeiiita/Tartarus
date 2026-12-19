@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tartarus – Components</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23A6283A'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#F7F3EB;--surface:#FFFCF7;--ink:#211C1C;--muted:#5E5456;--line:#D8CFC4;--accent:#A6283A;--on-accent:#FFFCF7;--danger:#7A1626;--sakura:#E8A7B2;--rose:#D8B5B5;--bubble-hi:#FFFFFF;--bubble-lo:#E8A7B2;
+--r-data:2px;--r-card:8px;--s1:8px;--s2:16px;--s3:24px;--s4:32px;--s6:48px;
+--serif:"Shippori Mincho","Hiragino Mincho ProN","Yu Mincho",serif;--sans:Inter,system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace}
+[data-theme=dark]{--bg:#171416;--surface:#282126;--ink:#F2EAE5;--muted:#B8A9AB;--line:#463A40;--accent:#E0707F;--on-accent:#171416;--danger:#8E2A3B;--sakura:#D69AA8;--rose:#6B4A55;--bubble-hi:#F2EAE5;--bubble-lo:#D69AA8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.6 var(--sans);transition:background .3s,color .3s}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.wrap{max-width:1100px;margin:0 auto;padding:0 var(--s3)}
+header{display:flex;justify-content:space-between;align-items:center;padding:var(--s3) 0;gap:var(--s2);flex-wrap:wrap}
+h1{font:700 40px/1.15 var(--serif);margin:0}
+h2{font:700 24px/1.25 var(--serif);margin:0 0 var(--s1)}
+section{padding:var(--s4) 0;border-top:1px solid var(--line)}
+.sub{color:var(--muted);margin:0 0 var(--s3);max-width:62ch}
+.row{display:flex;gap:var(--s2);flex-wrap:wrap;align-items:center}
+.cap{font-size:14px;color:var(--muted)}
+button{font-family:var(--sans)}
+.btn{font:600 16px var(--sans);border-radius:var(--r-card);padding:0 var(--s3);min-height:48px;cursor:pointer;border:2px solid transparent;transition:transform .15s,filter .15s,background .2s}
+.btn:hover:not(:disabled){transform:translateY(-1px)}.btn:active:not(:disabled){transform:translateY(1px)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.primary{background:var(--accent);color:var(--on-accent)}.primary:hover:not(:disabled){filter:brightness(1.1)}
+.secondary{background:transparent;color:var(--accent);border-color:var(--accent)}.secondary:hover:not(:disabled){background:color-mix(in srgb,var(--sakura) 25%,transparent)}
+.tertiary{background:transparent;color:var(--ink);text-decoration:underline;text-underline-offset:4px;padding:0 var(--s2)}
+.destructive{background:var(--danger);color:#FFFCF7}.destructive:hover:not(:disabled){filter:brightness(1.15)}
+.field{display:flex;flex-direction:column;gap:4px;font-size:14px;font-weight:500;flex:1 1 220px}
+.field input{font:400 16px var(--sans);padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-data);background:var(--surface);color:var(--ink);min-height:48px}
+.field input:hover{border-color:var(--rose)}
+.field input:disabled{opacity:.5;background:var(--bg);cursor:not-allowed}
+.field input.bad{border:2px solid var(--accent)}
+.err{color:var(--accent);font-weight:400;display:flex;gap:6px;align-items:center}
+.mini-drop{flex:1 1 220px;border:2px dashed var(--rose);border-radius:var(--r-card);background:var(--surface);padding:var(--s2);text-align:center;cursor:pointer;font-size:14px;transition:border-color .2s,background .2s}
+.mini-drop:hover,.mini-drop:focus-within{border-color:var(--accent);border-style:solid}
+.mini-drop input{position:absolute;opacity:0;width:1px;height:1px}
+/* stamps and pills */
+.stamp{display:inline-flex;align-items:center;gap:6px;border:2px solid var(--accent);color:var(--accent);background:var(--surface);border-radius:var(--r-data);padding:2px 10px;font:700 16px/1.4 var(--serif);outline:1px solid var(--accent);outline-offset:2px;transform:rotate(-3deg)}
+.stamp svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round}
+.stamp.nothing{border-color:var(--muted);color:var(--muted);outline-color:var(--muted);border-style:dashed}
+.stamp.error{background:var(--accent);color:var(--on-accent)}
+.stamp.timeout{border-style:double;border-width:4px}
+.stamp.pop{animation:press .45s cubic-bezier(.2,1.6,.4,1)}
+@keyframes press{from{transform:rotate(-3deg) scale(2);opacity:0}}
+.pill{border:1px solid var(--rose);border-radius:999px;padding:2px 14px;font-size:14px;background:var(--surface)}
+.pill code{font:400 13px var(--mono)}
+/* tool cards */
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:var(--s2)}
+.tool{background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--line);border-radius:var(--r-card);padding:var(--s2) var(--s3);display:flex;flex-direction:column;gap:var(--s1);transition:border-color .3s}
+.tool header{padding:0;align-items:flex-start}
+.tool h3{font:700 18px var(--serif);margin:0}
+.tool p{margin:0;font-size:14px;color:var(--muted)}
+.tool[data-s=running]{border-left-color:var(--sakura)}.tool[data-s=found]{border-left-color:var(--accent)}
+.tool[data-s=error]{border-left-color:var(--accent);border-left-style:double}.tool[data-s=timeout]{border-left-style:dotted;border-left-color:var(--accent)}
+.tool[data-s=nothing]{border-left-style:dashed}
+.ring{width:28px;height:28px;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:4;stroke-linecap:round}
+.ring .t{stroke:var(--line)}.ring .p{stroke:var(--accent);stroke-dasharray:70;stroke-dashoffset:50;animation:spin 1.6s ease-in-out infinite}
+@keyframes spin{50%{stroke-dashoffset:15}}
+.more{background:none;border:0;color:var(--accent);font:600 14px var(--sans);cursor:pointer;padding:8px 0;text-align:left;min-height:44px}
+.detail{font:400 13px var(--mono);background:var(--bg);border-radius:var(--r-data);padding:var(--s1) var(--s2);display:none;overflow-x:auto;white-space:nowrap}
+.detail.on{display:block}
+.skel{height:12px;border-radius:var(--r-data);background:linear-gradient(90deg,var(--line),var(--bg),var(--line));background-size:200% 100%;animation:sh 1.4s linear infinite}
+@keyframes sh{to{background-position:-200% 0}}
+/* tabs */
+.tabs{position:relative;display:inline-flex;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);padding:4px}
+.tabs .pane{position:absolute;top:4px;bottom:4px;left:0;background:color-mix(in srgb,var(--sakura) 35%,var(--surface));border-bottom:3px solid var(--accent);border-radius:4px;transition:transform .3s cubic-bezier(.3,.8,.3,1),width .3s}
+.tabs button{position:relative;z-index:1;background:none;border:0;padding:0 var(--s3);min-height:44px;font:500 16px var(--sans);color:var(--muted);cursor:pointer}
+.tabs button[aria-selected=true]{color:var(--ink);font-weight:600}
+/* toasts */
+.toasts{position:fixed;right:24px;bottom:24px;display:flex;flex-direction:column;gap:8px;z-index:9;max-width:calc(100vw - 48px)}
+.toast{display:flex;gap:12px;align-items:center;background:var(--ink);color:var(--bg);border-left:6px solid var(--accent);border-radius:var(--r-card);padding:12px 16px;animation:in .3s}
+@keyframes in{from{opacity:0;transform:translateX(24px)}}
+.toast.ok{border-left-color:#5BA37A}.toast.info{border-left-color:var(--sakura)}
+.bubbles{display:flex;gap:6px;align-items:center}
+.bubbles u{border-radius:50%;background:radial-gradient(circle at 35% 30%,var(--bubble-hi),var(--bubble-lo))}
+.theme{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;padding:8px 16px;font:500 14px var(--sans);cursor:pointer;min-height:44px}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <div><h1>Components</h1><p class="cap">Tartarus Sakura Noir v0.1. Tool names and values are illustrative, not analysis output.</p></div>
+ <button class="theme" id="theme" aria-pressed="false">Night mode</button>
+</header>
+
+<section><h2>Buttons</h2><p class="sub">Primary for the one main action per screen. Destructive is a darker red and always names what it deletes.</p>
+<div class="row"><button class="btn primary">Start analysis</button><button class="btn secondary">Download report</button><button class="btn tertiary">Cancel</button><button class="btn destructive">Delete result</button></div>
+<p class="cap">Disabled</p>
+<div class="row"><button class="btn primary" disabled>Start analysis</button><button class="btn secondary" disabled>Download report</button><button class="btn tertiary" disabled>Cancel</button><button class="btn destructive" disabled>Delete result</button></div></section>
+
+<section><h2>Tool cards</h2><p class="sub">Five states. Each state differs by stamp text, icon and border style as well as colour. Use the replay button below to watch the first card move from running to found.</p>
+<div class="cards" id="cards">
+ <article class="tool" data-s="running" id="demo"><header><h3>Metadata</h3><span id="demo-state"></span></header><p id="demo-text"></p><div class="skel" style="width:70%"></div><div class="skel" style="width:45%"></div></article>
+ <article class="tool" data-s="found"><header><h3>Embedded files</h3><span class="stamp"><svg viewBox="0 0 16 16"><path d="M3 8.5l3.5 3.5L13 4"/></svg>Found</span></header><p>1 ZIP archive after the image data, 2.4 KB.</p><button class="more" aria-expanded="false">Show details</button><div class="detail">offset 0x1F3A0  50 4B 03 04  PK..</div></article>
+ <article class="tool" data-s="nothing"><header><h3>Bit planes</h3><span class="stamp nothing"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/></svg>Nothing</span></header><p>No pattern found in planes 0 to 7.</p></article>
+ <article class="tool" data-s="error"><header><h3>Strings</h3><span class="stamp error"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>Error</span></header><p>The tool stopped unexpectedly. Your other results are not affected.</p><div><button class="btn secondary" style="min-height:40px">Run again</button></div></article>
+ <article class="tool" data-s="timeout"><header><h3>Colour channels</h3><span class="stamp timeout"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5l2 1.5"/></svg>Timeout</span></header><p>Stopped after 60 seconds. Large images can take longer.</p><div><button class="btn secondary" style="min-height:40px">Run again</button></div></article>
+</div>
+<div class="row" style="margin-top:var(--s2)"><button class="btn secondary" id="replay">Replay running to found</button>
+<svg class="ring" viewBox="0 0 28 28" aria-label="Progress 62 percent" role="img"><circle class="t" cx="14" cy="14" r="11"/><circle class="p" cx="14" cy="14" r="11" style="animation:none;stroke-dasharray:69;stroke-dashoffset:26"/></svg><span class="cap">Circular progress, 62%</span></div></section>
+
+<section><h2>Badges</h2><p class="sub">Stamps report a tool result. Pills carry metadata. Hashes use the mono face and shorten in the middle.</p>
+<div class="row"><span class="stamp"><svg viewBox="0 0 16 16"><path d="M3 8.5l3.5 3.5L13 4"/></svg>Found</span><span class="stamp nothing">Nothing</span><span class="stamp error">Error</span><span class="stamp timeout">Timeout</span></div>
+<div class="row" style="margin-top:var(--s2)"><span class="pill">PNG</span><span class="pill">1.2 MB</span><span class="pill">1920 x 1080</span><span class="pill"><code>sha-256 9f2c41…e07a</code></span></div></section>
+
+<section><h2>Inputs</h2><p class="sub">Errors say what is wrong and how to fix it.</p>
+<div class="row" style="align-items:flex-start">
+ <label class="field">Password (optional)<input type="password" placeholder="Only if the image needs one"></label>
+ <label class="field">Password, focused<input type="password" value="secret" style="outline:3px solid var(--accent);outline-offset:3px"></label>
+ <label class="field">Image link<input class="bad" value="example" aria-invalid="true"><span class="err">Enter a full link that starts with https://</span></label>
+ <label class="field">Disabled<input disabled value="Analysis running"></label>
+ <label class="mini-drop"><input type="file" accept="image/*" id="minif"><b id="minit">Choose an image</b><br><span class="cap">or drop it here</span></label>
+</div></section>
+
+<section><h2>Tabs</h2><p class="sub">A paper panel slides behind the active tab. Arrow keys move between tabs.</p>
+<div class="tabs" role="tablist" id="tabs"><span class="pane" aria-hidden="true"></span><button role="tab" aria-selected="true">Results</button><button role="tab" aria-selected="false" tabindex="-1">Bit planes</button><button role="tab" aria-selected="false" tabindex="-1">Hex view</button></div></section>
+
+<section><h2>Toasts</h2><p class="sub">Short, specific, and they disappear after four seconds.</p>
+<div class="row"><button class="btn secondary" data-t="ok|Report downloaded.">Success</button><button class="btn secondary" data-t="info|Copied 16 bytes.">Info</button><button class="btn secondary" data-t="err|Upload failed. The file is larger than 10 MB.">Error</button></div></section>
+
+<section><h2>Still to design</h2><p class="sub">Modal dialog, empty state and results table. They arrive with the screens that need them.</p></section>
+</div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script>
+const $=s=>document.querySelector(s),root=document.documentElement;
+try{const s=localStorage.getItem('tartarus-theme');if(s)root.dataset.theme=s}catch(e){}
+const sync=()=>{const d=root.dataset.theme==='dark';$('#theme').textContent=d?'Day mode':'Night mode';$('#theme').setAttribute('aria-pressed',d)};
+$('#theme').onclick=()=>{root.dataset.theme=root.dataset.theme==='dark'?'light':'dark';try{localStorage.setItem('tartarus-theme',root.dataset.theme)}catch(e){}sync();place()};sync();
+/* toasts */
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{const[k,m]=b.dataset.t.split('|'),t=document.createElement('div');t.className='toast '+(k==='err'?'':k);t.textContent=m;$('#toasts').appendChild(t);setTimeout(()=>t.remove(),4000)});
+/* tool cards */
+document.querySelectorAll('.more').forEach(b=>b.onclick=()=>{const d=b.nextElementSibling,o=d.classList.toggle('on');b.setAttribute('aria-expanded',o);b.textContent=o?'Hide details':'Show details'});
+const ringSvg='<svg class="ring" viewBox="0 0 28 28" aria-hidden="true"><circle class="t" cx="14" cy="14" r="11"/><circle class="p" cx="14" cy="14" r="11"/></svg>';
+const foundStamp='<span class="stamp pop"><svg viewBox="0 0 16 16"><path d="M3 8.5l3.5 3.5L13 4"/></svg>Found</span>';
+function run(){const c=$('#demo');c.dataset.s='running';$('#demo-state').innerHTML=ringSvg+' <span class="cap">Running</span>';$('#demo-text').textContent='Reading the file header and metadata.';c.querySelectorAll('.skel').forEach(s=>s.style.display='block');
+ setTimeout(()=>{c.dataset.s='found';$('#demo-state').innerHTML=foundStamp;$('#demo-text').textContent='12 fields found, including a comment containing TARTARUS{example}.';c.querySelectorAll('.skel').forEach(s=>s.style.display='none')},2200)}
+$('#replay').onclick=run;run();
+/* tabs */
+const tabs=[...document.querySelectorAll('#tabs [role=tab]')],pane=$('#tabs .pane');
+function place(){const a=tabs.find(t=>t.getAttribute('aria-selected')==='true');pane.style.width=a.offsetWidth+'px';pane.style.transform='translateX('+a.offsetLeft+'px)'}
+function sel(t){tabs.forEach(x=>{x.setAttribute('aria-selected',x===t);x.tabIndex=x===t?0:-1});t.focus();place()}
+tabs.forEach((t,i)=>{t.onclick=()=>sel(t);t.onkeydown=e=>{if(e.key==='ArrowRight')sel(tabs[(i+1)%tabs.length]);if(e.key==='ArrowLeft')sel(tabs[(i+tabs.length-1)%tabs.length])}});
+document.fonts.ready.then(place);window.onresize=place;place();
+$('#minif').onchange=e=>{const f=e.target.files[0];if(f)$('#minit').textContent=f.name};
+</script>
+</body>
+</html>

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tartarus</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23A6283A'/%3E%3Cpath d='M16 6c3 3 4 6 0 10-4-4-3-7 0-10zm0 20c-3-3-4-6 0-10 4 4 3 7 0 10zM6 16c3-3 6-4 10 0-4 4-7 3-10 0zm20 0c-3 3-6 4-10 0 4-4 7-3 10 0z' fill='%23FFFCF7'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#F7F3EB;--surface:#FFFCF7;--ink:#211C1C;--muted:#5E5456;--line:#D8CFC4;--accent:#A6283A;--on-accent:#FFFCF7;--danger:#7A1626;--sakura:#E8A7B2;--rose:#D8B5B5;--hi:#fff;--lo:#E8A7B2;
+--r-data:2px;--r-card:8px;--s1:8px;--s2:16px;--s3:24px;--s4:32px;--s6:48px;--s8:64px;
+--serif:"Shippori Mincho","Hiragino Mincho ProN","Yu Mincho",serif;--sans:Inter,system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace}
+[data-theme=dark]{--bg:#171416;--surface:#282126;--ink:#F2EAE5;--muted:#B8A9AB;--line:#463A40;--accent:#E0707F;--on-accent:#171416;--danger:#8E2A3B;--sakura:#D69AA8;--rose:#6B4A55;--hi:#F2EAE5;--lo:#D69AA8}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.6 var(--sans);transition:background .3s,color .3s}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}[tabindex="-1"]:focus{outline:none}
+.wrap{max-width:1200px;margin:0 auto;padding:0 var(--s3)}
+.top{display:flex;align-items:center;justify-content:space-between;padding:var(--s3) 0;gap:var(--s2)}
+.mark{font:700 28px/1 var(--serif);display:flex;align-items:center;gap:12px;color:var(--ink);text-decoration:none}
+.mark i{width:32px;height:32px;border-radius:50%;background:var(--accent);display:grid;place-items:center}.mark svg{width:20px;height:20px;fill:var(--on-accent)}
+nav{display:flex;align-items:center;gap:var(--s3)}nav a{color:var(--muted);text-decoration:none;font-weight:500;padding:8px 0;border-bottom:3px solid transparent}nav a:hover{color:var(--accent)}nav a[aria-current=page]{color:var(--ink);border-color:var(--accent)}
+.theme{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;padding:8px 16px;font:500 14px var(--sans);cursor:pointer;min-height:44px}.theme:hover{border-color:var(--accent)}
+h1{font:700 clamp(34px,4.6vw,60px)/1.15 var(--serif);margin:0 0 var(--s2)}h2{font:700 24px/1.25 var(--serif);margin:0 0 var(--s1)}h3{font:700 18px var(--serif);margin:0}
+.lede{color:var(--muted);max-width:56ch;font-size:18px;margin:0 0 var(--s4)}.cap{font-size:14px;color:var(--muted)}code,.mono{font:400 13px var(--mono)}
+[data-v]{padding:var(--s4) 0 var(--s8);animation:fade .3s}@keyframes fade{from{opacity:0;transform:translateY(8px)}}
+.two{display:grid;grid-template-columns:1.1fr .9fr;gap:var(--s8);align-items:center}
+.btn{font:600 16px var(--sans);border-radius:var(--r-card);padding:0 var(--s3);min-height:48px;cursor:pointer;border:2px solid transparent;transition:transform .15s,filter .15s,background .2s;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+.btn:hover:not(:disabled){transform:translateY(-1px)}.btn:active:not(:disabled){transform:translateY(1px)}.btn:disabled{opacity:.45;cursor:not-allowed}
+.primary{background:var(--accent);color:var(--on-accent)}.secondary{background:transparent;color:var(--accent);border-color:var(--accent)}.tertiary{background:none;color:var(--ink);text-decoration:underline;text-underline-offset:4px}.destructive{background:var(--danger);color:#FFFCF7}
+.row{display:flex;gap:var(--s2);flex-wrap:wrap;align-items:center}
+.field{display:flex;flex-direction:column;gap:4px;font-size:14px;font-weight:500;flex:1 1 200px}.field input{font:400 16px var(--sans);padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-data);background:var(--surface);color:var(--ink);min-height:48px}
+.drop{display:block;border:2px dashed var(--rose);background:var(--surface);border-radius:var(--r-card);padding:var(--s4);text-align:center;cursor:pointer;transition:.2s;margin-bottom:var(--s2)}
+.drop:hover,.drop.over,.drop:focus-within{border-color:var(--accent);border-style:solid}.drop.over{background:color-mix(in srgb,var(--sakura) 22%,var(--surface));transform:scale(1.01)}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}.drop b{font:700 20px var(--serif);display:block}.drop span{color:var(--muted);font-size:14px}
+.dots{display:flex;justify-content:center;gap:6px;margin-bottom:var(--s2)}.dots u{width:14px;height:14px;border-radius:50%;background:radial-gradient(circle at 35% 30%,var(--hi),var(--lo));animation:bob 3s ease-in-out infinite}.dots u:nth-child(2){width:20px;height:20px;animation-delay:.4s}.dots u:nth-child(3){animation-delay:.8s}@keyframes bob{50%{transform:translateY(-5px)}}
+.sheet{position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);padding:var(--s3)}
+.grid{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
+.bub{aspect-ratio:1;border-radius:50%;border:0;padding:0;cursor:pointer;background:radial-gradient(circle at 34% 28%,var(--hi) 0,var(--lo) 55%,var(--rose) 100%);box-shadow:inset -2px -3px 5px rgba(0,0,0,.14),0 2px 3px rgba(0,0,0,.12);transition:.15s}.bub:hover{transform:scale(1.08)}
+.bub[aria-pressed=false]{background:var(--bg);box-shadow:inset 2px 3px 5px rgba(0,0,0,.2);transform:scale(.88)}
+.stamp{display:inline-flex;align-items:center;gap:6px;border:2px solid var(--accent);color:var(--accent);background:var(--surface);border-radius:var(--r-data);padding:2px 10px;font:700 16px/1.4 var(--serif);outline:1px solid var(--accent);outline-offset:2px;transform:rotate(-3deg);white-space:nowrap}
+.stamp svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round}.stamp.nothing{border-color:var(--muted);color:var(--muted);outline-color:var(--muted);border-style:dashed}.stamp.error{background:var(--accent);color:var(--on-accent)}.stamp.timeout{border-style:double;border-width:4px}.stamp.pop{animation:press .45s cubic-bezier(.2,1.6,.4,1)}@keyframes press{from{transform:rotate(-3deg) scale(2);opacity:0}}
+.pill{border:1px solid var(--rose);border-radius:999px;padding:2px 14px;font-size:14px;background:var(--surface);display:inline-block}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:var(--s2)}
+.tool{background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:var(--r-card);padding:var(--s2) var(--s3);display:flex;flex-direction:column;gap:var(--s1)}
+.tool[data-s=running]{border-left-color:var(--sakura)}.tool[data-s=nothing]{border-left:4px dashed var(--muted)}.tool[data-s=error]{border-left-style:double}.tool[data-s=timeout]{border-left-style:dotted}
+.tool .h{display:flex;justify-content:space-between;gap:var(--s1);align-items:flex-start}.tool p{margin:0;font-size:14px;color:var(--muted)}
+.more{background:none;border:0;color:var(--accent);font:600 14px var(--sans);cursor:pointer;padding:8px 0;text-align:left;min-height:44px}.detail{font:400 13px var(--mono);background:var(--bg);padding:var(--s1) var(--s2);display:none;overflow-x:auto;white-space:nowrap}.detail.on{display:block}
+.tabs{position:relative;display:inline-flex;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);padding:4px;max-width:100%;overflow-x:auto}
+.tabs .pane{position:absolute;top:4px;bottom:4px;left:0;background:color-mix(in srgb,var(--sakura) 35%,var(--surface));border-bottom:3px solid var(--accent);border-radius:4px;transition:transform .3s cubic-bezier(.3,.8,.3,1),width .3s}
+.tabs button{position:relative;z-index:1;background:none;border:0;padding:0 var(--s3);min-height:44px;font:500 16px var(--sans);color:var(--muted);cursor:pointer;white-space:nowrap}.tabs button[aria-selected=true]{color:var(--ink);font-weight:600}
+.panel{margin-top:var(--s3)}
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:var(--r-data);background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:560px}th,td{text-align:left;padding:12px 16px;border-bottom:1px solid var(--line);font-size:15px}th{font-weight:600;background:var(--bg)}
+.hex{font:400 14px/1.9 var(--mono);min-width:640px;padding:var(--s2)}.hex .o{color:var(--muted);margin-right:16px}.hex button{font:inherit;color:var(--ink);background:none;border:0;padding:0 3px;border-radius:2px;cursor:pointer}.hex button:hover{background:color-mix(in srgb,var(--sakura) 40%,transparent)}.hex button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}.hex .a{margin-left:16px;color:var(--muted)}
+.enso{width:240px;height:240px;margin:0 auto var(--s3);display:block}.enso circle{fill:none;stroke:var(--accent);stroke-linecap:round;transform:rotate(-100deg);transform-origin:center;transition:stroke-dashoffset 1s ease}
+.stack{display:flex;flex-direction:column;gap:var(--s1)}.item{display:flex;align-items:center;gap:var(--s2);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);padding:var(--s2) var(--s3);flex-wrap:wrap}.item .grow{flex:1 1 180px}
+.center{text-align:center;max-width:520px;margin:var(--s6) auto;display:flex;flex-direction:column;align-items:center;gap:var(--s2)}.big{font:700 96px/1 var(--serif);color:var(--accent);border:4px solid var(--accent);outline:2px solid var(--accent);outline-offset:4px;border-radius:var(--r-data);padding:0 var(--s3);transform:rotate(-4deg)}
+.wiki{display:grid;grid-template-columns:220px 1fr;gap:var(--s6)}.wiki aside a{display:block;color:var(--muted);text-decoration:none;padding:6px 0}.wiki aside a:hover{color:var(--accent)}.wiki article{max-width:68ch;font-size:17px;line-height:1.75}.wiki article p{margin:0 0 var(--s2)}
+dialog{border:1px solid var(--line);border-radius:var(--r-card);background:var(--surface);color:var(--ink);padding:var(--s4);max-width:420px}dialog::backdrop{background:rgba(23,20,22,.55)}
+.toasts{position:fixed;right:24px;bottom:24px;display:flex;flex-direction:column;gap:8px;z-index:9;max-width:calc(100vw - 48px)}.toast{background:var(--ink);color:var(--bg);border-left:6px solid var(--sakura);border-radius:var(--r-card);padding:12px 16px;animation:in .3s}@keyframes in{from{opacity:0;transform:translateX(24px)}}
+.petal{position:fixed;top:-20px;width:12px;height:16px;border-radius:80% 0 80% 0;background:var(--sakura);opacity:.7;pointer-events:none;animation:fall 14s linear infinite}@keyframes fall{to{transform:translate(80px,110vh) rotate(360deg)}}
+footer{border-top:1px solid var(--line);padding:var(--s6) 0;color:var(--muted);font-size:14px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Cpath d='M0 20a20 20 0 0 1 40 0M10 20a10 10 0 0 1 20 0' fill='none' stroke='%23D8B5B5' stroke-opacity='.45'/%3E%3C/svg%3E") bottom/40px 20px repeat-x}
+.skip{position:absolute;left:-999px}.skip:focus{left:8px;top:8px;background:var(--surface);padding:8px;z-index:20}
+@media(max-width:820px){.two{grid-template-columns:1fr;gap:var(--s6)}.wiki{grid-template-columns:1fr;gap:var(--s2)}.wiki aside{display:none}
+ nav{position:fixed;left:0;right:0;bottom:0;background:var(--surface);border-top:1px solid var(--line);justify-content:space-around;gap:0;z-index:10;padding:0 8px}nav a{padding:14px 8px;font-size:14px;border-bottom:0;border-top:3px solid transparent;min-height:48px}nav a[aria-current=page]{border-top-color:var(--accent)}
+ body{padding-bottom:64px}.toasts{bottom:80px}.btn.full{width:100%}.grid{gap:4px}.big{font-size:72px}.enso{width:200px;height:200px}.item{padding:var(--s2)}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.petal{display:none}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="petal" style="left:12%"></div><div class="petal" style="left:55%;animation-delay:6s"></div>
+<div class="wrap">
+<div class="top">
+ <a class="mark" href="#/"><i><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 6c3 3 4 6 0 10-4-4-3-7 0-10zm0 20c-3-3-4-6 0-10 4 4 3 7 0 10zM6 16c3-3 6-4 10 0-4 4-7 3-10 0zm20 0c-3 3-6 4-10 0 4-4 7-3 10 0z"/></svg></i>Tartarus</a>
+ <nav aria-label="Main"><a href="#/">Upload</a><a href="#/history">History</a><a href="#/wiki">Wiki</a><a href="#/cheatsheet">Cheatsheet</a></nav>
+ <button class="theme" id="theme" aria-pressed="false">Night mode</button>
+</div>
+<main id="main">
+
+<div data-v="landing" hidden><div class="two"><div>
+ <h1 tabindex="-1">Find what the image is hiding.</h1>
+ <p class="lede">Upload a CTF image. Tartarus checks its metadata and pixel data, and shows each finding as soon as its tool finishes.</p>
+ <label class="drop" id="drop"><div class="dots" aria-hidden="true"><u></u><u></u><u></u></div><input type="file" id="file" accept="image/*"><b id="dt">Drop an image here</b><span id="ds">or choose a file. PNG, JPEG, BMP and GIF.</span></label>
+ <div class="row"><label class="field">Password (optional)<input type="password" autocomplete="off" placeholder="Only if the image needs one"></label><button class="btn primary full" id="go" disabled style="align-self:flex-end">Start analysis</button></div>
+ <p class="cap">Uploads and results are deleted after 24 hours. <a href="#/analysis" style="color:var(--accent)">Try a sample image</a></p></div>
+ <aside class="sheet" aria-label="Illustrative bit-plane sample"><div class="grid" id="g0"></div><p class="cap" style="margin:var(--s2) 0 0">Press a bubble to flip a bit. Illustrative data, not analysis output.</p></aside></div></div>
+
+<div data-v="analysis" hidden style="text-align:center"><h1 tabindex="-1">Analysing challenge-01.png</h1><p class="lede" style="margin-inline:auto" id="astat">Starting tools.</p>
+ <svg class="enso" viewBox="0 0 240 240" role="img" aria-label="Analysis progress"><circle cx="120" cy="120" r="96" style="stroke-width:3;opacity:.2"/><circle id="e1" cx="120" cy="120" r="96" style="stroke-width:14;stroke-dasharray:600;stroke-dashoffset:600"/><circle id="e2" cx="120" cy="120" r="92" style="stroke-width:5;stroke-dasharray:600;stroke-dashoffset:600;opacity:.6"/></svg>
+ <div class="cards" id="alist" style="text-align:left;max-width:760px;margin:0 auto var(--s3);grid-template-columns:1fr"></div>
+ <div class="row" style="justify-content:center"><a class="btn tertiary" href="#/">Cancel</a><a class="btn primary" id="aview" href="#/results" hidden>View results</a></div></div>
+
+<div data-v="results" hidden><div class="row" style="justify-content:space-between"><div><h1 tabindex="-1" style="font-size:40px">challenge-01.png</h1><div class="row"><span class="pill">PNG</span><span class="pill">1.2 MB</span><span class="pill">1920 x 1080</span><button class="pill" id="hash" style="cursor:pointer"><code>sha-256 9f2c41…e07a</code> Copy</button></div></div><span class="cap">Expires in 23 hours</span></div>
+ <div class="panel"><div class="tabs" role="tablist" id="rt"><span class="pane" aria-hidden="true"></span><button role="tab" aria-selected="true" data-p="p1">Findings</button><button role="tab" aria-selected="false" data-p="p2" tabindex="-1">Bit planes</button><button role="tab" aria-selected="false" data-p="p3" tabindex="-1">Hex view</button><button role="tab" aria-selected="false" data-p="p4" tabindex="-1">Downloads</button></div></div>
+ <div class="panel" id="p1"><div class="cards" id="rlist"></div><h2 style="margin-top:var(--s4)">Entropy</h2><p class="cap">Higher bars mean denser, more random data. Illustrative.</p><svg id="ent" viewBox="0 0 320 60" width="100%" style="max-width:640px" role="img" aria-label="Entropy by file section"></svg></div>
+ <div class="panel" id="p2" hidden><div class="row" id="planes" style="margin-bottom:var(--s2)"></div><div class="sheet" style="max-width:480px"><div class="grid" id="g1"></div></div><p class="cap" id="pcap"></p></div>
+ <div class="panel" id="p3" hidden><div class="row" style="margin-bottom:var(--s1)"><button class="btn secondary" id="copyhex" disabled style="min-height:44px">Copy selected bytes</button><span class="cap" id="hsel">Select bytes to copy them. Illustrative data.</span></div><div class="scroll"><div class="hex" id="hex"></div></div></div>
+ <div class="panel" id="p4" hidden><div class="stack" style="max-width:560px"><div class="item"><div class="grow"><b>Full report</b><div class="cap">All tool results, JSON, 4 KB</div></div><button class="btn secondary" data-toast="Report downloaded.">Download</button></div><div class="item"><div class="grow"><b>Extracted ZIP archive</b><div class="cap">Found after the image data, 2.4 KB</div></div><button class="btn secondary" data-toast="Archive downloaded.">Download</button></div></div></div></div>
+
+<div data-v="history" hidden><h1 tabindex="-1" style="font-size:40px">History</h1><p class="lede">Results stay for 24 hours, then they are deleted.</p><div class="stack" id="hlist"></div>
+ <div class="center" id="hempty" hidden><div class="dots" aria-hidden="true"><u></u><u></u><u></u></div><h2>No results yet</h2><p class="cap">Upload an image and its results will appear here.</p><a class="btn primary" href="#/">Upload an image</a></div></div>
+
+<div data-v="wiki" hidden><div class="wiki"><aside aria-label="Wiki articles"><b>Image formats</b><a href="#/wiki">How LSB hiding works</a><a href="#/wiki">PNG chunks</a><a href="#/wiki">Appended data</a></aside><article><h1 tabindex="-1" style="font-size:40px">How LSB hiding works</h1><p class="cap">Wiki, image steganography</p>
+ <p>Each colour channel of a pixel is stored as a number from 0 to 255. The least significant bit is the last binary digit of that number, so changing it moves the value by at most 1. The eye cannot see that difference.</p>
+ <p>A hidden message is written into those last bits, one bit per channel, pixel after pixel. The image looks unchanged, but the bits carry text or a file.</p>
+ <h2>How to spot it</h2><p>Open the bit planes and compare plane 0 with plane 7. Plane 7 should look like a faint copy of the picture. If plane 0 shows stripes, blocks or clean structure instead of noise, a message may be hidden there.</p>
+ <h2>What to try next</h2><p>Look at each colour channel separately, then read the bits in rows. If the result starts with a known file signature, extract it. See the cheatsheet for signatures.</p></article></div></div>
+
+<div data-v="cheatsheet" hidden><h1 tabindex="-1" style="font-size:40px">Cheatsheet</h1><p class="lede">File signatures to look for in the hex view.</p>
+ <div class="scroll"><table><thead><tr><th>Format</th><th>Starts with (hex)</th><th>Ends with (hex)</th></tr></thead><tbody>
+ <tr><td>PNG</td><td class="mono">89 50 4E 47 0D 0A 1A 0A</td><td class="mono">49 45 4E 44 AE 42 60 82</td></tr>
+ <tr><td>JPEG</td><td class="mono">FF D8 FF</td><td class="mono">FF D9</td></tr>
+ <tr><td>GIF</td><td class="mono">47 49 46 38</td><td class="mono">3B</td></tr>
+ <tr><td>ZIP</td><td class="mono">50 4B 03 04</td><td class="mono">varies</td></tr>
+ <tr><td>PDF</td><td class="mono">25 50 44 46</td><td class="mono">25 25 45 4F 46</td></tr>
+ <tr><td>RAR</td><td class="mono">52 61 72 21</td><td class="mono">varies</td></tr></tbody></table></div>
+ <p class="cap" style="margin-top:var(--s2)">Data after a file's end marker is a common place to hide an archive.</p></div>
+
+<div data-v="404" hidden><div class="center"><div class="big" aria-hidden="true">404</div><h1 tabindex="-1" style="font-size:36px">That page isn't here</h1><p class="cap">The link may be old, or the result was deleted after 24 hours.</p><div class="row"><a class="btn primary" href="#/">Upload an image</a><a class="btn secondary" href="#/history">View history</a></div></div></div>
+
+<div data-v="error" hidden><div class="center"><span class="stamp error" style="font-size:24px">Error</span><h1 tabindex="-1" style="font-size:36px">Something went wrong</h1><p class="cap">We couldn't finish that request. Your uploaded file is safe. Try again in a moment.</p><div class="row"><a class="btn primary" href="#/">Try again</a><a class="btn tertiary" href="#/history">View history</a></div></div></div>
+
+<div data-v="limited" hidden><div class="center"><span class="stamp timeout" style="font-size:24px">Wait</span><h1 tabindex="-1" style="font-size:36px">Too many uploads</h1><p class="cap">You can upload again in <b id="cd">60</b> seconds.</p><button class="btn primary" id="cdbtn" disabled>Upload an image</button></div></div>
+
+</main></div>
+<footer><div class="wrap">Tartarus is open source and released under the MIT License. Test only on images you own. Prototype data is illustrative.</div></footer>
+<dialog id="dlg" aria-labelledby="dt2"><h2 id="dt2">Delete this result?</h2><p class="cap" id="dtxt"></p><div class="row" style="justify-content:flex-end"><button class="btn tertiary" id="dno">Cancel</button><button class="btn destructive" id="dyes">Delete result</button></div></dialog>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script>
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)],root=document.documentElement;
+function toast(m){const t=document.createElement('div');t.className='toast';t.textContent=m;$('#toasts').appendChild(t);setTimeout(()=>t.remove(),4000)}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-toast]');if(b)toast(b.dataset.toast)});
+try{const s=localStorage.getItem('tartarus-theme');if(s)root.dataset.theme=s}catch(e){}
+const sync=()=>{const d=root.dataset.theme==='dark';$('#theme').textContent=d?'Day mode':'Night mode';$('#theme').setAttribute('aria-pressed',d)};
+$('#theme').onclick=()=>{root.dataset.theme=root.dataset.theme==='dark'?'light':'dark';try{localStorage.setItem('tartarus-theme',root.dataset.theme)}catch(e){}sync()};sync();
+const IC={found:'<path d="M3 8.5l3.5 3.5L13 4"/>',nothing:'<circle cx="8" cy="8" r="5"/>',error:'<path d="M4 4l8 8M12 4l-8 8"/>',timeout:'<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5l2 1.5"/>'};
+const LB={found:'Found',nothing:'Nothing',error:'Error',timeout:'Timeout'};
+const stamp=(s,pop)=>`<span class="stamp ${s==='found'?'':s} ${pop?'pop':''}"><svg viewBox="0 0 16 16" aria-hidden="true">${IC[s]}</svg>${LB[s]}</span>`;
+const TOOLS=[['Metadata','found','12 fields, including a comment containing TARTARUS{example}.'],['Embedded files','found','1 ZIP archive after the image data, 2.4 KB.'],['Bit planes','found','Plane 0 of the red channel shows structure.'],['Strings','error','The tool stopped unexpectedly. Your other results are not affected.'],['Colour channels','timeout','Stopped after 60 seconds. Large images can take longer.']];
+function card(t,s,x,pop){const f=s==='found',r=s==='error'||s==='timeout';return `<article class="tool" data-s="${s}"><div class="h"><h3>${t}</h3>${s==='running'?'<span class="cap">Running</span>':stamp(s,pop)}</div><p>${x}</p>${f?'<button class="more" aria-expanded="false">Show details</button><div class="detail">offset 0x1F3A0  50 4B 03 04  PK..</div>':''}${r?'<div><button class="btn secondary" style="min-height:40px" data-toast="Run queued. This is a prototype.">Run again</button></div>':''}</article>`}
+document.addEventListener('click',e=>{const b=e.target.closest('.more');if(!b)return;const d=b.nextElementSibling,o=d.classList.toggle('on');b.setAttribute('aria-expanded',o);b.textContent=o?'Hide details':'Show details'});
+/* bubbles */
+function bubbles(el,fn){el.innerHTML='';for(let i=0;i<64;i++){const b=document.createElement('button');b.className='bub';b.setAttribute('aria-pressed',fn(i));b.setAttribute('aria-label','Bit '+(i+1));b.onclick=()=>b.setAttribute('aria-pressed',b.getAttribute('aria-pressed')!=='true');el.appendChild(b)}}
+const rng=s=>()=>(s=s*16807%2147483647)/2147483647;
+const plane=p=>{const r=rng(p*97+7);return i=>p<3?r()>.5:(((i>>3)>>2)+((i&7)>>2))%2===0};
+bubbles($('#g0'),plane(0));
+/* landing */
+const drop=$('#drop'),fi=$('#file');
+function pick(f){if(!f)return;if(!f.type.startsWith('image/'))return toast('That file is not an image. Choose a PNG, JPEG, BMP or GIF.');$('#dt').textContent=f.name;$('#ds').textContent=(f.size/1024).toFixed(1)+' KB. Ready to analyse.';$('#go').disabled=false}
+fi.onchange=()=>pick(fi.files[0]);['dragenter','dragover'].forEach(e=>drop.addEventListener(e,x=>{x.preventDefault();drop.classList.add('over')}));['dragleave','drop'].forEach(e=>drop.addEventListener(e,x=>{x.preventDefault();drop.classList.remove('over')}));drop.addEventListener('drop',x=>pick(x.dataTransfer.files[0]));
+$('#go').onclick=()=>location.hash='#/analysis';
+/* analysis */
+let timers=[];
+function analysis(){const L=$('#alist');L.innerHTML=TOOLS.map(t=>card(t[0],'running','Working.')).join('');$('#aview').hidden=true;['e1','e2'].forEach(i=>$('#'+i).style.strokeDashoffset=600);$('#astat').textContent='0 of 5 tools finished.';
+ TOOLS.forEach((t,i)=>timers.push(setTimeout(()=>{L.children[i].outerHTML=card(t[0],t[1],t[2],true);const n=i+1,off=600-(n/5)*560;$('#e1').style.strokeDashoffset=off;$('#e2').style.strokeDashoffset=off+20;$('#astat').textContent=n+' of 5 tools finished.';if(n===5){$('#astat').textContent='Analysis complete.';$('#aview').hidden=false;toast('Analysis complete.')}},1000*(i+1)+300)))}
+/* results */
+function results(){$('#rlist').innerHTML=TOOLS.map(t=>card(t[0],t[1],t[2])).join('');
+ $('#ent').innerHTML=Array.from({length:32},(_,i)=>{const h=[10,12,14,13,16,15,14,18,20,22,19,24,30,44,52,56,54,50,38,22,18,16,15,14,13,12,11,12,10,9,10,8][i];return `<rect x="${i*10+1}" y="${60-h}" width="8" height="${h}" fill="${h>40?'var(--accent)':'var(--rose)'}"/>`}).join('');
+ $('#planes').innerHTML=[0,1,2,3,4,5,6,7].map(p=>`<button class="pill" style="cursor:pointer;min-height:40px" data-pl="${p}" aria-pressed="${p===0}">Plane ${p}</button>`).join('');setPlane(0);
+ const B=[0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0,0,0,0x0D,0x49,0x48,0x44,0x52,0,0,7,0x80,0,0,4,0x38,8,2,0,0,0],r=rng(5);while(B.length<128)B.push(Math.floor(r()*256));[...'TARTARUS{example}'].forEach((c,i)=>B[0x4F+i]=c.charCodeAt(0));
+ $('#hex').innerHTML=Array.from({length:8},(_,row)=>{let h='',a='';for(let c=0;c<16;c++){const v=B[row*16+c];h+=`<button aria-pressed="false" aria-label="Byte ${(row*16+c).toString(16)}">${v.toString(16).padStart(2,'0').toUpperCase()}</button>`;a+=v>31&&v<127?String.fromCharCode(v).replace('<','&lt;'):'.'}return `<div><span class="o">${(row*16).toString(16).padStart(8,'0')}</span>${h}<span class="a">${a}</span></div>`}).join('');
+ hsel();place()}
+function setPlane(p){$$('[data-pl]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.pl==p));bubbles($('#g1'),plane(+p));$('#pcap').textContent='Plane '+p+', red channel. '+(p<3?'Structure like this is worth a closer look. ':'')+'Illustrative data, not analysis output.'}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-pl]');if(b)setPlane(b.dataset.pl);const h=e.target.closest('.hex button');if(h){h.setAttribute('aria-pressed',h.getAttribute('aria-pressed')!=='true');hsel()}});
+function hsel(){const s=$$('.hex button[aria-pressed=true]');$('#copyhex').disabled=!s.length;$('#hsel').textContent=s.length?s.length+' bytes selected.':'Select bytes to copy them. Illustrative data.'}
+$('#copyhex').onclick=async()=>{const t=$$('.hex button[aria-pressed=true]').map(b=>b.textContent).join(' ');try{await navigator.clipboard.writeText(t);toast('Copied '+t.split(' ').length+' bytes.')}catch(e){toast('Copy failed. Select the bytes and copy them manually.')}};
+$('#hash').onclick=async()=>{try{await navigator.clipboard.writeText('sha-256 placeholder');toast('Hash copied.')}catch(e){toast('Copy failed.')}};
+const tabs=$$('#rt [role=tab]'),pane=$('#rt .pane');
+function place(){const a=tabs.find(t=>t.getAttribute('aria-selected')==='true');if(!a||!a.offsetWidth)return;pane.style.width=a.offsetWidth+'px';pane.style.transform='translateX('+a.offsetLeft+'px)'}
+function sel(t){tabs.forEach(x=>{const on=x===t;x.setAttribute('aria-selected',on);x.tabIndex=on?0:-1;$('#'+x.dataset.p).hidden=!on});t.focus();place()}
+tabs.forEach((t,i)=>{t.onclick=()=>sel(t);t.onkeydown=e=>{if(e.key==='ArrowRight')sel(tabs[(i+1)%4]);if(e.key==='ArrowLeft')sel(tabs[(i+3)%4])}});addEventListener('resize',place);
+/* history */
+let H=[['challenge-01.png','found','Expires in 23 hours'],['cat-photo.jpg','nothing','Expires in 17 hours'],['dump.bmp','error','Expires in 9 hours'],['huge-scan.png','timeout','Expires in 2 hours']],del=-1;
+function history(){$('#hlist').innerHTML=H.map((h,i)=>`<div class="item"><div class="grow"><b>${h[0]}</b><div class="cap">${h[2]}</div></div>${stamp(h[1])}<a class="btn secondary" style="min-height:40px" href="#/results">Open</a><button class="btn tertiary" data-del="${i}" style="min-height:40px">Delete</button></div>`).join('');$('#hempty').hidden=H.length>0}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-del]');if(!b)return;del=+b.dataset.del;$('#dtxt').textContent='This removes '+H[del][0]+' and its results now. It can’t be undone.';$('#dlg').showModal()});
+$('#dno').onclick=()=>$('#dlg').close();$('#dyes').onclick=()=>{H.splice(del,1);$('#dlg').close();history();toast('Result deleted.')};
+/* limited */
+function limited(){let n=60;const u=()=>{$('#cd').textContent=n;if(n<=0){$('#cdbtn').disabled=false;$('#cdbtn').onclick=()=>location.hash='#/'}};u();const i=setInterval(()=>{n--;u();if(n<=0)clearInterval(i)},1000);timers.push(i)}
+/* router */
+const V=['landing','analysis','results','history','wiki','cheatsheet','404','error','limited'],T={landing:'Tartarus',analysis:'Analysing',results:'Results',history:'History',wiki:'Wiki',cheatsheet:'Cheatsheet','404':'Page not found',error:'Error',limited:'Too many uploads'};
+function route(){timers.forEach(t=>{clearTimeout(t);clearInterval(t)});timers=[];let h=location.hash.replace(/^#\/?/,'')||'landing';if(!V.includes(h))h='404';
+ $$('[data-v]').forEach(v=>v.hidden=v.dataset.v!==h);document.title=(h==='landing'?'':T[h]+' – ')+'Tartarus';
+ $$('nav a').forEach(a=>{const k=a.getAttribute('href').replace('#/','')||'landing';k===h||(k==='landing'&&['analysis'].includes(h))?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current')});
+ ({analysis,results,history,limited})[h]?.();const t=$('[data-v="'+h+'"] h1');if(t){t.focus({preventScroll:true})}scrollTo(0,0)}
+addEventListener('hashchange',route);document.fonts.ready.then(place);route();
+</script>
+</body>
+</html>
