@@ -18,6 +18,19 @@ The `.env` file contains the local backend configuration.
 You can change `APP_VERSION` or `FRONTEND_ORIGIN` if needed.
 The frontend origin defaults to `http://localhost:5173`.
 
+The storage layer talks to MongoDB. `MONGODB_URL` defaults to
+`mongodb://localhost:27017` and `MONGODB_DATABASE` defaults to
+`tartarus`. Start MongoDB before the backend, for example:
+
+```sh
+docker run -d --name tartarus-mongo -p 127.0.0.1:27017:27017 mongo:7
+```
+
+The application connects on startup, creates its indexes if they are
+missing, and closes the connection on shutdown. If MongoDB is not
+reachable the backend stops with a connection error instead of serving
+requests with a broken database.
+
 Keep `.env` out of Git and use `.env.example` as the template.
 
 ## Running the backend
