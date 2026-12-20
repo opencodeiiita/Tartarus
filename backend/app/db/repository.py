@@ -64,6 +64,14 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
+    async def start_analysis(self, submission_id: str, planned: int) -> bool:
+        """Claim a queued submission once, even if two jobs were enqueued."""
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "queued"},
+            {"$set": {"status": "running", "planned_analyzers": planned}},
+        )
+        return result.modified_count == 1
+
 
 class ToolResultRepository:
     """Reads and writes for analyzer results."""
