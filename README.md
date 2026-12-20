@@ -1,22 +1,170 @@
-# TARTARUS
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/PRAVIN-952006/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="design/PRAVIN-952006/banner-light.svg">
+    <img alt="TARTARUS — Nothing stays hidden in the abyss." src="design/PRAVIN-952006/banner-light.svg" width="100%">
+  </picture>
+</p>
 
-[![CI](https://github.com/opencodeiiita/Tartarus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/opencodeiiita/Tartarus/actions/workflows/ci.yml)
+<h1 align="center">Nothing stays hidden in the abyss.</h1>
 
-TARTARUS is an open-source image steganalysis project for learning how to find hidden messages, embedded files, and metadata in capture-the-flag (CTF) images. It is being built for OpenCode ’26, GeekHaven IIIT Allahabad’s month-long open-source event. [OpenCode ’26](https://events.geekhaven.in/) · [OpenCode on GitHub](https://github.com/opencodeiiita)
+<p align="center">
+  <b>Drop a CTF image. Watch every secret surface.</b><br>
+  An open-source steganalysis workbench, ink-drawn and built from scratch during <a href="https://events.geekhaven.in/">OpenCode ’26</a>.
+</p>
 
-> **New here?** Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [AI Policy](AI_POLICY.md) before you claim an issue.
+<p align="center">
+  <a href="https://events.geekhaven.in/"><img alt="OpenCode ’26" src="https://img.shields.io/badge/OpenCode-’26-b3152f?style=for-the-badge&labelColor=1c1714"></a>
+  <a href="https://github.com/opencodeiiita/Tartarus/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/opencodeiiita/Tartarus/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=1c1714&color=2f6842"></a>
+  <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-b3152f?style=for-the-badge&labelColor=1c1714"></a>
+  <a href="CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-f5c6d1?style=for-the-badge&labelColor=1c1714"></a>
+</p>
 
-## What we're building
+<p align="center">
+  <a href="#-what-it-does">What it does</a> &nbsp;✦&nbsp;
+  <a href="#-how-it-works">How it works</a> &nbsp;✦&nbsp;
+  <a href="#-the-look">The look</a> &nbsp;✦&nbsp;
+  <a href="#-get-started">Get started</a> &nbsp;✦&nbsp;
+  <a href="#-contribute">Contribute</a>
+</p>
 
-The planned workflow starts with an image upload and an optional password. A FastAPI service validates the image and queues it for analysis. A background worker inspects its metadata and image data, while the results page reports findings as each tool finishes. The planned retention period for uploads and results is 24 hours.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/divider-dark.svg">
+    <img alt="" src="docs/assets/readme/divider-light.svg" width="100%">
+  </picture>
+</p>
 
-The repository starts with a folder structure and locked dependencies. The frontend app, API, Docker Compose setup, and CI are contributor issues. You can install the dependencies now or start with an onboarding, design, sample, or documentation issue as it opens.
+## ❀ What it does
 
-## Set up your fork
+A CTF image rarely looks suspicious. The flag can sit in the last bit of every pixel, in a comment no viewer shows, or in a ZIP glued on after the image ends. **TARTARUS runs the tools a CTF player would run, all at once, and lays out what each one found.**
 
-Install [Git](https://git-scm.com/downloads), [Node.js](https://nodejs.org/en/download) 22.13 or later in the 22.x series or Node.js 24.x, and [uv](https://docs.astral.sh/uv/getting-started/installation/). The backend uses Python 3.12, which uv can download for you.
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>🔍 Many tools, one upload</h3>
+      file, exiftool, strings, pngcheck, zsteg, steghide and binwalk run side by side. Each finding appears the moment its tool finishes.
+    </td>
+    <td width="33%" valign="top">
+      <h3>🧩 All 32 bit planes</h3>
+      Red, green, blue and alpha, split into every bit from 7 to 0. Text hiding in plane 0 jumps out at a glance.
+    </td>
+    <td width="33%" valign="top">
+      <h3>🧾 Bytes that tell the truth</h3>
+      A hex view that marks the file's structure, data after its end, and the flag itself in the raw bytes.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>🔑 Passphrase support</h3>
+      Got a password from the challenge? Pass it to steghide straight from the upload screen.
+    </td>
+    <td width="33%" valign="top">
+      <h3>📦 Carved files, ready to grab</h3>
+      Archives and files found inside the image are pulled out safely, never opened on the server, and ready to download.
+    </td>
+    <td width="33%" valign="top">
+      <h3>🌙 Day and night</h3>
+      A paper-white day mode and an ink-black night mode. Your choice is remembered.
+    </td>
+  </tr>
+</table>
 
-Fork the [Tartarus repository](https://github.com/opencodeiiita/Tartarus), then replace `YOUR_USERNAME` with your GitHub username:
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/divider-dark.svg">
+    <img alt="" src="docs/assets/readme/divider-light.svg" width="100%">
+  </picture>
+</p>
+
+## ❀ How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/flow-dark.svg">
+    <img alt="Drop an image, validate it, queue it, analyze it with 8 tools in parallel, and reveal flags, bit planes and hex." src="docs/assets/readme/flow-light.svg" width="100%">
+  </picture>
+</p>
+
+A **FastAPI** service checks the upload by its real bytes, not its name, and queues it in **Redis**. An **RQ worker** runs every analyzer in its own sandbox and saves each result in **MongoDB**, and the results page fills in live. Every upload and result is deleted after 24 hours.
+
+### Built so far
+
+- [x] Frontend app shell with every route, design tokens and the day/night toggle
+- [x] FastAPI backend with config and a health route
+- [x] MongoDB connection, data models and repository layer, with tests
+- [x] One-command Docker Compose stack: web, api, worker, redis and mongo
+- [x] CI on every pull request
+- [x] Brand identity and a full UI/UX design system
+- [x] A growing corpus of original CTF sample images and wiki articles
+
+### Coming up
+
+Secure uploads · the job queue · every analyzer · the bit-plane engine · the results workbench · live progress · the hex view · rate limiting · end-to-end tests · a demo CTF pack
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/divider-dark.svg">
+    <img alt="" src="docs/assets/readme/divider-light.svg" width="100%">
+  </picture>
+</p>
+
+## ❀ The look
+
+Ink on paper, one crimson accent, cherry blossom and waves. The look of TARTARUS was picked through two design competitions.
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="design/PRAVIN-952006/mark-dark.svg">
+        <img alt="TARTARUS mark" src="design/PRAVIN-952006/mark-light.svg" width="140">
+      </picture>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="design/PRAVIN-952006/seal-dark.svg">
+        <img alt="TARTARUS FOUND seal" src="design/PRAVIN-952006/seal-light.svg" width="140">
+      </picture>
+      <h3>Brand identity</h3>
+      An eye inside a broken ink circle, waves below, two petals drifting up.<br>
+      by <a href="https://github.com/PRAVIN-952006"><b>@PRAVIN-952006</b></a><br>
+      <a href="design/PRAVIN-952006/"><code>design/PRAVIN-952006/</code></a>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <br>
+      <h3>UI/UX design system</h3>
+      Every screen at desktop and phone size, a components page, and the tokens the frontend follows. Night first, with a full paper day mode.<br><br>
+      by <a href="https://github.com/VyomVyas4765"><b>@VyomVyas4765</b></a><br>
+      <a href="design/VyomVyas4765/"><code>design/VyomVyas4765/</code></a>
+    </td>
+  </tr>
+</table>
+
+> [!TIP]
+> **Building a screen?** Match it to [`design/VyomVyas4765/`](design/VyomVyas4765/), use only the tokens in `frontend/src/styles/tokens.css`, and take the logo and seal from [`design/PRAVIN-952006/`](design/PRAVIN-952006/).
+
+### Made with
+
+<p>
+  <img alt="React" src="https://img.shields.io/badge/React_19-1c1714?style=for-the-badge&logo=react&logoColor=f5c6d1">
+  <img alt="Vite" src="https://img.shields.io/badge/Vite-1c1714?style=for-the-badge&logo=vite&logoColor=f5c6d1">
+  <img alt="Tailwind CSS" src="https://img.shields.io/badge/Tailwind_v4-1c1714?style=for-the-badge&logo=tailwindcss&logoColor=f5c6d1">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-1c1714?style=for-the-badge&logo=fastapi&logoColor=f5c6d1">
+  <img alt="Python" src="https://img.shields.io/badge/Python_3.12-1c1714?style=for-the-badge&logo=python&logoColor=f5c6d1">
+  <img alt="Redis" src="https://img.shields.io/badge/Redis-1c1714?style=for-the-badge&logo=redis&logoColor=f5c6d1">
+  <img alt="MongoDB" src="https://img.shields.io/badge/MongoDB-1c1714?style=for-the-badge&logo=mongodb&logoColor=f5c6d1">
+  <img alt="Docker" src="https://img.shields.io/badge/Docker-1c1714?style=for-the-badge&logo=docker&logoColor=f5c6d1">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/divider-dark.svg">
+    <img alt="" src="docs/assets/readme/divider-light.svg" width="100%">
+  </picture>
+</p>
+
+## ❀ Get started
+
+You need [Git](https://git-scm.com/downloads), [Node.js](https://nodejs.org/en/download) 22.13+ (22.x) or 24.x, and [uv](https://docs.astral.sh/uv/getting-started/installation/). uv downloads Python 3.12 for you.
 
 ```sh
 git clone https://github.com/YOUR_USERNAME/Tartarus.git
@@ -24,21 +172,51 @@ cd Tartarus
 git remote add upstream https://github.com/opencodeiiita/Tartarus.git
 ```
 
-### Frontend
+<details>
+<summary><b>🐳 Run everything with Docker (recommended)</b></summary>
+<br>
 
-From the repository root, install the versions recorded in `package-lock.json` and verify Vite is available:
+With Docker and Compose v2 running, from the repository root:
+
+```sh
+docker compose up --build
+```
+
+| Command | What it does |
+| --- | --- |
+| `make up` | Builds images and starts all five services. |
+| `make down` | Stops the containers and keeps the data volumes. |
+| `make logs` | Streams logs from every service. |
+| `make reset` | Stops containers and **deletes the `mongo_data` and `uploads_data` volumes and all their data**. |
+
+Check it:
+
+```sh
+docker compose ps
+curl -i http://localhost:5173/api/health
+```
+
+`redis`, `mongo` and `api` should be `healthy`, and `curl` should return `HTTP/1.1 200 OK` with `"status":"ok"`. The app is at `http://localhost:5173` and the API docs at `http://localhost:8000/docs`.
+
+</details>
+
+<details>
+<summary><b>🎨 Frontend only</b></summary>
+<br>
 
 ```sh
 cd frontend
 npm ci
-npm exec -- vite --version
+npm run dev
 ```
 
-On Windows, use `npm.cmd` in place of `npm` if PowerShell blocks `npm.ps1`.
+Open the link Vite prints. On Windows, use `npm.cmd` if PowerShell blocks `npm.ps1`.
 
-### Backend
+</details>
 
-From the repository root, install the Python dependencies from `uv.lock` and verify they import:
+<details>
+<summary><b>⚙️ Backend only</b></summary>
+<br>
 
 ```sh
 cd backend
@@ -46,85 +224,81 @@ uv sync --locked
 uv run --locked python -c "import fastapi, numpy, PIL, pymongo, redis, rq; print('Backend dependencies OK')"
 ```
 
-`uv sync` creates `backend/.venv` and downloads Python 3.12 if needed. `uv run` uses that environment automatically. Keep the dependency manifests and lockfiles in Git so every contributor can recreate the setup on their machine. Don't commit `.venv/`, `node_modules/` or `.env` files.
+Keep the lockfiles in Git. Don't commit `.venv/`, `node_modules/` or `.env` files.
 
-## Run with Docker
+</details>
 
-Make sure [Docker](https://docs.docker.com/get-docker/) with Compose v2 (`docker compose`) is installed and running, then start the full stack (`web`, `api`, `worker`, `redis`, and `mongo`) from the repository root:
+### Find your way around
 
-```sh
-docker compose up --build
-```
-
-You can also use the `Makefile` shortcuts from the repository root:
-
-| Command | What it does |
+| Path | What lives here |
 | --- | --- |
-| `make up` | Builds images and starts all five services (`web`, `api`, `worker`, `redis`, `mongo`). |
-| `make down` | Stops and removes the containers while keeping the named volumes intact. |
-| `make logs` | Streams combined logs from all running services. |
-| `make reset` | Stops containers and **deletes the development volumes (`mongo_data` and `uploads_data`) and all of their data**. |
+| [`frontend/`](frontend/) | The React app: `src/pages/`, `src/components/`, `src/hooks/`, `src/lib/`, `src/styles/` |
+| [`backend/`](backend/) | FastAPI: `app/api/` routes, `app/analyzers/` analysis, `app/workers/` jobs, `app/db/` and `app/models/` data, `tests/` |
+| [`samples/`](samples/) | Original, harmless CTF images to test against |
+| [`docs/wiki/`](docs/wiki/) | Articles on image formats and steganography tricks |
+| [`design/`](design/) | The chosen brand and UI design |
+| [`contributors/`](contributors/) | One file per contributor |
 
-### Verify the stack
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/divider-dark.svg">
+    <img alt="" src="docs/assets/readme/divider-light.svg" width="100%">
+  </picture>
+</p>
 
-Once all services are up, check container health and confirm the frontend dev server proxies `/api/health` to the FastAPI backend:
+## ❀ Contribute
 
-```sh
-docker compose ps
-curl -i http://localhost:5173/api/health
-```
+> [!IMPORTANT]
+> Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [AI Policy](AI_POLICY.md) before you claim an issue.
 
-`docker compose ps` should show `redis`, `mongo`, and `api` as `healthy` with `web` and `worker` running, and the `curl` request should return `HTTP/1.1 200 OK` with a JSON payload containing `"status":"ok"`. You can open the frontend at `http://localhost:5173` and the API docs at `http://localhost:8000/docs`.
+1. **Pick an issue** on [GitHub Issues](https://github.com/opencodeiiita/Tartarus/issues). Check its type, prerequisites and deadline.
+2. **Claim it** (first-come only): comment `/claim <word>` with the word from `#tartarus` on the OpenCode Discord. A mentor assigns you, and you have 48 hours to open a PR. Open-for-all and competitive issues need no claim.
+3. **Branch** from the latest `main` and keep the change focused.
+4. **Open a PR** whose first line is `Issue: #<number>` and second line `Closes #<number>`. Fill in the template and explain your work in your own words.
 
-## Where to work
+**About AI:** you may use it, but you must understand and explain every line you submit, and say how you used it. For 40- and 50-point issues, be ready for a short Discord call.
 
-| Path | What belongs here |
-| --- | --- |
-| [`frontend/`](frontend/) | React, Vite, Tailwind CSS, and React Router. Use `src/pages/`, `src/components/`, `src/hooks/`, `src/lib/`, and `src/styles/`. |
-| [`backend/`](backend/) | FastAPI, MongoDB, Redis, and RQ. Use `app/api/` for routes, `app/analyzers/` for image analysis, `app/workers/` for jobs, and `tests/` for tests. |
-| [`samples/`](samples/) | Original, harmless images for testing the analysis pipeline. See [`samples/README.md`](samples/README.md). |
-| [`docs/wiki/`](docs/wiki/) | Markdown articles about image formats and steganography. |
-| [`design/`](design/) | Logo, visual identity, and interface design submissions. See [`design/README.md`](design/README.md). |
-| [`contributors/`](contributors/) | One Markdown file per contributor for the onboarding issue. See [`contributors/README.md`](contributors/README.md). |
+> [!CAUTION]
+> Use only original images with harmless flags like `TARTARUS{example}`. No personal data, real credentials or malware. Treat every upload as untrusted. See [SECURITY.md](SECURITY.md).
 
-## Pick an issue and open a PR
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/divider-dark.svg">
+    <img alt="" src="docs/assets/readme/divider-light.svg" width="100%">
+  </picture>
+</p>
 
-1. Find an open task on [GitHub Issues](https://github.com/opencodeiiita/Tartarus/issues). Check its prerequisites, submission type, and deadline before you start.
-2. For **first-come** issues, comment `/claim <word>` using the word shared in the `#tartarus` channel on the OpenCode Discord. Work on one first-come issue in this repository at a time and open your PR within 48 hours of assignment (mentors may grant one 12-hour extension). If the time runs out, the issue is released and you can't claim it again. Comment `/unclaim` if you can't continue. **Open-for-all** and **competitive** issues need no claim. For competitive issues, submit before the listed deadline. The winning submission earns the points.
-3. Create a branch from the latest `main`. Keep your changes focused on the issue and run the checks in its description.
-4. Open a PR against `main`. The first line of its description must be `Issue: #<number>` and the second line `Closes #<number>`, using the number shown on GitHub. Fill in the PR template, explain your work and how you checked it in your own words, and update the same PR after review.
+## ❀ The people in the abyss
 
-You may use AI tools, but you must understand and be able to explain everything you submit. Say how you used AI in your PR. Code you can't explain gets no points (see the [AI Policy](AI_POLICY.md)). For 40- and 50-point issues, be ready for a short Discord call to explain your work. Ask project questions in the `#tartarus` channel on the OpenCode Discord.
+<p align="center">
+  <a href="https://github.com/opencodeiiita/Tartarus/graphs/contributors">
+    <img alt="Contributors" src="https://contrib.rocks/image?repo=opencodeiiita/Tartarus">
+  </a>
+</p>
 
-For the onboarding issue, create only `contributors/<github_username>.md`. Include your name, GitHub username, college and year, why you joined, and your favourite security topic.
+<p align="center">
+  <b>Mentors</b><br>
+  <a href="https://github.com/abhishekbaryaiiita">@abhishekbaryaiiita</a> &nbsp;✦&nbsp; <a href="https://github.com/HkHacker22">@HkHacker22</a><br>
+  GeekHaven Cybersecurity Wing · IIIT Allahabad
+</p>
 
-Full step-by-step instructions, including how to fix merge conflicts, are in [CONTRIBUTING.md](CONTRIBUTING.md).
+<p align="center">
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="AI_POLICY.md">AI Policy</a> ·
+  <a href="CODE_OF_CONDUCT.md">Code of Conduct</a> ·
+  <a href="SECURITY.md">Security</a>
+</p>
 
-## OpenCode ’26 roadmap
+<br>
 
-| Planned dates | Focus |
-| --- | --- |
-| 13–19 Dec 2026 | Onboarding, design, and project foundation |
-| 20–26 Dec 2026 | Image upload, background jobs, and image analysis |
-| 27 Dec 2026–2 Jan 2027 | Results, visualisations, and live progress |
-| 3–9 Jan 2027 | Interface polish, defensive checks, and documentation |
-| 10–17 Jan 2027 | End-to-end tests, deployment, and project demo |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/PRAVIN-952006/seal-dark.svg">
+    <img alt="FOUND" src="design/PRAVIN-952006/seal-light.svg" width="90">
+  </picture>
+</p>
 
-Follow GitHub issue descriptions and OpenCode announcements for release times, prerequisites, and deadlines.
-
-## Sample data and safety
-
-Use original images with harmless flags such as `TARTARUS{example}`. Keep personal data, real credentials, and malware out of the sample corpus. Treat all uploaded content as data and test only on your local instance. Read [SECURITY.md](SECURITY.md) for the full safety rules and how to report a vulnerability.
-
-## Community
-
-- [Contributing guide](CONTRIBUTING.md)
-- [AI Policy](AI_POLICY.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Security policy](SECURITY.md)
-
-## Credits and licence
-
-TARTARUS takes inspiration from the [Aperi’Solve steganalysis platform](https://github.com/Zeecka/AperiSolve) (MIT licence). TARTARUS is written from scratch by OpenCode contributors, and no Aperi’Solve code is copied.
-
-TARTARUS is released under the [MIT License](LICENSE).
+<p align="center">
+  <sub>Inspired by <a href="https://github.com/Zeecka/AperiSolve">Aperi’Solve</a> (MIT). Written from scratch, with no Aperi’Solve code copied.<br>
+  Released under the <a href="LICENSE">MIT License</a>. Brand by @PRAVIN-952006 · UI/UX by @VyomVyas4765.</sub>
+</p>
