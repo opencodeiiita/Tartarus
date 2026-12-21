@@ -175,7 +175,7 @@ export default function UploadPage() {
     <section className="upload-scene-shell relative">
       <BlossomBackdrop />
 
-      <div className="relative z-10 grid items-center gap-6 pt-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:gap-14 lg:pt-4">
+      <div className="relative z-10 grid items-center gap-6 pt-2 lg:grid-cols-[minmax(0,1.18fr)_minmax(0,1fr)] lg:gap-10 lg:pt-4">
         <div className="min-w-0">
           <h1 className="upload-halo font-sans text-[clamp(44px,5.4vw,76px)] font-bold leading-[0.98] tracking-[-0.04em] text-ink">
             Drop an image.
