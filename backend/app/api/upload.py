@@ -65,10 +65,10 @@ async def upload_image(
     finally:
         await file.close()
 
-    lock_directory = Path(settings.upload_dir) / ".locks"
-    lock_directory.mkdir(parents=True, exist_ok=True)
-
     try:
+        lock_directory = Path(settings.upload_dir) / ".locks"
+        lock_directory.mkdir(parents=True, exist_ok=True)
+
         # All writes and reference checks for this SHA share one lock,
         # including the periodic orphan-file reconciler.
         async with AsyncFileLock(

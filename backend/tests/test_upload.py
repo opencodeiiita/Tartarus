@@ -532,3 +532,27 @@ def test_reconciliation_retains_on_database_error(upload_client, monkeypatch):
     monkeypatch.setattr(repository, "has_image_reference", fail)
     assert asyncio.run(reconcile_orphaned_uploads(directory, repository)) == 0
     assert len(list(directory.glob("*.bin"))) == 1
+
+
+
+def test_lock_directory_failure_removes_staged_file(
+    upload_client, monkeypatch
+):
+    from pathlib import Path
+
+    client, repository, directory = upload_client
+    original_mkdir = Path.mkdir
+
+    def failing_mkdir(path, *args, **kwargs):
+        if path.name == ".locks":
+            raise OSError("Permission denied")
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
+
+    with pytest.raises(OSError, match="Permission denied"):
+        send_image(client, image_bytes())
+
+    assert not list(directory.glob(".upload-*.tmp"))
+    assert not list(directory.glob("*.bin"))
+    assert not repository.submissions
