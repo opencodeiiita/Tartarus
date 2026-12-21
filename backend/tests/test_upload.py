@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import os
 from io import BytesIO
 
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -13,6 +15,8 @@ from app.api.deps import get_submission_repository
 from app.config import settings
 from app.main import app
 from app.services.passwords import decrypt_password
+from app.services.storage import safe_filename
+from app.services.upload_cleanup import reconcile_orphaned_uploads
 
 
 class FakeRepository:
@@ -388,3 +392,143 @@ def test_no_redundant_fingerprint_lookup(upload_client, monkeypatch):
 
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
+
+
+
+def test_long_filename_truncation_falls_back(upload_client):
+    client, repository, directory = upload_client
+    # The first 255 characters become '.' followed by spaces.
+    strange_name = "." + " " * 254 + "valid.png"
+    assert safe_filename(strange_name) == "upload.bin"
+
+    response = send_image(client, image_bytes(), filename=strange_name)
+
+    assert response.status_code == 200
+    submission = next(iter(repository.submissions.values()))
+    assert submission.filename == "upload.bin"
+    assert len(list(directory.glob("*.bin"))) == 1
+
+
+def test_concurrent_different_images_not_serialized(upload_client, monkeypatch):
+    _, repository, directory = upload_client
+    original_add = repository.add
+    both_in_add = asyncio.Event()
+    active = 0
+
+    async def synchronized_add(submission):
+        nonlocal active
+        active += 1
+        if active == 2:
+            both_in_add.set()
+        await asyncio.wait_for(both_in_add.wait(), timeout=5)
+        return await original_add(submission)
+
+    monkeypatch.setattr(repository, "add", synchronized_add)
+
+    async def upload_both():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            return await asyncio.gather(
+                client.post(
+                    "/api/upload",
+                    files={"file": ("one.png", image_bytes("PNG"), "image/png")},
+                ),
+                client.post(
+                    "/api/upload",
+                    files={"file": ("two.jpg", image_bytes("JPEG"), "image/jpeg")},
+                ),
+            )
+
+    first, second = asyncio.run(upload_both())
+    assert first.status_code == second.status_code == 200
+    assert first.json()["sha256"] != second.json()["sha256"]
+    assert len(repository.submissions) == 2
+    assert len(list(directory.glob("*.bin"))) == 2
+
+
+def test_concurrent_same_image_is_serialized(upload_client, monkeypatch):
+    _, repository, directory = upload_client
+    original_add = repository.add
+    active = 0
+    maximum_active = 0
+
+    async def slow_add(submission):
+        nonlocal active, maximum_active
+        active += 1
+        maximum_active = max(maximum_active, active)
+        try:
+            await asyncio.sleep(0.05)
+            return await original_add(submission)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(repository, "add", slow_add)
+    content = image_bytes()
+
+    async def upload_both():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            return await asyncio.gather(
+                client.post(
+                    "/api/upload",
+                    files={"file": ("one.png", content, "image/png")},
+                ),
+                client.post(
+                    "/api/upload",
+                    files={"file": ("two.png", content, "image/png")},
+                ),
+            )
+
+    first, second = asyncio.run(upload_both())
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert maximum_active == 1
+    assert len(repository.submissions) == 1
+    assert len(list(directory.glob("*.bin"))) == 1
+
+
+def test_reconciliation_retries_after_database_recovery(upload_client, monkeypatch):
+    client, repository, directory = upload_client
+    real_add = repository.add
+    real_check = repository.has_image_reference
+
+    async def fail(*args):
+        raise PyMongoError("DB unavailable")
+
+    monkeypatch.setattr(repository, "add", fail)
+    monkeypatch.setattr(repository, "has_image_reference", fail)
+
+    response = send_image(client, image_bytes())
+    assert response.status_code == 503
+    assert len(list(directory.glob("*.bin"))) == 1
+
+    # DB is back: the reconciler checks references before deleting.
+    monkeypatch.setattr(repository, "add", real_add)
+    monkeypatch.setattr(repository, "has_image_reference", real_check)
+    assert asyncio.run(reconcile_orphaned_uploads(directory, repository)) == 1
+    assert not list(directory.glob("*.bin"))
+
+
+def test_reconciliation_preserves_referenced_file(upload_client):
+    client, repository, directory = upload_client
+    response = send_image(client, image_bytes())
+    assert response.status_code == 200
+    assert asyncio.run(reconcile_orphaned_uploads(directory, repository)) == 0
+    assert len(list(directory.glob("*.bin"))) == 1
+
+
+def test_reconciliation_retains_on_database_error(upload_client, monkeypatch):
+    client, repository, directory = upload_client
+    response = send_image(client, image_bytes())
+    assert response.status_code == 200
+
+    async def fail(*args):
+        raise PyMongoError("DB unavailable")
+
+    monkeypatch.setattr(repository, "has_image_reference", fail)
+    assert asyncio.run(reconcile_orphaned_uploads(directory, repository)) == 0
+    assert len(list(directory.glob("*.bin"))) == 1
