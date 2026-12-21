@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from struct import pack
 from typing import BinaryIO
-from zlib import compressobj, crc32
+from zlib import compress, compressobj, crc32
 
 import numpy as np
 from PIL import Image
@@ -24,10 +24,14 @@ def _rgba_pixels(image: Image.Image) -> np.ndarray:
         values = np.asarray(image)
         if image.mode == "I":
             values = np.clip(values, 0, 65535)
+        transparency = image.info.get("transparency")
+        transparent = values == transparency if transparency is not None else None
         gray = (values.astype(np.uint16, copy=False) >> 8).astype(np.uint8)
         rgba = np.empty((*gray.shape, 4), dtype=np.uint8)
         rgba[:, :, :3] = gray[:, :, None]
         rgba[:, :, 3] = 255
+        if transparent is not None:
+            rgba[transparent, 3] = 0
         return rgba
     return np.asarray(image.convert("RGBA"))
 
@@ -81,7 +85,7 @@ class _PngWriter:
         self, stream: BinaryIO, size: tuple[int, int], depth: int, colour: int
     ) -> None:
         self.stream = stream
-        self.compressor = compressobj(level=0 if colour == 6 else 1)
+        self.compressor = None
         stream.write(b"\x89PNG\r\n\x1a\n")
         _chunk(stream, b"IHDR", pack(">IIBBBBB", *size, depth, colour, 0, 0, 0))
 
@@ -90,11 +94,19 @@ class _PngWriter:
         scanlines = np.empty((rows, 1 + data[0].size), dtype=np.uint8)
         scanlines[:, 0] = 0  # PNG filter: None
         scanlines[:, 1:] = data.reshape(rows, -1)
-        compressed = self.compressor.compress(scanlines.tobytes())
+        if self.compressor is None:
+            # Skip deflate work only when a sample shows negligible savings.
+            sample = memoryview(scanlines).cast("B")[:16384]
+            noisy = (
+                len(sample) == 16384 and len(compress(sample, 1)) >= len(sample) * 0.99
+            )
+            self.compressor = compressobj(level=0 if noisy else 1)
+        compressed = self.compressor.compress(scanlines)
         if compressed:
             _chunk(self.stream, b"IDAT", compressed)
 
     def finish(self) -> None:
+        assert self.compressor is not None
         compressed = self.compressor.flush()
         if compressed:
             _chunk(self.stream, b"IDAT", compressed)
@@ -111,9 +123,25 @@ def write_bitplanes(
     result_dir.mkdir(parents=True, exist_ok=True)
     width, height = image.size
     palettes = _palettes(seed)
-    files = [f"{name}.png" for name in OUTPUT_NAMES]
-    strip_height = max(1, min(128, (1024 * 1024) // (width * 4)))
+    files = _write_size(image, result_dir, image.size, "", palettes)
+    if max(image.size) > preview_limit:
+        scale = preview_limit / max(image.size)
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        files.extend(_write_size(image, result_dir, size, "-preview", palettes))
+    return files
 
+
+def _write_size(
+    image: Image.Image,
+    result_dir: Path,
+    size: tuple[int, int],
+    suffix: str,
+    palettes: np.ndarray,
+) -> list[str]:
+    width, height = size
+    files = [f"{name}{suffix}.png" for name in OUTPUT_NAMES]
+    strip_height = max(1, min(128, (1024 * 1024) // (width * 4)))
+    row_scale = image.height / height
     with ExitStack() as stack:
         writers = {}
         for name, filename in zip(OUTPUT_NAMES, files, strict=True):
@@ -121,24 +149,29 @@ def write_bitplanes(
             depth, colour = (
                 (1, 0) if "-bit-" in name else (8, 2 if name == "rgb-lsb" else 6)
             )
-            writers[name] = _PngWriter(stream, image.size, depth, colour)
+            writers[name] = _PngWriter(stream, size, depth, colour)
 
         for top in range(0, height, strip_height):
             bottom = min(height, top + strip_height)
-            strip = image.crop((0, top, width, bottom))
+            if size == image.size:
+                strip = image.crop((0, top, width, bottom))
+            else:
+                # Fractional source bounds keep adjacent strips on the same sampling grid.
+                strip = image.resize(
+                    (width, bottom - top),
+                    Image.Resampling.NEAREST,
+                    box=(
+                        0,
+                        top * row_scale,
+                        image.width,
+                        min(image.height, bottom * row_scale),
+                    ),
+                )
             for name, data, _, _ in _output_arrays(_rgba_pixels(strip), palettes):
                 writers[name].write(data)
         for writer in writers.values():
             writer.finish()
 
-    if max(image.size) > preview_limit:
-        scale = preview_limit / max(image.size)
-        size = (max(1, round(width * scale)), max(1, round(height * scale)))
-        preview = image.resize(size, Image.Resampling.NEAREST)
-        for name, output in decompose(preview, seed=seed):
-            filename = f"{name}-preview.png"
-            output.save(result_dir / filename, compress_level=1)
-            files.append(filename)
     return files
 
 

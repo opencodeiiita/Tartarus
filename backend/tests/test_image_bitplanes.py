@@ -110,3 +110,29 @@ def test_analyzer_contract_returns_relative_files_when_available(tmp_path):
     assert result.status == "found"
     assert len(result.files) == 37
     assert all((ctx.result_dir / name).is_file() for name in result.files)
+
+
+def test_16_bit_png_transparency_before_downshift(tmp_path):
+    # Both samples have the same high byte. Only the exact tRNS match is clear.
+    source = tmp_path / "gray.png"
+    Image.fromarray(np.array([[0x1234, 0x1235]], dtype=np.uint16)).save(
+        source, transparency=0x1234
+    )
+    with Image.open(source) as image:
+        assert image.info["transparency"] == 0x1234
+        write_bitplanes(image, tmp_path)
+    for bit in range(8):
+        with Image.open(tmp_path / f"a-bit-{bit}.png") as plane:
+            assert plane.convert("L").tobytes() == bytes([0, 255])
+    with Image.open(tmp_path / "palette-1.png") as remap:
+        assert remap.getchannel("A").tobytes() == bytes([0, 255])
+
+
+def test_preview_strips_match_whole_resize(tmp_path):
+    pixels = np.random.default_rng(17).integers(0, 256, (417, 53, 4), dtype=np.uint8)
+    image = Image.fromarray(pixels)
+    write_bitplanes(image, tmp_path, preview_limit=259, seed=8)
+    expected = image.resize((33, 259), Image.Resampling.NEAREST)
+    for name, output in decompose(expected, seed=8):
+        with Image.open(tmp_path / f"{name}-preview.png") as saved:
+            assert saved.tobytes() == output.tobytes()
