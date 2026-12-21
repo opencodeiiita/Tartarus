@@ -1,16 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import planesSpriteUrl from '../../../design/VyomVyas4765/assets/planes.png';
+import planesSpriteUrl from '../assets/planes.png';
 import './uploadDesign.css';
 
 const BASE_ROTATION = { rx: 58, rz: -42 };
 const PLANE_INDICES = [7, 6, 5, 4, 3, 2, 1, 0];
-
-function mixHex(hexA, hexB, t) {
-  const parse = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  const [a0, a1, a2] = parse(hexA);
-  const [b0, b1, b2] = parse(hexB);
-  return `rgb(${Math.round(a0 + (b0 - a0) * t)} ${Math.round(a1 + (b1 - a1) * t)} ${Math.round(a2 + (b2 - a2) * t)})`;
-}
 
 function createMotes() {
   let seed = 42;
@@ -28,7 +21,7 @@ function createMotes() {
   }));
 }
 
-export default function BitPlaneShowcase({ fileName, status }) {
+export default function BitPlaneShowcase({ status }) {
   const stageRef = useRef(null);
   const stackRef = useRef(null);
   const planeRefs = useRef([]);
@@ -50,19 +43,12 @@ export default function BitPlaneShowcase({ fileName, status }) {
 
   const planes = useMemo(
     () =>
-      PLANE_INDICES.map((bitIndex) => {
-        const t = bitIndex / 7;
-        const isFlag = bitIndex === 0;
-        return {
-          bitIndex,
-          isFlag,
-          pc: 7 - bitIndex,
-          n1: isFlag ? '#f5ecdd' : mixHex('#f5c6d1', '#f27083', t),
-          n2: isFlag ? '#f27083' : mixHex('#d9909b', '#6b1226', t),
-          d1: isFlag ? '#b3152f' : mixHex('#b3152f', '#1c1714', t),
-          d2: isFlag ? '#6b1226' : mixHex('#6b1226', '#5c5249', t),
-        };
-      }),
+      PLANE_INDICES.map((bitIndex) => ({
+        bitIndex,
+        isFlag: bitIndex === 0,
+        pc: 7 - bitIndex,
+        mix: `${Math.round((bitIndex / 7) * 100)}%`,
+      })),
     [],
   );
 
@@ -167,10 +153,7 @@ export default function BitPlaneShowcase({ fileName, status }) {
               '--plane-i': p.bitIndex,
               '--pc': p.pc,
               '--pr': 0,
-              '--bit-n1': p.n1,
-              '--bit-n2': p.n2,
-              '--bit-d1': p.d1,
-              '--bit-d2': p.d2,
+              '--bit-mix': p.mix,
             }}
           >
             <div className="glass" />
@@ -198,8 +181,7 @@ export default function BitPlaneShowcase({ fileName, status }) {
       ))}
 
       <p className="upload-halo relative z-10 pb-1 text-center text-xs text-ink-muted sm:text-sm">
-        Red channel of{' '}
-        <code className="font-mono text-crimson">{fileName || 'challenge.png'}</code>, planes 7 to
+        Red channel of <code className="font-mono text-crimson">challenge.png</code>, planes 7 to
         0. Drag to turn it.
       </p>
     </div>

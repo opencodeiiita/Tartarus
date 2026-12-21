@@ -338,6 +338,10 @@
   position: absolute;
   inset: 6px;
   border-radius: 6px;
+  --bit-d1: color-mix(in srgb, var(--ink) var(--bit-mix), var(--crimson));
+  --bit-d2: color-mix(in srgb, var(--ink-muted) var(--bit-mix), var(--maroon));
+  --bit-n1: color-mix(in srgb, var(--crimson) var(--bit-mix), var(--blossom));
+  --bit-n2: color-mix(in srgb, var(--maroon) var(--bit-mix), var(--paper));
   background: linear-gradient(160deg, var(--bit-d1), var(--bit-d2));
   mask-image: var(--planes-sprite);
   mask-size: 800% 400%;
@@ -348,6 +352,13 @@
   -webkit-mask-size: 800% 400%;
   -webkit-mask-position: calc(var(--pc) * 100% / 7) calc(var(--pr) * 100% / 3);
   -webkit-mask-repeat: no-repeat;
+}
+
+.upload-plane.is-flag .bits {
+  --bit-d1: var(--crimson);
+  --bit-d2: var(--maroon);
+  --bit-n1: var(--ink);
+  --bit-n2: var(--crimson);
 }
 
 .dark .upload-plane .bits {
