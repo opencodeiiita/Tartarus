@@ -13,6 +13,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from time import monotonic
 from typing import Any
 
+from bson.errors import InvalidDocument
+
 from app.config import settings
 from app.db.client import connect, disconnect, get_database
 from app.db.repository import SubmissionRepository, ToolResultRepository
@@ -215,7 +217,7 @@ async def process_submission(
                         **payload,
                         **{
                             key: _redact(payload.get(key), password)
-                            for key in ("summary", "output", "files", "meta")
+                            for key in ("summary", "output", "meta")
                         },
                     }
                     result = _tool_result(
@@ -231,7 +233,20 @@ async def process_submission(
                         {"status": "error", "summary": "Analyzer failed."},
                         int((monotonic() - started) * 1000),
                     )
-                await tools.add(result)
+                try:
+                    await tools.add(result)
+                except (InvalidDocument, OverflowError, UnicodeEncodeError):
+                    # The driver rejected the document before inserting it.
+                    error = _tool_result(
+                        submission.id,
+                        name,
+                        {
+                            "status": "error",
+                            "summary": "Could not serialize analyzer result.",
+                        },
+                        result.duration_ms,
+                    )
+                    await tools.add(error)
             await submissions.set_status(submission.id, "completed")
     except Exception:  # noqa: BLE001 - mark failed before returning to RQ
         await submissions.set_status(submission.id, "failed")

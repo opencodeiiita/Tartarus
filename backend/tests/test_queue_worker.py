@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from bson import BSON
 
 from app.db.repository import SubmissionRepository
 from app.models import Submission
@@ -110,6 +111,75 @@ def test_worker_continues_after_failure_and_records_skips(tmp_path):
     assert results[-1].output["meta"]["note"] == "[redacted]"
     assert results[-1].files == ["good/result.png"]
     submissions.start_analysis.assert_awaited_once_with("test-id", 3)
+    submissions.set_status.assert_awaited_once_with("test-id", "completed")
+
+
+def test_worker_preserves_download_path_when_password_matches_extension(tmp_path):
+    submissions = SimpleNamespace(
+        start_analysis=AsyncMock(return_value=True), set_status=AsyncMock()
+    )
+    tools = SimpleNamespace(add=AsyncMock())
+
+    def runner(analyzer, context, timeout):
+        (context.result_dir / "result.png").write_bytes(b"test attachment")
+        return {
+            "status": "found",
+            "summary": "Exported png preview",
+            "files": ["result.png", "../outside.png"],
+        }
+
+    asyncio.run(
+        process_submission(
+            make_submission(),
+            submissions,
+            tools,
+            Context,
+            [Analyzer("preview")],
+            tmp_path,
+            runner=runner,
+            password_loader=lambda _: "png",
+        )
+    )
+    result = tools.add.await_args.args[0]
+    assert result.summary == "Exported [redacted] preview"
+    assert result.files == ["preview/result.png"]
+    assert (tmp_path / "results" / "test-id" / result.files[0]).is_file()
+
+
+@pytest.mark.parametrize("invalid_meta", [{"bad\x00key": 1}, {"integer": 2**64}])
+def test_worker_saves_error_and_continues_after_bson_encoding_failure(
+    tmp_path, invalid_meta
+):
+    submissions = SimpleNamespace(
+        start_analysis=AsyncMock(return_value=True), set_status=AsyncMock()
+    )
+    stored = []
+
+    async def add_result(result):
+        BSON.encode(result.to_document())
+        stored.append(result)
+
+    def runner(analyzer, context, timeout):
+        meta = invalid_meta if analyzer.name == "bad" else {}
+        return {"status": "found", "summary": "Found", "meta": meta}
+
+    asyncio.run(
+        process_submission(
+            make_submission(),
+            submissions,
+            SimpleNamespace(add=add_result),
+            Context,
+            [Analyzer("bad"), Analyzer("good")],
+            tmp_path,
+            runner=runner,
+        )
+    )
+    assert [(result.tool, result.status) for result in stored] == [
+        ("bad", "error"),
+        ("good", "ok"),
+    ]
+    assert stored[0].summary == "Could not serialize analyzer result."
+    assert stored[0].output["meta"] == {}
     submissions.set_status.assert_awaited_once_with("test-id", "completed")
 
 
