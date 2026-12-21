@@ -24,6 +24,7 @@ class StoredImage:
     mime: str
     size: int
     path: Path
+    created: bool
 
 
 def detect_image_type(header: bytes) -> str:
@@ -96,13 +97,18 @@ async def store_image(
         sha256 = digest.hexdigest()
         destination = directory / f"{sha256}.bin"
 
-        await run_in_threadpool(os.replace, temp_path, destination)
+        try:
+            await run_in_threadpool(os.link, temp_path, destination)
+            created = True
+        except FileExistsError:
+            created = False
 
         return StoredImage(
             sha256=sha256,
             mime=mime,
             size=size,
             path=destination,
+            created=created,
         )
 
     finally:

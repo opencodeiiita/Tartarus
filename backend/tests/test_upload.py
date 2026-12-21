@@ -1,13 +1,18 @@
 import hashlib
+import os
 from io import BytesIO
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from PIL import Image
+from pydantic import SecretStr
+from pymongo.errors import PyMongoError
 
 from app.api.deps import get_submission_repository
 from app.config import settings
 from app.main import app
+from app.services.passwords import decrypt_password
 
 
 class FakeRepository:
@@ -16,6 +21,12 @@ class FakeRepository:
 
     async def find_by_fingerprint(self, sha256, options_hash):
         return self.submissions.get((sha256, options_hash))
+
+    async def has_image_reference(self, sha256):
+        return any(
+            item.sha256 == sha256
+            for item in self.submissions.values()
+        )
 
     async def add(self, submission):
         key = (submission.sha256, submission.options_hash)
@@ -26,6 +37,10 @@ class FakeRepository:
 def upload_client(tmp_path, monkeypatch):
     repository = FakeRepository()
 
+    monkeypatch.setattr(
+        settings, "upload_password_key",
+        SecretStr(Fernet.generate_key().decode())
+    )
     monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
     monkeypatch.setattr(settings, "max_upload_size", 1024 * 1024)
 
@@ -91,7 +106,7 @@ def test_disguised_executable_rejected(upload_client):
 
     assert response.status_code == 415
     assert not repository.submissions
-    assert not list(directory.iterdir())
+    assert not [p for p in directory.iterdir() if p.name != ".locks"]
 
 
 def test_empty_file_rejected(upload_client):
@@ -101,7 +116,7 @@ def test_empty_file_rejected(upload_client):
 
     assert response.status_code == 415
     assert not repository.submissions
-    assert not list(directory.iterdir())
+    assert not [p for p in directory.iterdir() if p.name != ".locks"]
 
 
 def test_oversized_file_rejected(upload_client, monkeypatch):
@@ -112,7 +127,7 @@ def test_oversized_file_rejected(upload_client, monkeypatch):
 
     assert response.status_code == 413
     assert not repository.submissions
-    assert not list(directory.iterdir())
+    assert not [p for p in directory.iterdir() if p.name != ".locks"]
 
 
 def test_oversized_request_rejected(upload_client, monkeypatch):
@@ -123,7 +138,7 @@ def test_oversized_request_rejected(upload_client, monkeypatch):
 
     assert response.status_code == 413
     assert not repository.submissions
-    assert not list(directory.iterdir())
+    assert not [p for p in directory.iterdir() if p.name != ".locks"]
 
 
 def test_path_traversal_is_harmless(upload_client):
@@ -135,7 +150,7 @@ def test_path_traversal_is_harmless(upload_client):
     assert response.status_code == 200
 
     sha256 = hashlib.sha256(content).hexdigest()
-    assert list(directory.iterdir()) == [
+    assert [p for p in directory.iterdir() if p.name != ".locks"] == [
         directory / f"{sha256}.bin"
     ]
 
@@ -153,7 +168,7 @@ def test_identical_upload_is_deduplicated(upload_client):
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
     assert len(repository.submissions) == 1
-    assert len(list(directory.iterdir())) == 1
+    assert len([p for p in directory.iterdir() if p.name != ".locks"]) == 1
 
 
 def test_different_options_create_new_submission(upload_client):
@@ -167,7 +182,7 @@ def test_different_options_create_new_submission(upload_client):
     assert first.json()["sha256"] == second.json()["sha256"]
     assert first.json()["submission_id"] != second.json()["submission_id"]
     assert len(repository.submissions) == 2
-    assert len(list(directory.iterdir())) == 1
+    assert len([p for p in directory.iterdir() if p.name != ".locks"]) == 1
 
 
 def test_password_not_logged_or_returned(upload_client, caplog):
@@ -223,7 +238,7 @@ def test_chunked_request_limit(upload_client, monkeypatch):
 
     assert response.status_code == 413
     assert not repository.submissions
-    assert not list(directory.iterdir())
+    assert not [p for p in directory.iterdir() if p.name != ".locks"]
 
 
 def test_same_password_deduplicates(upload_client):
@@ -250,4 +265,126 @@ def test_invalid_deep_option(upload_client):
 
     assert response.status_code == 422
     assert not repository.submissions
-    assert not list(directory.iterdir())
+    assert not [p for p in directory.iterdir() if p.name != ".locks"]
+
+
+def test_password_encrypted_at_rest(upload_client):
+    client, repository, _ = upload_client
+    password = "private-password-123"
+
+    response = send_image(
+        client, image_bytes(), data={"password": password}
+    )
+
+    assert response.status_code == 200
+    submission = next(iter(repository.submissions.values()))
+    document = submission.to_document()
+
+    assert password not in repr(document)
+    assert "password" not in document["options"]
+    assert document["encrypted_password"] != password
+    assert decrypt_password(document["encrypted_password"]) == password
+    assert len(document["options"]["password_fingerprint"]) == 64
+
+
+def test_password_requires_encryption_key(upload_client, monkeypatch):
+    client, repository, directory = upload_client
+    monkeypatch.setattr(settings, "upload_password_key", None)
+
+    response = send_image(
+        client, image_bytes(), data={"password": "secret"}
+    )
+
+    assert response.status_code == 503
+    assert not repository.submissions
+    assert not list(directory.glob("*.bin"))
+
+
+def test_duplicate_preserves_existing_file(upload_client):
+    client, _, directory = upload_client
+    content = image_bytes()
+
+    first = send_image(client, content)
+    assert first.status_code == 200
+
+    path = directory / f"{first.json()['sha256']}.bin"
+    os.utime(path, (1000000000, 1000000000))
+    original_mtime = path.stat().st_mtime_ns
+
+    second = send_image(client, content)
+
+    assert second.status_code == 200
+    assert first.json() == second.json()
+    assert path.stat().st_mtime_ns == original_mtime
+    assert path.read_bytes() == content
+
+
+def test_database_failure_removes_new_file(upload_client, monkeypatch):
+    client, repository, directory = upload_client
+
+    async def fail(submission):
+        raise PyMongoError("Database write failed")
+
+    monkeypatch.setattr(repository, "add", fail)
+
+    response = send_image(client, image_bytes())
+
+    assert response.status_code == 503
+    assert not repository.submissions
+    assert not list(directory.glob("*.bin"))
+    assert not list(directory.glob(".upload-*.tmp"))
+
+
+def test_database_failure_preserves_shared_file(upload_client, monkeypatch):
+    client, repository, directory = upload_client
+    content = image_bytes()
+
+    first = send_image(client, content)
+    assert first.status_code == 200
+
+    async def fail(submission):
+        raise PyMongoError("Database write failed")
+
+    monkeypatch.setattr(repository, "add", fail)
+
+    response = send_image(client, content, data={"deep": "true"})
+
+    assert response.status_code == 503
+    path = directory / f"{first.json()['sha256']}.bin"
+    assert path.read_bytes() == content
+    assert len(repository.submissions) == 1
+
+
+def test_uncertain_database_failure_preserves_file(
+    upload_client, monkeypatch
+):
+    client, repository, directory = upload_client
+
+    async def fail(*args):
+        raise PyMongoError("Database unavailable")
+
+    monkeypatch.setattr(repository, "add", fail)
+    monkeypatch.setattr(repository, "has_image_reference", fail)
+
+    response = send_image(client, image_bytes())
+
+    assert response.status_code == 503
+    assert len(list(directory.glob("*.bin"))) == 1
+
+
+def test_no_redundant_fingerprint_lookup(upload_client, monkeypatch):
+    client, repository, _ = upload_client
+
+    async def unexpected_lookup(*args):
+        pytest.fail("Endpoint should delegate deduplication to repository.add")
+
+    monkeypatch.setattr(
+        repository, "find_by_fingerprint", unexpected_lookup
+    )
+
+    content = image_bytes()
+    first = send_image(client, content)
+    second = send_image(client, content)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()

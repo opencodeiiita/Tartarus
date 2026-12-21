@@ -37,6 +37,7 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/tartarus}
       UPLOAD_DIR: /app/uploads
+      UPLOAD_PASSWORD_KEY: ${UPLOAD_PASSWORD_KEY:-}
     volumes:
       - ./backend/app:/app/app
       - uploads_data:/app/uploads
@@ -63,6 +64,7 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/tartarus}
       UPLOAD_DIR: /app/uploads
+      UPLOAD_PASSWORD_KEY: ${UPLOAD_PASSWORD_KEY:-}
     volumes:
       - ./backend/app:/app/app
       - uploads_data:/app/uploads
