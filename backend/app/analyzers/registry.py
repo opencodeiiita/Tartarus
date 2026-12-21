@@ -20,6 +20,7 @@ class PlannedAnalyzer:
 def discover_analyzers() -> tuple[BaseAnalyzer, ...]:
     """Load concrete analyzers from built-in modules in deterministic order."""
     by_name: dict[str, BaseAnalyzer] = {}
+    registered_classes: set[type[BaseAnalyzer]] = set()
     for module_info in sorted(iter_modules(analyzer_path), key=lambda item: item.name):
         if module_info.ispkg or module_info.name.startswith("_"):
             continue
@@ -30,11 +31,12 @@ def discover_analyzers() -> tuple[BaseAnalyzer, ...]:
                 or candidate.__module__ != module.__name__
                 or not issubclass(candidate, BaseAnalyzer)
                 or isabstract(candidate)
+                or candidate in registered_classes
             ):
                 continue
             analyzer = candidate()
             name = getattr(analyzer, "name", "")
-            if not fullmatch(r"[a-z0-9_.-]{1,64}", name):
+            if name in {".", ".."} or not fullmatch(r"[a-z0-9_.-]{1,64}", name):
                 raise ValueError(f"{candidate.__name__} has an invalid analyzer name")
             if name in by_name:
                 raise ValueError(f"Duplicate analyzer name: {name}")
@@ -45,6 +47,7 @@ def discover_analyzers() -> tuple[BaseAnalyzer, ...]:
             if not isfinite(analyzer.timeout) or analyzer.timeout <= 0:
                 raise ValueError(f"{name} must have a positive finite timeout")
             by_name[name] = analyzer
+            registered_classes.add(candidate)
 
     return tuple(by_name[name] for name in sorted(by_name))
 

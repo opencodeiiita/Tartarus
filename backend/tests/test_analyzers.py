@@ -33,6 +33,39 @@ def test_discovery_finds_the_builtin_example():
     assert isinstance(analyzers["file_size"], FileSizeAnalyzer)
 
 
+def test_discovery_registers_class_exposed_under_two_aliases_once(monkeypatch):
+    module = ModuleType("app.analyzers.example")
+    module.Plugin = type("Plugin", (GatedAnalyzer,), {"__module__": module.__name__})
+    module.Alias = module.Plugin
+    monkeypatch.setattr(
+        registry,
+        "iter_modules",
+        lambda path: [SimpleNamespace(name="example", ispkg=False)],
+    )
+    monkeypatch.setattr(registry, "import_module", lambda name, package: module)
+
+    (analyzer,) = discover_analyzers()
+
+    assert type(analyzer) is module.Plugin
+
+
+@pytest.mark.parametrize("name", [".", ".."])
+def test_discovery_rejects_path_segments_as_names(monkeypatch, name):
+    module = ModuleType("app.analyzers.example")
+    module.Plugin = type(
+        "Plugin", (GatedAnalyzer,), {"__module__": module.__name__, "name": name}
+    )
+    monkeypatch.setattr(
+        registry,
+        "iter_modules",
+        lambda path: [SimpleNamespace(name="example", ispkg=False)],
+    )
+    monkeypatch.setattr(registry, "import_module", lambda name, package: module)
+
+    with pytest.raises(ValueError, match="invalid analyzer name"):
+        discover_analyzers()
+
+
 def test_discovery_rejects_duplicate_names(monkeypatch):
     def duplicate_module(name):
         module = ModuleType(f"app.analyzers.{name}")
