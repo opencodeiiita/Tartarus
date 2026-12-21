@@ -30,6 +30,7 @@ export default function UploadPage() {
   const activeUploadRef = useRef(null);
   const redirectTimerRef = useRef(null);
   const previewUrlRef = useRef(null);
+  const validationSeqRef = useRef(0);
 
   const replacePreviewUrl = useCallback((nextFile) => {
     if (previewUrlRef.current) {
@@ -42,9 +43,15 @@ export default function UploadPage() {
   }, []);
 
   const handleFileSelect = useCallback(async (incomingFile) => {
+    const requestSeq = ++validationSeqRef.current;
     setStatus('validating');
     setError(null);
     const result = await validateImageFile(incomingFile);
+
+    // Ignore stale async validation if another file was dropped, pasted, or cleared meanwhile.
+    if (requestSeq !== validationSeqRef.current) {
+      return;
+    }
 
     if (!result.ok) {
       replacePreviewUrl(null);
@@ -100,6 +107,7 @@ export default function UploadPage() {
   }, []);
 
   const handleClear = () => {
+    validationSeqRef.current += 1;
     replacePreviewUrl(null);
     setFile(null);
     setFileFormat(null);
@@ -144,7 +152,7 @@ export default function UploadPage() {
       setStatus('success');
 
       redirectTimerRef.current = window.setTimeout(() => {
-        navigate(`/result/${response.id}`, {
+        navigate(`/result/${response.submission_id}`, {
           state: { uploadResult: response },
         });
       }, 450);

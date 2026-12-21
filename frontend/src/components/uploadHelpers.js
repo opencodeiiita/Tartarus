@@ -172,6 +172,10 @@ function uploadWithXhr(endpoint, formData, onProgress) {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const parsed = JSON.parse(xhr.responseText || '{}');
+          if (!parsed?.submission_id) {
+            reject(new Error('Upload succeeded, but server response did not include a submission_id.'));
+            return;
+          }
           resolve(parsed);
         } catch {
           reject(new Error('Upload succeeded, but the server returned an unexpected response.'));
@@ -179,7 +183,10 @@ function uploadWithXhr(endpoint, formData, onProgress) {
         return;
       }
 
-      let message = `Upload failed with status ${xhr.status}.`;
+      let message =
+        xhr.status === 413
+          ? 'File exceeds the server upload size limit (413 Payload Too Large).'
+          : `Upload failed with status ${xhr.status}.`;
       try {
         const body = JSON.parse(xhr.responseText || '{}');
         if (body.detail) message = body.detail;
@@ -212,18 +219,19 @@ function uploadWithXhr(endpoint, formData, onProgress) {
  */
 function uploadWithMock({ file, format, passphrase, deepAnalysis, onProgress }) {
   let cancelled = false;
+  let completed = false;
   let timerId = null;
+  let rejectPromise = null;
 
   const total = Math.max(file.size, 1);
   const steps = 12;
   let currentStep = 0;
 
   const promise = new Promise((resolve, reject) => {
+    rejectPromise = reject;
+
     const tick = () => {
-      if (cancelled) {
-        reject(new DOMException('Upload cancelled', 'AbortError'));
-        return;
-      }
+      if (cancelled) return;
 
       currentStep += 1;
       const ratio = Math.min(1, currentStep / steps);
@@ -232,14 +240,15 @@ function uploadWithMock({ file, format, passphrase, deepAnalysis, onProgress }) 
       onProgress({ loaded, total, percent });
 
       if (currentStep >= steps) {
+        completed = true;
         const suffix = Math.random().toString(36).slice(2, 8);
         resolve({
-          id: `demo-${suffix}`,
+          submission_id: `demo-${suffix}`,
           fileName: file.name,
           format,
           size: file.size,
-          deepAnalysis,
-          hasPassphrase: Boolean(passphrase),
+          deep: Boolean(deepAnalysis),
+          hasPassword: Boolean(passphrase),
           mocked: true,
         });
         return;
@@ -254,19 +263,24 @@ function uploadWithMock({ file, format, passphrase, deepAnalysis, onProgress }) 
   return {
     promise,
     abort: () => {
+      if (cancelled || completed) return;
       cancelled = true;
-      if (timerId !== null) window.clearTimeout(timerId);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      rejectPromise?.(new DOMException('Upload cancelled', 'AbortError'));
     },
   };
 }
 
 export function startUpload({ file, format, passphrase, deepAnalysis, onProgress }) {
-  const endpoint = import.meta.env.VITE_UPLOAD_API_URL;
+  const endpoint = import.meta.env?.VITE_UPLOAD_API_URL;
   if (endpoint) {
     const formData = new FormData();
     formData.append('file', file);
-    if (passphrase) formData.append('passphrase', passphrase);
-    formData.append('deep_analysis', String(Boolean(deepAnalysis)));
+    if (passphrase) formData.append('password', passphrase);
+    formData.append('deep', String(Boolean(deepAnalysis)));
     return uploadWithXhr(endpoint, formData, onProgress);
   }
 
