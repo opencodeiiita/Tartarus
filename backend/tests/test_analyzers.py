@@ -1,8 +1,7 @@
-from uuid import uuid4
-
 """Tests for analyzer contracts, discovery and filtering."""
 
 from dataclasses import FrozenInstanceError
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -313,3 +312,18 @@ def test_imported_plugin_ignored(plugin_package):
     )
 
     assert discover_analyzers(package) == {}
+
+
+def test_aliased_plugin_registered_once(plugin_package):
+    package, directory = plugin_package
+
+    write_plugin(directory, "example", "example_tool")
+
+    path = directory / "example.py"
+
+    with path.open("a", encoding="utf-8") as file:
+        file.write("\nAliasAnalyzer = ExampleAnalyzer\n")
+
+    registry = discover_analyzers(package)
+
+    assert list(registry) == ["example_tool"]

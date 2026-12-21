@@ -58,6 +58,9 @@ def discover_analyzers(
                 raise ValueError(f"{candidate.__name__} has no valid label")
 
             if name in registry:
+                if registry[name] is candidate:
+                    continue
+
                 raise ValueError(f"Duplicate analyzer name: {name}")
 
             registry[name] = candidate

@@ -53,7 +53,9 @@ It uses `iter_modules()` to find Python modules, sorts them for deterministic di
 
 Each discovered module is imported using `import_module()`. The registry examines its classes using `isclass()`, `issubclass()`, and `isabstract()`.
 
-Only concrete subclasses of `BaseAnalyzer` defined in the discovered module are registered. The registry validates that every analyzer has a non-empty name and label. Duplicate analyzer names raise a `ValueError`.
+Only concrete subclasses of `BaseAnalyzer` defined in the discovered module are registered. The registry validates that every analyzer has a non-empty name and label.
+
+Aliases of the same class are ignored, while distinct classes sharing an analyzer name raise a `ValueError`.
 
 A new analyzer can therefore be registered simply by adding a correctly implemented Python module without modifying the registry.
 
@@ -170,6 +172,7 @@ The analyzer tests cover:
 - Password exclusion from default context representations.
 - Automatic plugin discovery.
 - Duplicate and invalid analyzer names.
+- Regression test for registering aliased analyzer classes only once.
 - MIME and deep-scan filtering.
 - File-size analysis and filesystem errors.
 
@@ -194,8 +197,8 @@ The implementation was tested locally using Python 3.12.16.
 | Test Suite | Result |
 |---|---|
 | Existing backend tests | 50 passed |
-| Analyzer-specific tests | 29 passed |
-| Complete backend test suite | 79 passed |
+| Analyzer-specific tests | 30 passed |
+| Complete backend test suite | 80 passed |
 
 One existing Starlette deprecation warning remains unrelated to the analyzer implementation.
 
