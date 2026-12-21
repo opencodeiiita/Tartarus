@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CornerDownLeft } from 'lucide-react';
 import { usePageTitle } from '../hooks/usePageTitle';
 import BitPlaneShowcase from '../components/BitPlaneShowcase';
+import BlossomBackdrop from '../components/BlossomBackdrop';
 import DeepAnalysisToggle from '../components/DeepAnalysisToggle';
 import DropZone from '../components/DropZone';
 import PassphraseInput from '../components/PassphraseInput';
@@ -172,83 +172,75 @@ export default function UploadPage() {
   const canSubmit = Boolean(file) && !isLocked;
 
   return (
-    <section className="grid items-center gap-7 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] lg:gap-10">
-      <div className="min-w-0 space-y-4">
-        <div className="space-y-2.5">
-          <span className="inline-block rounded-full bg-blossom px-3 py-0.5 text-xs font-semibold uppercase tracking-wide text-ink">
-            Analyze
-          </span>
-          <h1 className="text-4xl leading-[1.06] tracking-tight sm:text-[2.75rem]">
+    <section className="upload-scene-shell relative">
+      <BlossomBackdrop />
+
+      <div className="relative z-10 grid items-center gap-6 pt-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:gap-14 lg:pt-4">
+        <div className="min-w-0">
+          <h1 className="upload-halo font-sans text-[44px] font-bold leading-[0.98] tracking-[-0.04em] text-ink lg:text-[clamp(48px,5vw,68px)]">
             Drop an image.
             <br />
             Get the flag.
           </h1>
-          <p className="max-w-xl text-base leading-relaxed text-ink-muted">
-            Tartarus runs <strong className="font-semibold text-ink">eight steganalysis tools</strong>{' '}
-            on your CTF image at once and shows each finding the moment its tool finishes.
+          <p className="upload-halo mt-4 max-w-[30em] text-[16.5px] leading-[1.5] text-ink-muted sm:mt-5 sm:text-[18.5px]">
+            Tartarus runs{' '}
+            <strong className="font-semibold text-ink">eight steganalysis tools</strong> on your CTF
+            image at once and shows each finding the moment its tool finishes.
           </p>
+
+          <form onSubmit={handleSubmit} noValidate className="mt-7 max-w-[520px] space-y-4 sm:mt-8">
+            <DropZone
+              file={file}
+              fileFormat={fileFormat}
+              previewUrl={previewUrl}
+              status={status}
+              progress={progress}
+              error={error}
+              onFileSelect={handleFileSelect}
+              onClear={handleClear}
+              onCancelUpload={handleCancelUpload}
+            />
+
+            <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+              <PassphraseInput
+                value={passphrase}
+                onChange={setPassphrase}
+                disabled={isLocked}
+              />
+
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                className="btn btn-primary h-11 w-full justify-center px-5 sm:w-auto"
+              >
+                <span>{status === 'uploading' ? 'Uploading...' : 'Analyze'}</span>
+                <kbd
+                  aria-hidden="true"
+                  className="inline-flex items-center gap-1 rounded border border-current/40 px-1.5 py-0.5 font-mono text-[11px]"
+                >
+                  Enter
+                </kbd>
+              </button>
+            </div>
+
+            <DeepAnalysisToggle
+              checked={deepAnalysis}
+              onChange={setDeepAnalysis}
+              disabled={isLocked}
+            />
+
+            <div className="space-y-1.5 pt-1 text-[13.5px] text-ink-muted">
+              <div className="flex items-center gap-2.5">
+                <span className="size-2 shrink-0 rounded-full bg-green" aria-hidden="true" />
+                <strong className="font-semibold text-ink">8 analyzers ready</strong>
+              </div>
+              <p className="leading-snug text-ink-muted">{ANALYZER_TOOLS.join(', ')}</p>
+            </div>
+          </form>
         </div>
 
-        <form onSubmit={handleSubmit} noValidate className="max-w-xl space-y-3">
-          <DropZone
-            file={file}
-            fileFormat={fileFormat}
-            previewUrl={previewUrl}
-            status={status}
-            progress={progress}
-            error={error}
-            onFileSelect={handleFileSelect}
-            onClear={handleClear}
-            onCancelUpload={handleCancelUpload}
-          />
-
-          <PassphraseInput
-            value={passphrase}
-            onChange={setPassphrase}
-            disabled={isLocked}
-          />
-
-          <DeepAnalysisToggle
-            checked={deepAnalysis}
-            onChange={setDeepAnalysis}
-            disabled={isLocked}
-          />
-
-          <div className="flex flex-col gap-2.5 pt-0.5 sm:flex-row sm:items-center sm:justify-between">
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              className="btn btn-primary w-full justify-center py-2.5 sm:w-auto sm:min-w-44"
-            >
-              <span>{status === 'uploading' ? 'Uploading...' : 'Analyze'}</span>
-              <kbd
-                aria-hidden="true"
-                className="inline-flex items-center gap-0.5 rounded border border-paper/40 px-1.5 py-0.5 font-mono text-[11px]"
-              >
-                <CornerDownLeft className="size-3" />
-                Enter
-              </kbd>
-            </button>
-
-            <div className="flex items-center gap-2 text-xs text-ink-muted">
-              <span className="size-2 shrink-0 rounded-full bg-green" aria-hidden="true" />
-              <span>
-                <strong className="font-semibold text-ink">8 analyzers ready</strong>
-              </span>
-            </div>
-          </div>
-
-          <p className="font-mono text-xs leading-relaxed text-ink-muted">
-            {ANALYZER_TOOLS.join(', ')}
-          </p>
-        </form>
+        <BitPlaneShowcase fileName={file?.name ?? null} status={status} />
       </div>
-
-      <BitPlaneShowcase
-        fileName={file?.name ?? null}
-        fileFormat={fileFormat}
-        status={status}
-      />
     </section>
   );
 }

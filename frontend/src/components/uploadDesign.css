@@ -1,0 +1,462 @@
+/*
+ * Faithful Upload screen visual motifs adapted from design/VyomVyas4765/
+ * using tokens from frontend/src/styles/tokens.css (.light default and .dark night).
+ */
+
+.upload-scene-shell {
+  --scene-glow: color-mix(in srgb, var(--crimson) 45%, transparent);
+  --scene-bark: color-mix(in srgb, var(--ink) 45%, var(--blossom));
+  --scene-bloom-1: color-mix(in srgb, var(--blossom) 82%, var(--crimson));
+  --scene-bloom-2: color-mix(in srgb, var(--crimson) 62%, var(--blossom));
+  --scene-bloom-3: color-mix(in srgb, var(--blossom) 95%, var(--paper));
+  --scene-bloom-core: var(--crimson);
+  --scene-bough-opacity: 0.9;
+  --scene-hill: var(--ink-muted);
+  --scene-hill-1: 0.08;
+  --scene-hill-2: 0.09;
+  --scene-hill-3: 0.11;
+  --scene-moon-opacity: 0.16;
+  --scene-mark-opacity: 0.1;
+  --scene-petal-tip: var(--paper);
+  --scene-petal-fall: var(--blossom);
+  --scene-sun: color-mix(in srgb, var(--blossom) 55%, transparent);
+}
+
+.dark .upload-scene-shell {
+  --scene-bark: color-mix(in srgb, var(--blossom) 72%, var(--paper));
+  --scene-bloom-1: var(--crimson);
+  --scene-bloom-2: color-mix(in srgb, var(--crimson) 70%, var(--paper));
+  --scene-bloom-3: var(--maroon);
+  --scene-bloom-core: var(--ink);
+  --scene-bough-opacity: 0.65;
+  --scene-hill: var(--crimson);
+  --scene-hill-1: 0.05;
+  --scene-hill-2: 0.05;
+  --scene-hill-3: 0.06;
+  --scene-moon-opacity: 0.12;
+  --scene-mark-opacity: 0.065;
+  --scene-petal-tip: var(--maroon);
+  --scene-petal-fall: var(--crimson);
+  --scene-sun: color-mix(in srgb, var(--crimson) 18%, transparent);
+}
+
+/* Soft sunlight / moon glow shafts */
+.upload-sunlight {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+  mix-blend-mode: soft-light;
+}
+
+.dark .upload-sunlight {
+  mix-blend-mode: screen;
+}
+
+.upload-sunlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(65% 75% at 95% 5%, var(--scene-sun), transparent 72%),
+    radial-gradient(110% 110% at 95% 5%, color-mix(in srgb, var(--scene-sun) 45%, transparent), transparent 80%);
+}
+
+.upload-sunlight::after {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  transform-origin: 100% 0;
+  background: conic-gradient(
+    from 205deg at 100% 0%,
+    transparent 0deg,
+    var(--scene-sun) 7deg,
+    transparent 15deg,
+    color-mix(in srgb, var(--scene-sun) 60%, transparent) 24deg,
+    transparent 33deg,
+    var(--scene-sun) 42deg,
+    transparent 52deg,
+    transparent 360deg
+  );
+  filter: blur(22px);
+  opacity: 0.55;
+  animation: upload-shafts 18s ease-in-out infinite alternate;
+}
+
+@keyframes upload-shafts {
+  from { transform: rotate(-1deg); }
+  to { transform: rotate(1.5deg); }
+}
+
+/* Cherry blossom canopy & moon/pagoda landscape */
+.upload-canopy {
+  position: fixed;
+  inset: 60px 0 auto 0;
+  height: min(calc(100vh - 60px), 820px);
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.upload-canopy svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.upload-canopy .bough {
+  opacity: var(--scene-bough-opacity);
+  transform-box: fill-box;
+  transform-origin: 0 0;
+  animation: upload-sway 10s ease-in-out infinite alternate;
+}
+
+.upload-canopy .bough.br {
+  transform-origin: 100% 100%;
+  animation-delay: -4s;
+}
+
+.dark .upload-canopy .bough {
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--crimson) 35%, transparent));
+}
+
+@keyframes upload-sway {
+  from { transform: rotate(-0.6deg); }
+  to { transform: rotate(0.7deg); }
+}
+
+.upload-canopy .wood {
+  fill: none;
+  stroke: var(--scene-bark);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.upload-canopy .c0 { fill: var(--scene-bloom-1); }
+.upload-canopy .c1 { fill: var(--scene-bloom-2); }
+.upload-canopy .c2 { fill: var(--scene-bloom-3); }
+.upload-canopy .core { fill: var(--scene-bloom-core); }
+
+:root:not(.dark) .upload-canopy .bough use,
+:root:not(.dark) .upload-canopy .bud {
+  stroke: var(--crimson);
+  stroke-width: 1.2;
+  stroke-opacity: 0.45;
+}
+
+.upload-canopy .h1,
+.upload-canopy .h2,
+.upload-canopy .h3,
+.upload-canopy .water {
+  fill: var(--scene-hill);
+}
+
+.upload-canopy .h1 { opacity: var(--scene-hill-1); }
+.upload-canopy .h2 { opacity: var(--scene-hill-2); }
+.upload-canopy .h3 { opacity: var(--scene-hill-3); }
+.upload-canopy .water { opacity: calc(var(--scene-hill-1) * 0.45); }
+.upload-canopy .refl { fill: var(--scene-hill); opacity: calc(var(--scene-hill-1) * 0.7); }
+.upload-canopy .cloud { fill: var(--scene-hill); opacity: calc(var(--scene-hill-1) * 0.85); }
+.upload-canopy .ripples {
+  fill: none;
+  stroke: var(--scene-hill);
+  stroke-width: 0.6;
+  stroke-linecap: round;
+  opacity: var(--scene-hill-2);
+}
+
+.upload-canopy .moon,
+.upload-canopy .moon-halo {
+  opacity: var(--scene-moon-opacity);
+}
+
+.upload-canopy .moon-mark {
+  fill: var(--crimson);
+  opacity: calc(var(--scene-moon-opacity) * 0.55);
+}
+
+.upload-canopy .pagoda .pg-wall { fill-opacity: 0.45; }
+.upload-canopy .torii { opacity: calc(var(--scene-mark-opacity) * 0.8); }
+.upload-canopy .mark { fill: var(--crimson); opacity: var(--scene-mark-opacity); }
+.upload-canopy .mark.reflect { opacity: calc(var(--scene-mark-opacity) * 0.35); }
+
+/* Animated falling petals */
+.upload-petals {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.upload-petal {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 100% 0 100% 0 / 100% 0 100% 0;
+  will-change: transform;
+  background: radial-gradient(120% 120% at 20% 20%, var(--scene-petal-tip), var(--scene-petal-fall) 70%);
+  opacity: 0.88;
+}
+
+.upload-petal.far {
+  opacity: 0.45;
+  filter: blur(0.6px);
+}
+
+.upload-petal.near {
+  opacity: 0.78;
+  filter: blur(2.2px);
+}
+
+.dark .upload-petal {
+  box-shadow: 0 0 8px color-mix(in srgb, var(--crimson) 45%, transparent);
+}
+
+/* Text halo over canopy branches */
+.upload-halo {
+  text-shadow:
+    0 0 10px var(--paper),
+    0 0 22px var(--paper),
+    0 0 36px var(--paper);
+}
+
+/* Interactive 3D Bit-Plane Stage */
+.upload-stage {
+  position: relative;
+  height: 540px;
+  perspective: 1800px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.upload-stage.dragging {
+  cursor: grabbing;
+}
+
+.upload-stage-light {
+  position: absolute;
+  left: 50%;
+  top: 54%;
+  width: 118%;
+  height: 95%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  background:
+    radial-gradient(30% 34% at 54% 50%, color-mix(in srgb, var(--crimson) 48%, transparent), transparent 72%),
+    radial-gradient(46% 48% at 52% 54%, color-mix(in srgb, var(--blossom) 65%, transparent), transparent 76%),
+    radial-gradient(56% 24% at 52% 86%, color-mix(in srgb, var(--crimson) 24%, transparent), transparent 72%);
+}
+
+.dark .upload-stage-light {
+  background:
+    radial-gradient(38% 42% at 56% 54%, color-mix(in srgb, var(--crimson) 42%, transparent), transparent 72%),
+    radial-gradient(30% 34% at 36% 34%, color-mix(in srgb, var(--maroon) 20%, transparent), transparent 70%),
+    radial-gradient(55% 22% at 52% 88%, color-mix(in srgb, var(--crimson) 22%, transparent), transparent 70%);
+}
+
+.upload-stack {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  top: 50%;
+  width: 310px;
+  height: 310px;
+  margin: -155px 0 0 -155px;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.upload-plane {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+  animation: upload-assemble 1200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: calc((7 - var(--plane-i)) * 95ms + 120ms);
+}
+
+@keyframes upload-assemble {
+  from {
+    opacity: 0;
+    scale: 1.5;
+    filter: blur(14px);
+  }
+}
+
+.upload-plane .glass {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  background: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--paper-raised) 58%, transparent),
+    color-mix(in srgb, var(--blossom) 28%, transparent)
+  );
+  box-shadow:
+    inset 1px 1px 0 color-mix(in srgb, var(--paper-raised) 95%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--crimson) 34%, transparent),
+    0 0 28px color-mix(in srgb, var(--crimson) 12%, transparent);
+}
+
+.dark .upload-plane .glass {
+  background: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--ink) 8%, transparent),
+    color-mix(in srgb, var(--crimson) 7%, transparent) 45%,
+    color-mix(in srgb, var(--paper) 45%, transparent)
+  );
+  box-shadow:
+    inset 1px 1px 0 color-mix(in srgb, var(--maroon) 58%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--crimson) 32%, transparent),
+    0 0 40px color-mix(in srgb, var(--crimson) 15%, transparent);
+}
+
+.upload-plane.is-flag .glass {
+  background: linear-gradient(150deg, var(--paper-raised), var(--blossom));
+  box-shadow:
+    inset 1px 1px 0 var(--paper-raised),
+    inset 0 0 0 1.5px var(--crimson),
+    0 0 56px color-mix(in srgb, var(--crimson) 35%, transparent);
+}
+
+.dark .upload-plane.is-flag .glass {
+  background: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--ink) 16%, transparent),
+    color-mix(in srgb, var(--crimson) 18%, transparent)
+  );
+  box-shadow:
+    inset 1px 1px 0 color-mix(in srgb, var(--ink) 85%, transparent),
+    inset 0 0 0 1.5px var(--crimson),
+    0 0 64px color-mix(in srgb, var(--crimson) 52%, transparent);
+}
+
+.upload-plane .bits {
+  position: absolute;
+  inset: 6px;
+  border-radius: 6px;
+  background: linear-gradient(160deg, var(--bit-d1), var(--bit-d2));
+  mask-image: var(--planes-sprite);
+  mask-size: 800% 400%;
+  mask-position: calc(var(--pc) * 100% / 7) calc(var(--pr) * 100% / 3);
+  mask-mode: luminance;
+  mask-repeat: no-repeat;
+  -webkit-mask-image: var(--planes-sprite);
+  -webkit-mask-size: 800% 400%;
+  -webkit-mask-position: calc(var(--pc) * 100% / 7) calc(var(--pr) * 100% / 3);
+  -webkit-mask-repeat: no-repeat;
+}
+
+.dark .upload-plane .bits {
+  background: linear-gradient(160deg, var(--bit-n1), var(--bit-n2));
+}
+
+.upload-plane .scan {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+.upload-plane .scan::before {
+  content: "";
+  position: absolute;
+  top: -20%;
+  bottom: -20%;
+  width: 26%;
+  left: -30%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--paper-raised) 82%, transparent),
+    transparent
+  );
+  animation: upload-scan 6s cubic-bezier(0.45, 0, 0.2, 1) infinite;
+  animation-delay: calc(var(--plane-i) * 0.13s + 1.8s);
+}
+
+.dark .upload-plane .scan::before {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--ink) 48%, transparent),
+    transparent
+  );
+}
+
+@keyframes upload-scan {
+  0% { left: -30%; }
+  38%, 100% { left: 112%; }
+}
+
+.upload-plane .tag {
+  position: absolute;
+  right: -46px;
+  bottom: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.upload-plane.is-flag .tag {
+  color: var(--crimson);
+}
+
+.upload-mote {
+  position: absolute;
+  width: 2px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--crimson);
+  opacity: 0;
+  pointer-events: none;
+  animation: upload-mote linear infinite;
+}
+
+.dark .upload-mote {
+  background: var(--ink);
+}
+
+@keyframes upload-mote {
+  10% { opacity: 0.75; }
+  90% { opacity: 0.45; }
+  to {
+    transform: translate3d(var(--dx), -140px, 0);
+    opacity: 0;
+  }
+}
+
+@media (max-width: 860px) {
+  .upload-canopy {
+    top: auto;
+    bottom: -90px;
+    height: 440px;
+  }
+
+  .upload-stage {
+    height: 320px;
+  }
+
+  .upload-stack {
+    scale: 0.6;
+  }
+
+  .upload-plane .tag {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .upload-sunlight::after,
+  .upload-canopy .bough,
+  .upload-plane,
+  .upload-plane .scan::before,
+  .upload-mote {
+    animation: none !important;
+  }
+}

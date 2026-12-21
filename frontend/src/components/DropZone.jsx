@@ -81,7 +81,7 @@ export default function DropZone({
       ? 'border-crimson bg-paper-raised text-ink'
       : status === 'success'
         ? 'border-green bg-paper-raised text-ink'
-        : 'border-line bg-paper-raised text-ink hover:border-crimson';
+        : 'border-crimson/55 bg-paper-raised text-ink hover:border-crimson';
 
   return (
     <div className="space-y-2.5">
@@ -100,7 +100,7 @@ export default function DropZone({
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        className={`relative rounded-xl border-2 border-dashed transition-colors ${borderClasses}`}
+        className={`relative rounded-2xl border-[1.5px] border-dashed transition-colors ${borderClasses}`}
       >
         {/* Idle or error state: entire dropzone acts as one accessible button */}
         {!file && status !== 'uploading' && status !== 'success' && (
@@ -108,10 +108,10 @@ export default function DropZone({
             type="button"
             onClick={openPicker}
             aria-describedby={helpId}
-            className="flex w-full cursor-pointer flex-col gap-3 p-4 text-left sm:flex-row sm:items-center sm:gap-4 sm:p-5"
+            className="flex w-full cursor-pointer flex-col gap-3.5 p-4 text-left sm:flex-row sm:items-center sm:gap-4 sm:p-5"
           >
             <span
-              className={`flex size-11 shrink-0 items-center justify-center rounded-xl ${
+              className={`flex size-12 shrink-0 items-center justify-center rounded-xl ${
                 isError ? 'bg-crimson text-paper' : 'bg-blossom text-crimson'
               }`}
               aria-hidden="true"
@@ -120,14 +120,14 @@ export default function DropZone({
             </span>
 
             <span className="min-w-0 flex-1 space-y-0.5">
-              <span className="block text-base font-semibold text-ink">
+              <span className="block text-[16px] font-semibold text-ink">
                 {isDragging
                   ? 'Let go to queue image'
                   : isError
                     ? error.title
                     : 'Drop an image or paste it'}
               </span>
-              <span id={helpId} className="block text-xs leading-relaxed text-ink-muted sm:text-sm">
+              <span id={helpId} className="block text-[13.5px] leading-snug text-ink-muted">
                 {isDragging ? (
                   'Release to inspect header bytes and prepare analysis'
                 ) : isError ? (
@@ -141,7 +141,7 @@ export default function DropZone({
               </span>
             </span>
 
-            <span className="btn btn-outline shrink-0 self-start sm:self-center">
+            <span className="btn btn-outline w-full shrink-0 justify-center sm:w-auto">
               Choose file
             </span>
           </button>

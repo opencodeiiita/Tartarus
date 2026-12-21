@@ -4,16 +4,15 @@ import { Eye, EyeOff, KeyRound } from 'lucide-react';
 export default function PassphraseInput({ value, onChange, disabled }) {
   const [visible, setVisible] = useState(false);
   const inputId = useId();
-  const hintId = useId();
 
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-2">
       <label htmlFor={inputId} className="block text-sm font-medium text-ink">
         Passphrase{' '}
         <span className="font-normal text-ink-muted">(optional, for steghide)</span>
       </label>
 
-      <div className="flex h-10 items-center gap-2 rounded-lg border border-line bg-paper-raised px-3 focus-within:border-crimson focus-within:ring-2 focus-within:ring-crimson/20">
+      <div className="flex h-11 items-center gap-2.5 rounded-lg border border-line bg-paper-raised px-3 focus-within:border-crimson focus-within:ring-2 focus-within:ring-crimson/20">
         <KeyRound className="size-4 shrink-0 text-ink-muted" aria-hidden="true" />
         <input
           id={inputId}
@@ -21,9 +20,9 @@ export default function PassphraseInput({ value, onChange, disabled }) {
           value={value}
           onChange={(e) => onChange(e.target.value)}
           disabled={disabled}
-          placeholder="e.g. sakura_ctf_2026 (optional)"
+          placeholder="e.g. sakura_ctf_2026"
+          aria-label="Passphrase (optional, for steghide)"
           autoComplete="off"
-          aria-describedby={hintId}
           className="min-w-0 flex-1 bg-transparent font-mono text-sm text-ink placeholder:font-sans placeholder:text-ink-muted focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
         <button
@@ -42,10 +41,6 @@ export default function PassphraseInput({ value, onChange, disabled }) {
           )}
         </button>
       </div>
-
-      <p id={hintId} className="text-xs text-ink-muted">
-        Used only if embedded steghide data requires decryption (JPEG / BMP).
-      </p>
     </div>
   );
 }
