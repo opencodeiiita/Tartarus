@@ -54,6 +54,13 @@ class SubmissionRepository:
             return None
         return Submission.from_document(document)
 
+    async def has_image_reference(self, sha256: str) -> bool:
+        """Check whether any submission references the stored image."""
+        document = await self._collection.find_one(
+            {"sha256": sha256}, {"_id": 1}
+        )
+        return document is not None
+
     async def set_status(
         self, submission_id: str, status: SubmissionStatus
     ) -> bool:

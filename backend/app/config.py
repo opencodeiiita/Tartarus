@@ -1,4 +1,4 @@
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +11,10 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MONGO_URI", "MONGODB_URL"),
     )
     mongodb_database: str = "tartarus"
+    upload_dir: str = "uploads"
+    max_upload_size: int = Field(default=20 * 1024 * 1024, gt=0)
+
+    upload_password_key: SecretStr | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
