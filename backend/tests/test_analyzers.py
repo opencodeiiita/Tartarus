@@ -89,6 +89,28 @@ def test_discovery_rejects_duplicate_names(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "supported_mimes",
+    ["image/png", b"image/png", frozenset(), ["image/png", 1], {"png"}],
+)
+def test_discovery_rejects_invalid_supported_mimes(monkeypatch, supported_mimes):
+    module = ModuleType("app.analyzers.example")
+    module.Plugin = type(
+        "Plugin",
+        (GatedAnalyzer,),
+        {"__module__": module.__name__, "supported_mimes": supported_mimes},
+    )
+    monkeypatch.setattr(
+        registry,
+        "iter_modules",
+        lambda path: [SimpleNamespace(name="example", ispkg=False)],
+    )
+    monkeypatch.setattr(registry, "import_module", lambda name, package: module)
+
+    with pytest.raises(ValueError, match="non-empty collection of MIME types"):
+        discover_analyzers()
+
+
+@pytest.mark.parametrize(
     ("changes", "summary"),
     [
         ({"mime": "image/jpeg"}, "Unsupported image type."),

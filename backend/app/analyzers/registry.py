@@ -10,6 +10,8 @@ from re import fullmatch
 from . import __path__ as analyzer_path
 from .base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 
+_MIME_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*"
+
 
 @dataclass(frozen=True, slots=True)
 class PlannedAnalyzer:
@@ -40,9 +42,20 @@ def discover_analyzers() -> tuple[BaseAnalyzer, ...]:
                 raise ValueError(f"{candidate.__name__} has an invalid analyzer name")
             if name in by_name:
                 raise ValueError(f"Duplicate analyzer name: {name}")
-            if not analyzer.label.strip() or not analyzer.supported_mimes:
+            if not analyzer.label.strip():
+                raise ValueError(f"{name} must provide a label")
+            supported_mimes = getattr(analyzer, "supported_mimes", None)
+            if (
+                not isinstance(supported_mimes, (frozenset, set, list, tuple))
+                or not supported_mimes
+                or any(
+                    not isinstance(mime, str)
+                    or not fullmatch(rf"{_MIME_NAME}/{_MIME_NAME}", mime)
+                    for mime in supported_mimes
+                )
+            ):
                 raise ValueError(
-                    f"{name} must provide a label and supported MIME types"
+                    f"{name} must provide a non-empty collection of MIME types"
                 )
             if not isfinite(analyzer.timeout) or analyzer.timeout <= 0:
                 raise ValueError(f"{name} must have a positive finite timeout")
