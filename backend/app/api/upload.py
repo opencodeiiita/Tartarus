@@ -8,12 +8,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from filelock import AsyncFileLock
 from pymongo.errors import PyMongoError
+from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_analysis_queue, get_submission_repository
 from app.config import settings
 from app.db.repository import SubmissionRepository
 from app.models import Submission
 from app.services.passwords import protect_password
+from app.services.queue import AnalysisQueue
 from app.services.storage import (
     UnsupportedImage,
     UploadTooLarge,
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 async def upload_image(
     file: Annotated[UploadFile, File()],
     repository: Annotated[SubmissionRepository, Depends(get_submission_repository)],
+    queue: Annotated[AnalysisQueue, Depends(get_analysis_queue)],
     password: Annotated[str | None, Form()] = None,
     deep: Annotated[bool, Form()] = False,
 ):
@@ -109,6 +112,31 @@ async def upload_image(
                 raise HTTPException(
                     status_code=503, detail="Unable to save submission"
                 ) from None
+
+            if existing.status in {"queued", "failed"}:
+                try:
+                    await run_in_threadpool(queue.enqueue_submission, existing.id)
+                except Exception as exc:  # noqa: BLE001 - prevent orphaned queued state on enqueue failure
+                    logger.error(
+                        "Failed to enqueue analysis for submission %s (%s)",
+                        existing.id,
+                        type(exc).__name__,
+                    )
+                    try:
+                        await repository.update_progress(
+                            existing.id,
+                            status="failed",
+                            error="Failed to enqueue analysis job",
+                        )
+                    except PyMongoError:
+                        logger.warning(
+                            "Could not mark submission %s as failed after enqueue error",
+                            existing.id,
+                        )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Unable to enqueue analysis job",
+                    ) from None
 
             return {
                 "submission_id": existing.id,

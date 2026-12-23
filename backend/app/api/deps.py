@@ -12,6 +12,7 @@ Routes ask for a repository instead of a collection:
 
 from app.db.client import get_database
 from app.db.repository import SubmissionRepository, ToolResultRepository
+from app.services.queue import AnalysisQueue
 
 
 def get_submission_repository() -> SubmissionRepository:
@@ -22,3 +23,8 @@ def get_submission_repository() -> SubmissionRepository:
 def get_tool_result_repository() -> ToolResultRepository:
     """Return a tool result repository bound to the shared database."""
     return ToolResultRepository(get_database())
+
+
+def get_analysis_queue() -> AnalysisQueue:
+    """Return an RQ-backed queue for enqueuing background analysis jobs."""
+    return AnalysisQueue()
