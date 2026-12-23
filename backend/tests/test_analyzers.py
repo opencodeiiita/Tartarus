@@ -609,6 +609,66 @@ def test_needs_password_skips_when_missing_and_never_exposes_secret(
 # ---------------------------------------------------------------------------
 
 
+def test_concurrent_executions_receive_isolated_instances(tmp_path: Path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    local_registry = AnalyzerRegistry()
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    @register_analyzer(target_registry=local_registry)
+    class StatefulAnalyzer(BaseAnalyzer):
+        name = "stateful_test"
+        label = "Stateful Test"
+        supported_mimes = ("image/png",)
+        timeout = 5.0
+
+        def __init__(self) -> None:
+            self.seen_filenames: list[str] = []
+            self.last_filename: str | None = None
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            # Deliberately mutate instance state and synchronize both threads
+            # so any shared instance would leak across concurrent uploads.
+            self.seen_filenames.append(ctx.filename)
+            self.last_filename = ctx.filename
+            barrier.wait()
+            return AnalyzerResult(
+                status="found",
+                summary=f"processed {self.last_filename}",
+                meta={
+                    "instance_id": id(self),
+                    "seen_filenames": list(self.seen_filenames),
+                    "last_filename": self.last_filename,
+                },
+            )
+
+    file_a = tmp_path / "upload_a.png"
+    file_b = tmp_path / "upload_b.png"
+    file_a.write_bytes(b"a")
+    file_b.write_bytes(b"b")
+
+    ctx_a = make_context(file_a, mime="image/png")
+    ctx_b = make_context(file_b, mime="image/png")
+
+    cls = local_registry.get_class("stateful_test")
+    assert cls is StatefulAnalyzer
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(run_analyzers, ctx_a, local_registry.list_classes())
+        fut_b = pool.submit(run_analyzers, ctx_b, local_registry.list_classes())
+        res_a = fut_a.result(timeout=5.0)["stateful_test"]
+        res_b = fut_b.result(timeout=5.0)["stateful_test"]
+
+    assert res_a.status == "found"
+    assert res_b.status == "found"
+    assert res_a.meta["instance_id"] != res_b.meta["instance_id"]
+    assert res_a.meta["seen_filenames"] == ["upload_a.png"]
+    assert res_b.meta["seen_filenames"] == ["upload_b.png"]
+    assert res_a.meta["last_filename"] == "upload_a.png"
+    assert res_b.meta["last_filename"] == "upload_b.png"
+
+
 def test_run_analyzers_uses_fresh_registered_classes_by_default(tmp_path: Path) -> None:
     sample = tmp_path / "sample.png"
     sample.write_bytes(b"hello")
