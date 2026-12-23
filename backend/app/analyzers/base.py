@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,6 +40,16 @@ class AnalyzerContext:
     password: str | None = None
     deep: bool = False
     work_dir: Path | None = None
+    cancel_event: threading.Event = field(
+        default_factory=threading.Event,
+        compare=False,
+        repr=False,
+    )
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Return ``True`` when execution has been cooperatively cancelled."""
+        return self.cancel_event.is_set()
 
     def __post_init__(self) -> None:
         if not isinstance(self.file_path, Path):

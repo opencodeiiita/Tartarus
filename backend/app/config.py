@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     mongodb_database: str = "tartarus"
     upload_dir: str = "uploads"
     max_upload_size: int = Field(default=20 * 1024 * 1024, gt=0)
+    analyzer_max_workers: int = Field(default=8, gt=0)
 
     upload_password_key: SecretStr | None = None
 

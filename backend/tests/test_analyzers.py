@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from app.analyzers import (
     VALID_ANALYZER_STATUSES,
     AnalyzerContext,
+    AnalyzerExecutor,
     AnalyzerRegistrationError,
     AnalyzerRegistry,
     AnalyzerResult,
@@ -713,3 +714,203 @@ def test_execute_analyzer_redacts_password_from_exceptions_and_logs(
     assert secret not in caplog.text
     assert "leaking_pw" in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Bounded concurrency, cooperative cancellation, and TimeoutError tests
+# ---------------------------------------------------------------------------
+
+
+def test_plugin_raising_timeout_error_returns_error_not_timeout(tmp_path: Path) -> None:
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"data")
+
+    class PluginTimeoutErrorAnalyzer(BaseAnalyzer):
+        name = "plugin_timeout_error"
+        label = "Plugin TimeoutError"
+        supported_mimes = ("image/png",)
+        timeout = 5.0
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            raise TimeoutError("upstream socket timed out")
+
+    result = execute_analyzer(
+        PluginTimeoutErrorAnalyzer, make_context(sample, mime="image/png")
+    )
+
+    assert result.status == "error"
+    assert result.meta["exception_type"] == "TimeoutError"
+    assert "upstream socket timed out" in result.summary
+
+
+def test_bounded_executor_retains_slot_until_timed_out_task_finishes(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"data")
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    observed_cancel = threading.Event()
+    late_side_effect: list[str] = []
+
+    class BlockingAnalyzer(BaseAnalyzer):
+        name = "blocking"
+        label = "Blocking"
+        supported_mimes = ("image/png",)
+        timeout = 0.05
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            started.set()
+            # Wait until released by the test (simulating slow work),
+            # then check cooperative cancellation before side effects.
+            release.wait(timeout=5.0)
+            if ctx.is_cancelled:
+                observed_cancel.set()
+            else:
+                late_side_effect.append("should_not_happen")
+            finished.set()
+            return AnalyzerResult(status="found", summary="late success")
+
+    executor = AnalyzerExecutor(max_workers=1)
+    try:
+        timeout_result = execute_analyzer(
+            BlockingAnalyzer,
+            make_context(sample, mime="image/png"),
+            executor=executor,
+        )
+        assert timeout_result.status == "timeout"
+        assert started.wait(timeout=2.0)
+
+        # Timed-out task is still running, so it retains its capacity slot.
+        assert executor.in_flight == 1
+
+        # New execution while saturated fails predictably with capacity_exhausted.
+        saturated_result = execute_analyzer(
+            FileSizeAnalyzer,
+            make_context(sample, mime="image/png"),
+            executor=executor,
+        )
+        assert saturated_result.status == "error"
+        assert saturated_result.meta["error"] == "capacity_exhausted"
+        assert executor.in_flight == 1
+
+        # Release the timed-out worker; it observes cancellation and frees slot.
+        release.set()
+        assert finished.wait(timeout=2.0)
+        assert observed_cancel.is_set()
+        assert late_side_effect == []
+        # Returned timeout_result remains unchanged ("timeout", not "found").
+        assert timeout_result.status == "timeout"
+
+        # Wait briefly for done_callback to decrement in_flight on the worker thread.
+        deadline = time.monotonic() + 2.0
+        while executor.in_flight != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert executor.in_flight == 0
+
+        # Capacity is now available again for normal execution.
+        ok_result = execute_analyzer(
+            FileSizeAnalyzer,
+            make_context(sample, mime="image/png"),
+            executor=executor,
+        )
+        assert ok_result.status == "found"
+        assert executor.in_flight == 0
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+
+def test_multiple_timed_out_analyzers_never_exceed_max_workers(tmp_path: Path) -> None:
+    import threading
+
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"data")
+
+    release = threading.Event()
+    all_started = threading.Barrier(3, timeout=5.0)  # 2 workers + test thread
+
+    class SlowWorkerAnalyzer(BaseAnalyzer):
+        name = "slow_worker"
+        label = "Slow Worker"
+        supported_mimes = ("image/png",)
+        timeout = 0.05
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            all_started.wait()
+            release.wait(timeout=5.0)
+            return AnalyzerResult(status="found")
+
+    executor = AnalyzerExecutor(max_workers=2)
+    try:
+        res1 = execute_analyzer(
+            SlowWorkerAnalyzer, make_context(sample, mime="image/png"), executor=executor
+        )
+        res2 = execute_analyzer(
+            SlowWorkerAnalyzer, make_context(sample, mime="image/png"), executor=executor
+        )
+        assert res1.status == "timeout"
+        assert res2.status == "timeout"
+        all_started.wait()
+        assert executor.in_flight == 2
+
+        # Third request cannot exceed max_workers=2.
+        res3 = execute_analyzer(
+            SlowWorkerAnalyzer, make_context(sample, mime="image/png"), executor=executor
+        )
+        assert res3.status == "error"
+        assert res3.meta["error"] == "capacity_exhausted"
+        assert executor.in_flight == 2
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert executor.in_flight == 0
+
+
+def test_capacity_released_on_submission_failure_and_pre_exec_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import Future
+
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"data")
+
+    # 1. Submission failure releases permit cleanly.
+    executor = AnalyzerExecutor(max_workers=1)
+    try:
+        def failing_submit(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("pool submit failed")
+
+        monkeypatch.setattr(executor._pool, "submit", failing_submit)
+        fail_res = execute_analyzer(
+            FileSizeAnalyzer, make_context(sample, mime="image/png"), executor=executor
+        )
+        assert fail_res.status == "error"
+        assert fail_res.meta["error"] == "submission_failed"
+        assert executor.in_flight == 0
+    finally:
+        executor.shutdown(wait=True)
+
+    # 2. Pre-execution cancellation (future.cancel() == True) releases permit once.
+    executor2 = AnalyzerExecutor(max_workers=1)
+    try:
+        pending_future: Future[AnalyzerResult] = Future()
+        monkeypatch.setattr(executor2._pool, "submit", lambda *_a, **_kw: pending_future)
+        monkeypatch.setattr(
+            "app.analyzers.filtering.wait",
+            lambda futs, timeout=None: (set(), set(futs)),
+        )
+
+        cancel_res = execute_analyzer(
+            FileSizeAnalyzer, make_context(sample, mime="image/png"), executor=executor2
+        )
+        assert cancel_res.status == "timeout"
+        assert pending_future.cancelled()
+        assert executor2.in_flight == 0
+    finally:
+        executor2.shutdown(wait=True)
