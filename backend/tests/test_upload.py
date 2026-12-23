@@ -11,7 +11,7 @@ from PIL import Image
 from pydantic import SecretStr
 from pymongo.errors import PyMongoError
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_analysis_queue, get_submission_repository
 from app.config import settings
 from app.main import app
 from app.services.passwords import decrypt_password
@@ -36,10 +36,23 @@ class FakeRepository:
         key = (submission.sha256, submission.options_hash)
         return self.submissions.setdefault(key, submission)
 
+    async def update_progress(self, submission_id, **kwargs):
+        return True
+
+
+class FakeQueue:
+    def __init__(self):
+        self.enqueued = []
+
+    def enqueue_submission(self, submission_id):
+        self.enqueued.append(submission_id)
+        return f"analyze:{submission_id}"
+
 
 @pytest.fixture
 def upload_client(tmp_path, monkeypatch):
     repository = FakeRepository()
+    queue = FakeQueue()
 
     monkeypatch.setattr(
         settings, "upload_password_key",
@@ -49,11 +62,13 @@ def upload_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "max_upload_size", 1024 * 1024)
 
     app.dependency_overrides[get_submission_repository] = lambda: repository
+    app.dependency_overrides[get_analysis_queue] = lambda: queue
 
     try:
         yield TestClient(app), repository, tmp_path
     finally:
         app.dependency_overrides.pop(get_submission_repository, None)
+        app.dependency_overrides.pop(get_analysis_queue, None)
 
 
 def image_bytes(image_format="PNG"):
