@@ -94,7 +94,13 @@ def register_analyzer[T: BaseAnalyzer](
     dest = target_registry if target_registry is not None else registry
 
     def decorator(cls: type[T]) -> type[T]:
-        return dest.register(cls)
+        registered = dest.register(cls)
+        if target_registry is None:
+            # Mark classes registered for the default registry so
+            # discover_analyzers() can restore them after registry.clear()
+            # even when the module is already cached in sys.modules.
+            registered._tartarus_auto_register = True  # type: ignore[attr-defined]
+        return registered
 
     if analyzer_cls is not None:
         return decorator(analyzer_cls)
@@ -104,14 +110,20 @@ def register_analyzer[T: BaseAnalyzer](
 def discover_analyzers(
     package_name: str = "app.analyzers",
     package_path: Path | None = None,
+    *,
+    target_registry: AnalyzerRegistry | None = None,
 ) -> list[str]:
     """Import all analyzer modules under ``package_name`` in deterministic order.
 
     Skips private modules (starting with ``_``) and core framework modules.
     Import errors are logged and re-raised so broken plugins are never hidden.
+    Also re-registers ``@register_analyzer`` classes defined in already-cached
+    modules so discovery remains idempotent and works after ``registry.clear()``.
     """
     if package_path is None:
         package_path = Path(__file__).resolve().parent
+
+    dest = target_registry if target_registry is not None else registry
 
     module_names = sorted(
         info.name
@@ -123,10 +135,20 @@ def discover_analyzers(
     for module_name in module_names:
         full_name = f"{package_name}.{module_name}"
         try:
-            importlib.import_module(full_name)
+            module = importlib.import_module(full_name)
         except Exception:
             logger.exception("Failed to import analyzer module %s", full_name)
             raise
+
+        for obj in vars(module).values():
+            if (
+                isinstance(obj, type)
+                and issubclass(obj, BaseAnalyzer)
+                and getattr(obj, "__module__", None) == module.__name__
+                and getattr(obj, "_tartarus_auto_register", False)
+            ):
+                dest.register(obj)
+
         imported.append(full_name)
 
     return imported

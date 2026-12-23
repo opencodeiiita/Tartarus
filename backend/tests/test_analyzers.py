@@ -136,6 +136,8 @@ def test_analyzer_context_normalizes_path_and_mime(tmp_path: Path) -> None:
 
 
 def test_discover_analyzers_finds_file_size_deterministically() -> None:
+    from app.analyzers.registry import registry
+
     imported_first = discover_analyzers()
     imported_second = discover_analyzers()
 
@@ -148,6 +150,29 @@ def test_discover_analyzers_finds_file_size_deterministically() -> None:
     assert FileSizeAnalyzer in list_analyzer_classes()
     names = [analyzer.name for analyzer in list_analyzers()]
     assert names == sorted(names)
+    assert len(names) == len(set(names))
+    assert registry.get_class("file_size") is FileSizeAnalyzer
+
+
+def test_discover_clear_discover_restores_registrations() -> None:
+    from app.analyzers.registry import registry
+
+    discover_analyzers()
+    initial_classes = list_analyzer_classes()
+    assert FileSizeAnalyzer in initial_classes
+
+    registry.clear()
+    assert list_analyzer_classes() == []
+    assert get_analyzer_class("file_size") is None
+
+    discover_analyzers()
+    restored_classes = list_analyzer_classes()
+    assert restored_classes == initial_classes
+    assert get_analyzer_class("file_size") is FileSizeAnalyzer
+
+    # Repeated discovery without clearing remains idempotent with no duplicates.
+    discover_analyzers()
+    assert list_analyzer_classes() == initial_classes
 
 
 def test_registry_register_and_retrieve() -> None:
