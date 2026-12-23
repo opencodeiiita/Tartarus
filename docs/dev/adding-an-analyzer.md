@@ -47,6 +47,7 @@ Every analyzer subclasses `app.analyzers.BaseAnalyzer` and implements `run(self,
 - `ctx.password` (`str | None`): optional plaintext passphrase (defaults to `None`).
 - `ctx.deep` (`bool`): whether deep analysis mode was requested (defaults to `False`).
 - `ctx.work_dir` (`Path | None`): optional scratch directory for extracted artifacts (defaults to `None`).
+- `ctx.cancel_event` (`threading.Event`) and `ctx.is_cancelled` (`bool`): cooperative cancellation signal set when an execution exceeds `timeout`.
 
 Database handles, application settings, and encrypted secrets are intentionally excluded from `AnalyzerContext`.
 
@@ -66,12 +67,17 @@ Database handles, application settings, and encrypted secrets are intentionally 
 
 ---
 
-## 5. How automatic registration works
+## 5. How automatic registration and instance lifecycle work
 
 1. Decorate your class with `@register_analyzer` from `app.analyzers.registry`.
 2. Calling `discover_analyzers()` imports every non-private module in `app/analyzers/` in sorted filename order (skipping `_`-prefixed files and internal framework modules).
-3. Each `@register_analyzer` class is validated (`validate_analyzer_class`), instantiated, and stored in the `registry` by `name`.
+3. Each `@register_analyzer` class is validated (`validate_analyzer_class`) and stored **as a class** in the `registry` by `name` (never as a globally shared mutable instance).
 4. Duplicate names across different classes raise `AnalyzerRegistrationError`, and import errors in a plugin module are logged and re-raised rather than hidden.
+5. **Idempotent discovery & rediscovery**: `discover_analyzers()` is idempotent and also re-registers `@register_analyzer` classes from already-imported modules, so calling `discover_analyzers()` again after `registry.clear()` restores all plugin registrations without requiring module reloads.
+6. **Per-execution instance lifecycle & thread safety**:
+   - `get_analyzer_class(name)` / `list_analyzer_classes()` return the registered classes; `create_analyzer(name)` / `get_analyzer(name)` / `list_analyzers()` instantiate fresh objects on every call.
+   - `execute_analyzer(analyzer_cls, ctx)` and `run_analyzers(ctx)` create a **fresh analyzer instance per upload/execution**, preventing cross-request state leakage when multiple uploads run concurrently.
+   - Keep class-level attributes (`name`, `label`, `supported_mimes`, `needs_password`, `deep_only`, `timeout`) immutable (e.g., use tuples for `supported_mimes`), and keep all request-specific data in `ctx` or local variables inside `run(ctx)` rather than mutating class attributes or module-level globals.
 
 ---
 
@@ -96,12 +102,15 @@ Ineligible analyzers are never executed (`run()` is not called) and receive `Ana
 
 ---
 
-## 8. How timeouts and errors are handled
+## 8. How timeouts, concurrency, and errors are handled
 
 When executed through `execute_analyzer(analyzer, ctx)` or `run_analyzers(ctx, analyzers)`:
 
-- **Timeouts**: `analyzer.timeout` is enforced by `execute_analyzer`, which returns `AnalyzerResult(status="timeout", summary=..., meta={"timeout_seconds": ...})` promptly if exceeded. Note that `ThreadPoolExecutor` cannot forcibly terminate a hung pure-Python thread; keep Python work bounded and use `app.utils.runner.run_tool` for external CLI tools so child process groups are terminated cleanly.
-- **Unhandled exceptions**: Caught and converted to `AnalyzerResult(status="error", summary=..., meta={"exception_type": ...})` so one broken analyzer never corrupts other results.
+- **Global concurrency limit**: All analyzer runs share a globally bounded `AnalyzerExecutor` sized by `settings.analyzer_max_workers` (`ANALYZER_MAX_WORKERS`, default `8`). If all slots are occupied (including by timed-out tasks still finishing), new executions fail predictably with `AnalyzerResult(status="error", meta={"error": "capacity_exhausted", ...})`.
+- **Timeouts & cooperative cancellation**: `execute_analyzer` uses `concurrent.futures.wait()` to enforce `analyzer.timeout`. When the deadline expires, it sets `ctx.cancel_event` (`ctx.is_cancelled == True`), attempts `future.cancel()` (if not yet started), and returns `AnalyzerResult(status="timeout", summary=..., meta={"timeout_seconds": ...})`. Any late result from a timed-out task is discarded and cannot overwrite the returned timeout result.
+- **Why running threads cannot be forcibly stopped**: Python cannot forcibly kill an already-running thread, so a timed-out task retains its capacity slot until it actually returns. Plugins must check `ctx.is_cancelled` before expensive loops or side effects, and external CLI tools requiring hard termination must use `app.utils.runner.run_tool` (subprocess process-group isolation).
+- **Plugin `TimeoutError` vs. executor timeout**: Because `concurrent.futures.wait()` checks completion unambiguously, a plugin that raises `TimeoutError` before the deadline is classified as an ordinary plugin exception (`status="error"`, `meta={"exception_type": "TimeoutError"}`), not an executor timeout (`status="timeout"`).
+- **Unhandled exceptions & secret redaction**: Caught and converted to `AnalyzerResult(status="error", summary=..., meta={"exception_type": ...})` with any exact `ctx.password` occurrences redacted to `[REDACTED]`. Logs record only the analyzer name and exception type—never raw messages or tracebacks.
 - **Expected file errors**: Inside `run()`, handle predictable errors (such as `FileNotFoundError` or `OSError`) and return `AnalyzerResult(status="error", ...)` with a clear summary.
 
 > **Security note:** Never use `shell=True` in `subprocess` calls (CI enforces this with an AST check). For external CLI tools, use `app.utils.runner.run_tool`.
