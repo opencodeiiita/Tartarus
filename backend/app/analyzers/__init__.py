@@ -8,6 +8,7 @@ from app.analyzers.base import (
     BaseAnalyzer,
 )
 from app.analyzers.filtering import (
+    AnalyzerLike,
     EligibilityDecision,
     FilterResult,
     check_eligibility,
@@ -19,8 +20,11 @@ from app.analyzers.filtering import (
 from app.analyzers.registry import (
     AnalyzerRegistrationError,
     AnalyzerRegistry,
+    create_analyzer,
     discover_analyzers,
     get_analyzer,
+    get_analyzer_class,
+    list_analyzer_classes,
     list_analyzers,
     register_analyzer,
     registry,
@@ -29,6 +33,7 @@ from app.analyzers.registry import (
 __all__ = [
     "VALID_ANALYZER_STATUSES",
     "AnalyzerContext",
+    "AnalyzerLike",
     "AnalyzerRegistrationError",
     "AnalyzerRegistry",
     "AnalyzerResult",
@@ -37,9 +42,12 @@ __all__ = [
     "EligibilityDecision",
     "FilterResult",
     "check_eligibility",
+    "create_analyzer",
     "discover_analyzers",
     "execute_analyzer",
     "get_analyzer",
+    "get_analyzer_class",
+    "list_analyzer_classes",
     "list_analyzers",
     "mime_matches",
     "register_analyzer",

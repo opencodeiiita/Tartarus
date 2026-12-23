@@ -18,9 +18,12 @@ from app.analyzers import (
     AnalyzerResult,
     BaseAnalyzer,
     check_eligibility,
+    create_analyzer,
     discover_analyzers,
     execute_analyzer,
     get_analyzer,
+    get_analyzer_class,
+    list_analyzer_classes,
     list_analyzers,
     mime_matches,
     register_analyzer,
@@ -138,6 +141,10 @@ def test_discover_analyzers_finds_file_size_deterministically() -> None:
     assert "app.analyzers.file_size" in imported_first
     assert imported_first == imported_second
     assert isinstance(get_analyzer("file_size"), FileSizeAnalyzer)
+    assert isinstance(create_analyzer("file_size"), FileSizeAnalyzer)
+    assert create_analyzer("file_size") is not create_analyzer("file_size")
+    assert get_analyzer_class("file_size") is FileSizeAnalyzer
+    assert FileSizeAnalyzer in list_analyzer_classes()
     names = [analyzer.name for analyzer in list_analyzers()]
     assert names == sorted(names)
 
@@ -154,9 +161,15 @@ def test_registry_register_and_retrieve() -> None:
         def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
             return AnalyzerResult(status="nothing")
 
-    retrieved = local_registry.get("sample_tool")
-    assert isinstance(retrieved, SampleAnalyzer)
+    assert local_registry.get_class("sample_tool") is SampleAnalyzer
+    first = local_registry.create("sample_tool")
+    second = local_registry.get("sample_tool")
+    assert isinstance(first, SampleAnalyzer)
+    assert isinstance(second, SampleAnalyzer)
+    assert first is not second
     assert local_registry.get("missing") is None
+    assert local_registry.get_class("missing") is None
+    assert local_registry.list_classes() == [SampleAnalyzer]
     assert [a.name for a in local_registry.list()] == ["sample_tool"]
 
 
@@ -589,3 +602,19 @@ def test_needs_password_skips_when_missing_and_never_exposes_secret(
     assert secret not in ok_result.summary
     assert secret not in ok_result.output
     assert secret not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Per-execution instance lifecycle & concurrency tests
+# ---------------------------------------------------------------------------
+
+
+def test_run_analyzers_uses_fresh_registered_classes_by_default(tmp_path: Path) -> None:
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"hello")
+    discover_analyzers()
+
+    results = run_analyzers(make_context(sample, mime="image/png"))
+    assert "file_size" in results
+    assert results["file_size"].status == "found"
+    assert results["file_size"].meta["size_bytes"] == 5

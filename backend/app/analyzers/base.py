@@ -68,7 +68,13 @@ class AnalyzerResult(BaseModel):
 
 
 class BaseAnalyzer(ABC):
-    """Abstract base class that all Tartarus analyzer plugins must implement."""
+    """Abstract base class that all Tartarus analyzer plugins must implement.
+
+    Class attributes (``name``, ``label``, ``supported_mimes``, ``needs_password``,
+    ``deep_only``, ``timeout``) are shared immutable configuration. A fresh
+    instance is created per execution; plugins should still keep request-specific
+    state in ``AnalyzerContext`` or local variables inside ``run()``.
+    """
 
     name: str
     label: str

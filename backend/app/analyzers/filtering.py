@@ -9,8 +9,11 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
+from app.analyzers.registry import list_analyzer_classes
 
 logger = logging.getLogger(__name__)
+
+type AnalyzerLike = BaseAnalyzer | type[BaseAnalyzer]
 
 
 @dataclass(frozen=True)
@@ -25,7 +28,7 @@ class EligibilityDecision:
 class SkippedAnalyzer:
     """Record of an analyzer that was skipped before execution."""
 
-    analyzer: BaseAnalyzer
+    analyzer: AnalyzerLike
     reason: str
 
 
@@ -33,7 +36,7 @@ class SkippedAnalyzer:
 class FilterResult:
     """Partitioned analyzers after applying mode and MIME eligibility rules."""
 
-    eligible: list[BaseAnalyzer]
+    eligible: list[AnalyzerLike]
     skipped: list[SkippedAnalyzer]
 
 
@@ -80,7 +83,7 @@ def mime_matches(supported_mimes: Sequence[str], file_mime: str) -> bool:
 
 
 def check_eligibility(
-    analyzer: BaseAnalyzer,
+    analyzer: AnalyzerLike,
     mime: str,
     deep: bool = False,
     has_password: bool = False,
@@ -109,13 +112,13 @@ def check_eligibility(
 
 
 def select_analyzers(
-    analyzers: Sequence[BaseAnalyzer],
+    analyzers: Sequence[AnalyzerLike],
     mime: str,
     deep: bool = False,
     has_password: bool = False,
 ) -> FilterResult:
     """Partition ``analyzers`` into eligible and skipped lists."""
-    eligible: list[BaseAnalyzer] = []
+    eligible: list[AnalyzerLike] = []
     skipped: list[SkippedAnalyzer] = []
 
     for analyzer in analyzers:
@@ -135,8 +138,16 @@ def select_analyzers(
     return FilterResult(eligible=eligible, skipped=skipped)
 
 
-def execute_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult:
-    """Run one analyzer if eligible, enforcing a non-blocking timeout wait.
+def _run_analyzer_instance(
+    analyzer: AnalyzerLike, ctx: AnalyzerContext
+) -> AnalyzerResult:
+    """Instantiate ``analyzer`` if it is a class, then execute ``run(ctx)``."""
+    instance = analyzer() if isinstance(analyzer, type) else analyzer
+    return instance.run(ctx)
+
+
+def execute_analyzer(analyzer: AnalyzerLike, ctx: AnalyzerContext) -> AnalyzerResult:
+    """Run one analyzer if eligible, creating a fresh instance when given a class.
 
     Note:
         Uses ``ThreadPoolExecutor`` so the caller receives ``status='timeout'``
@@ -158,7 +169,7 @@ def execute_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerRe
         )
 
     pool = ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(analyzer.run, ctx)
+    future = pool.submit(_run_analyzer_instance, analyzer, ctx)
     try:
         result = future.result(timeout=analyzer.timeout)
     except FuturesTimeoutError:
@@ -198,15 +209,18 @@ def execute_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerRe
 
 def run_analyzers(
     ctx: AnalyzerContext,
-    analyzers: Sequence[BaseAnalyzer],
+    analyzers: Sequence[AnalyzerLike] | None = None,
 ) -> dict[str, AnalyzerResult]:
-    """Execute all ``analyzers`` for ``ctx``, returning results keyed by analyzer name.
+    """Execute ``analyzers`` (or all registered analyzer classes) for ``ctx``.
 
     Ineligible analyzers are recorded with ``status='skipped'`` without being
-    executed. Each analyzer runs in isolation so one failure never corrupts
-    the remaining results.
+    executed. Each analyzer class is instantiated per execution and isolated so
+    one failure or concurrent upload never corrupts another.
     """
+    targets: Sequence[AnalyzerLike] = (
+        list_analyzer_classes() if analyzers is None else analyzers
+    )
     results: dict[str, AnalyzerResult] = {}
-    for analyzer in analyzers:
+    for analyzer in targets:
         results[analyzer.name] = execute_analyzer(analyzer, ctx)
     return results

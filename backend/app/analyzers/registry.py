@@ -27,13 +27,13 @@ class AnalyzerRegistrationError(ValueError):
 
 
 class AnalyzerRegistry:
-    """Thread-safe-by-convention registry storing discovered analyzer instances."""
+    """Registry storing validated analyzer classes and creating per-execution instances."""
 
     def __init__(self) -> None:
-        self._analyzers: dict[str, BaseAnalyzer] = {}
+        self._analyzers: dict[str, type[BaseAnalyzer]] = {}
 
     def register[T: BaseAnalyzer](self, analyzer_cls: type[T]) -> type[T]:
-        """Validate, instantiate, and register an analyzer class."""
+        """Validate and register an analyzer class without sharing a global instance."""
         try:
             validate_analyzer_class(analyzer_cls)
         except (TypeError, ValueError) as exc:
@@ -42,25 +42,40 @@ class AnalyzerRegistry:
         name = analyzer_cls.name
         existing = self._analyzers.get(name)
         if existing is not None:
-            if type(existing) is analyzer_cls:
+            if existing is analyzer_cls:
                 return analyzer_cls
             raise AnalyzerRegistrationError(
                 f"Duplicate analyzer name {name!r}: "
-                f"already registered by {type(existing).__name__}, "
+                f"already registered by {existing.__name__}, "
                 f"cannot register {analyzer_cls.__name__}"
             )
 
-        self._analyzers[name] = analyzer_cls()
+        self._analyzers[name] = analyzer_cls
         logger.debug("Registered analyzer %r (%s)", name, analyzer_cls.__name__)
         return analyzer_cls
 
-    def get(self, name: str) -> BaseAnalyzer | None:
-        """Return a registered analyzer by name, or ``None`` if not found."""
+    def get_class(self, name: str) -> type[BaseAnalyzer] | None:
+        """Return a registered analyzer class by name, or ``None`` if not found."""
         return self._analyzers.get(name)
 
-    def list(self) -> list[BaseAnalyzer]:
-        """Return all registered analyzers in deterministic name order."""
+    def create(self, name: str) -> BaseAnalyzer | None:
+        """Create and return a fresh analyzer instance by name, or ``None``."""
+        analyzer_cls = self._analyzers.get(name)
+        if analyzer_cls is None:
+            return None
+        return analyzer_cls()
+
+    def get(self, name: str) -> BaseAnalyzer | None:
+        """Return a fresh analyzer instance by name, or ``None`` if not found."""
+        return self.create(name)
+
+    def list_classes(self) -> list[type[BaseAnalyzer]]:
+        """Return all registered analyzer classes in deterministic name order."""
         return [self._analyzers[name] for name in sorted(self._analyzers)]
+
+    def list(self) -> list[BaseAnalyzer]:
+        """Return fresh instances of all registered analyzers in deterministic order."""
+        return [self._analyzers[name]() for name in sorted(self._analyzers)]
 
     def clear(self) -> None:
         """Remove all registered analyzers (primarily for isolated tests)."""
@@ -117,11 +132,26 @@ def discover_analyzers(
     return imported
 
 
+def get_analyzer_class(name: str) -> type[BaseAnalyzer] | None:
+    """Return a registered analyzer class from the default registry by name."""
+    return registry.get_class(name)
+
+
+def create_analyzer(name: str) -> BaseAnalyzer | None:
+    """Create a fresh analyzer instance from the default registry by name."""
+    return registry.create(name)
+
+
 def get_analyzer(name: str) -> BaseAnalyzer | None:
-    """Return a registered analyzer from the default registry by name."""
+    """Return a fresh analyzer instance from the default registry by name."""
     return registry.get(name)
 
 
+def list_analyzer_classes() -> list[type[BaseAnalyzer]]:
+    """Return all registered analyzer classes from the default registry."""
+    return registry.list_classes()
+
+
 def list_analyzers() -> list[BaseAnalyzer]:
-    """Return all registered analyzers from the default registry."""
+    """Return fresh instances of all registered analyzers from the default registry."""
     return registry.list()
