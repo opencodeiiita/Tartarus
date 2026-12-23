@@ -678,3 +678,38 @@ def test_run_analyzers_uses_fresh_registered_classes_by_default(tmp_path: Path) 
     assert "file_size" in results
     assert results["file_size"].status == "found"
     assert results["file_size"].meta["size_bytes"] == 5
+
+
+def test_execute_analyzer_redacts_password_from_exceptions_and_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"data")
+    secret = "super-secret-test-123"
+
+    class LeakingExceptionAnalyzer(BaseAnalyzer):
+        name = "leaking_pw"
+        label = "Leaking Password"
+        supported_mimes = ("image/png",)
+        needs_password = True
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            raise RuntimeError(
+                f"tool rejected passphrase {ctx.password!r} "
+                f"(retry with {ctx.password} failed)"
+            )
+
+    ctx = make_context(sample, mime="image/png", password=secret)
+    with caplog.at_level("DEBUG", logger="app.analyzers"):
+        result = execute_analyzer(LeakingExceptionAnalyzer, ctx)
+
+    assert result.status == "error"
+    assert result.meta["exception_type"] == "RuntimeError"
+    assert result.summary.count("[REDACTED]") == 2
+    assert secret not in result.summary
+    assert secret not in result.output
+    assert secret not in str(result.meta)
+
+    assert secret not in caplog.text
+    assert "leaking_pw" in caplog.text
+    assert "RuntimeError" in caplog.text

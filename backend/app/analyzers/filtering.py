@@ -138,6 +138,14 @@ def select_analyzers(
     return FilterResult(eligible=eligible, skipped=skipped)
 
 
+def _sanitize_exception_message(exc: BaseException, password: str | None) -> str:
+    """Return ``str(exc)`` with any exact ``password`` occurrences redacted."""
+    message = str(exc)
+    if password:
+        return message.replace(password, "[REDACTED]")
+    return message
+
+
 def _run_analyzer_instance(
     analyzer: AnalyzerLike, ctx: AnalyzerContext
 ) -> AnalyzerResult:
@@ -183,12 +191,17 @@ def execute_analyzer(analyzer: AnalyzerLike, ctx: AnalyzerContext) -> AnalyzerRe
             summary=f"Analyzer timed out after {analyzer.timeout:g}s",
             meta={"timeout_seconds": analyzer.timeout},
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - isolate plugin failures without logging traceback/secrets
         pool.shutdown(wait=False)
-        logger.exception("Analyzer %r raised an unhandled exception", analyzer.name)
+        sanitized_message = _sanitize_exception_message(exc, ctx.password)
+        logger.error(
+            "Analyzer %r raised %s",
+            analyzer.name,
+            type(exc).__name__,
+        )
         return AnalyzerResult(
             status="error",
-            summary=f"Analyzer failed: {exc}",
+            summary=f"Analyzer failed: {sanitized_message}",
             meta={"exception_type": type(exc).__name__},
         )
     else:
