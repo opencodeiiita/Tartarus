@@ -71,6 +71,38 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
+    async def update_progress(
+        self,
+        submission_id: str,
+        *,
+        status: SubmissionStatus | None = None,
+        progress: int | None = None,
+        total_analyzers: int | None = None,
+        error: str | None = None,
+        clear_error: bool = False,
+    ) -> bool:
+        """Atomically update submission status, progress, and error metadata."""
+        updates: dict[str, object] = {}
+        if status is not None:
+            updates["status"] = status
+        if progress is not None:
+            updates["progress"] = progress
+        if total_analyzers is not None:
+            updates["total_analyzers"] = total_analyzers
+        if clear_error:
+            updates["error"] = None
+        elif error is not None:
+            updates["error"] = error
+
+        if not updates:
+            return False
+
+        result = await self._collection.update_one(
+            {"_id": submission_id},
+            {"$set": updates},
+        )
+        return result.matched_count == 1
+
 
 class ToolResultRepository:
     """Reads and writes for analyzer results."""
@@ -89,6 +121,22 @@ class ToolResultRepository:
         document = result.to_document()
         document["expires_at"] = submission["expires_at"]
         await self._collection.insert_one(document)
+        return result
+
+    async def upsert_for_submission(self, result: ToolResult) -> ToolResult:
+        """Insert or replace one tool result for a submission (retry-safe)."""
+        submission = await self._submissions.find_one(
+            {"_id": result.submission_id}, {"expires_at": 1}
+        )
+        if submission is None:
+            raise ValueError("Cannot store a result for a missing submission")
+        document = result.to_document()
+        document["expires_at"] = submission["expires_at"]
+        await self._collection.replace_one(
+            {"submission_id": result.submission_id, "tool": result.tool},
+            document,
+            upsert=True,
+        )
         return result
 
     async def list_for_submission(self, submission_id: str) -> list[ToolResult]:

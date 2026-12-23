@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SubmissionStatus = Literal["queued", "running", "completed", "failed", "expired"]
+SubmissionStatus = Literal["queued", "running", "done", "completed", "failed", "expired"]
 
 
 def hash_options(options: Mapping[str, Any]) -> str:
@@ -39,6 +39,9 @@ class Submission(BaseModel):
     mime: str = Field(pattern=r"^image/[a-z0-9][a-z0-9.+-]*$")
     size: int = Field(gt=0)
     status: SubmissionStatus = "queued"
+    progress: int = Field(default=0, ge=0, le=100)
+    total_analyzers: int | None = Field(default=None, ge=0)
+    error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: datetime
     options: dict[str, Any] = Field(default_factory=dict)
