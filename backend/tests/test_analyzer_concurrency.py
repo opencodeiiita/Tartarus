@@ -16,6 +16,7 @@ from app.analyzers import (
     AnalyzerResult,
     BoundedAnalyzerRunner,
     configure_max_concurrent_analyzers,
+    run_analyzer,
     run_analyzer_bounded,
     run_analyzers_bounded,
 )
@@ -100,7 +101,9 @@ def test_configurable_concurrency_limit_enforces_peak_active(
     peak = 0
     entered_two = threading.Event()
 
-    def fake_run_analyzer(analyzer, ctx: AnalyzerContext) -> AnalyzerResult:
+    def fake_run_analyzer(
+        analyzer, ctx: AnalyzerContext, *, cancel_event=None
+    ) -> AnalyzerResult:
         nonlocal active, peak
         with active_lock:
             active += 1
@@ -170,7 +173,9 @@ def test_case_a_cancellation_before_execution_never_spawns(
     started = threading.Event()
     release = threading.Event()
 
-    def blocking_run(analyzer, ctx: AnalyzerContext) -> AnalyzerResult:
+    def blocking_run(
+        analyzer, ctx: AnalyzerContext, *, cancel_event=None
+    ) -> AnalyzerResult:
         started.set()
         release.wait(timeout=5.0)
         return AnalyzerResult(status="nothing", summary="done")
@@ -238,9 +243,9 @@ def test_case_b_cancellation_during_execution_terminates_child_process(
 def test_case_c_cancellation_during_timeout_cleanup_waits_for_reap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.analyzers import concurrency as conc_mod
+    from app.analyzers import registry as reg_mod
 
-    orig_terminate = conc_mod._terminate_process_group
+    orig_terminate = reg_mod._terminate_process_group
     cleanup_entered = threading.Event()
     allow_cleanup_finish = threading.Event()
 
@@ -249,7 +254,7 @@ def test_case_c_cancellation_during_timeout_cleanup_waits_for_reap(
         allow_cleanup_finish.wait(timeout=5.0)
         orig_terminate(process)
 
-    monkeypatch.setattr(conc_mod, "_terminate_process_group", slow_terminate)
+    monkeypatch.setattr(reg_mod, "_terminate_process_group", slow_terminate)
 
     runner = BoundedAnalyzerRunner(max_concurrent=1)
     ctx = _make_ctx(tmp_path, "cancel_cleanup")
@@ -331,3 +336,12 @@ def test_marker_sleep_analyzer_runs_within_concurrency_limit(tmp_path: Path) -> 
     assert all(r.status == "found" for r in results)
     assert runner.peak_active <= 2
     assert runner.active_count == 0
+
+
+def test_run_analyzer_original_two_arg_signature_backward_compatible(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path, "compat", b"hello")
+    res = run_analyzer(IsoFileSizeAnalyzer(), ctx)
+    assert res.status == "nothing"
+    assert res.meta["size_bytes"] == 5

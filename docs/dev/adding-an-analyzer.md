@@ -169,12 +169,12 @@ uv run pytest
 
 ## 7. Bounded Concurrency and Resource Management
 
-Analyzer execution is bounded across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, which wraps PR #175's process-isolated `run_analyzer()` without modifying `registry.py`:
+Analyzer execution is bounded across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, which wraps PR #175's process-isolated `run_analyzer()`:
 
 - **Configurable limit**: Set `ANALYZER_MAX_WORKERS` (or `settings.analyzer_max_workers`, positive integer, default `8`) or call `configure_max_concurrent_analyzers(n)`.
 - **Acquiring capacity**: `BoundedAnalyzerRunner.run()` skips ineligible analyzers before acquiring a `BoundedSemaphore` permit. Waiting callers poll for a slot while checking `cancel_event`.
 - **Cancellation before execution**: If `cancel_event` is set while waiting for a slot, the caller returns `AnalyzerResult(status="skipped", summary="Cancelled before execution")` without spawning a subprocess or leaking a permit.
-- **Cancellation during execution**: When `cancel_event` is provided and set while a child process is running, `_run_cancellable_process()` calls `_terminate_process_group()` (`SIGTERM` → wait → `SIGKILL` → reap) and returns `AnalyzerResult(status="skipped", ...)` only after the child process has exited.
+- **Cancellation during execution**: When `cancel_event` is provided to `run_analyzer(..., cancel_event=cancel_event)` and set while a child process is running, `run_analyzer()` calls `_terminate_process_group()` (`SIGTERM` → wait → `SIGKILL` → reap) and returns `AnalyzerResult(status="skipped", ...)` only after the child process has exited.
 - **Timeouts & cleanup**: When `analyzer.timeout` expires, `_terminate_process_group()` terminates and reaps the child process group. Because slot release happens in `finally:` **after** process termination and reaping finish, cancellation during timeout cleanup never interrupts cleanup or releases capacity early.
 
 Run the dedicated concurrency tests from `backend/`:

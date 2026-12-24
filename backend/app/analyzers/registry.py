@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -38,6 +39,7 @@ _MIME_PATTERN_RE = re.compile(
 _INTERNAL_MODULES = frozenset({"base", "registry"})
 _MAX_SUMMARY_LENGTH = 500
 _TERMINATE_GRACE_SECONDS = 1.5
+_CANCEL_POLL_SECONDS = 0.05
 
 
 class _AnalyzerTerminated(BaseException):
@@ -332,7 +334,12 @@ def _isolated_analyzer_child(
     )
 
 
-def run_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult:
+def run_analyzer(
+    analyzer: BaseAnalyzer,
+    ctx: AnalyzerContext,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> AnalyzerResult:
     """Skip or run one analyzer safely in an isolated subprocess with timeout enforcement.
 
     Each eligible analyzer runs in its own spawned process group so even a
@@ -344,6 +351,12 @@ def run_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult
     if reason is not None:
         return AnalyzerResult(status="skipped", summary=reason)
 
+    if cancel_event is not None and cancel_event.is_set():
+        return AnalyzerResult(
+            status="skipped",
+            summary=_bounded_summary(analyzer.label, " cancelled before execution"),
+        )
+
     with tempfile.TemporaryDirectory(prefix="tartarus-analyzer-") as tmp_dir:
         destination = Path(tmp_dir) / "result.json"
         mp_ctx = multiprocessing.get_context("spawn")
@@ -353,7 +366,27 @@ def run_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult
         )
         try:
             process.start()
-            process.join(analyzer.timeout)
+            if cancel_event is None:
+                process.join(analyzer.timeout)
+            else:
+                deadline = time.monotonic() + analyzer.timeout
+                while process.is_alive():
+                    if cancel_event.is_set():
+                        _terminate_process_group(process)
+                        logger.info(
+                            "Analyzer %s cancelled during execution", analyzer.name
+                        )
+                        return AnalyzerResult(
+                            status="skipped",
+                            summary=_bounded_summary(
+                                analyzer.label, " cancelled during execution"
+                            ),
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    process.join(timeout=min(_CANCEL_POLL_SECONDS, remaining))
+
             if process.is_alive():
                 _terminate_process_group(process)
                 logger.warning(
