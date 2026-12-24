@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -703,6 +705,60 @@ def test_run_analyzer_sigkills_surviving_descendant_and_stops_delayed_write(
     assert not _pid_alive(desc_pid)
 
 
+class _WorkerLossMarkerAnalyzer(BaseAnalyzer):
+    name = "worker_loss_marker"
+    label = "Worker Loss Marker"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 5.0
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        (ctx.result_dir / "start.marker").write_text(
+            str(os.getpid()), encoding="utf-8"
+        )
+        time.sleep(0.5)
+        (ctx.result_dir / "delayed.txt").write_text(
+            "late-write-should-not-happen", encoding="utf-8"
+        )
+        return AnalyzerResult(status="found", summary="Finished unexpectedly")
+
+
+class _StallOnFlushStream:
+    """Custom stream that writes a marker and stalls when flushed post-EOF."""
+
+    def __init__(self, marker_path: Path) -> None:
+        self._marker_path = marker_path
+
+    def write(self, data: str) -> int:
+        return len(data)
+
+    def flush(self) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        self._marker_path.write_text(str(os.getpid()), encoding="utf-8")
+        time.sleep(15.0)
+
+
+class _ClosePipeAndStallAnalyzer(BaseAnalyzer):
+    name = "close_pipe_and_stall"
+    label = "Close Pipe And Stall"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.4
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        sys.stdout = _StallOnFlushStream(ctx.result_dir / "flushing.marker")
+        return AnalyzerResult(status="nothing", summary="Pipe writer closed")
+
+
+def _wait_for_marker_pid(path: Path, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            content = path.read_text(encoding="utf-8").strip()
+            if content:
+                return int(content)
+        time.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for marker {path}")
+
+
 def test_run_analyzer_isolates_state_across_warm_runs(tmp_path: Path) -> None:
     ctx = _make_ctx(tmp_path)
     expected_cwd = os.getcwd()
@@ -715,3 +771,163 @@ def test_run_analyzer_isolates_state_across_warm_runs(tmp_path: Path) -> None:
     assert observer_res.meta["env_leaked"] is False
     assert observer_res.meta["cwd"] == expected_cwd
     assert "TARTARUS_POLLUTED_ENV" not in os.environ
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork zygote")
+def test_run_analyzer_kills_child_group_on_worker_loss_without_late_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.registry as registry_mod
+
+    ctx = _make_ctx(tmp_path)
+    acquired_workers: list[object] = []
+    real_acquire = registry_mod._acquire_zygote_worker
+
+    def _tracking_acquire() -> object:
+        worker = real_acquire()
+        acquired_workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(registry_mod, "_acquire_zygote_worker", _tracking_acquire)
+
+    results: list[AnalyzerResult] = []
+    runner = threading.Thread(
+        target=lambda: results.append(run_analyzer(_WorkerLossMarkerAnalyzer(), ctx))
+    )
+    runner.start()
+
+    child_pid = _wait_for_marker_pid(ctx.result_dir / "start.marker")
+    assert len(acquired_workers) == 1
+    worker_pid = acquired_workers[0].process.pid  # type: ignore[attr-defined]
+    assert worker_pid is not None
+    os.kill(worker_pid, signal.SIGKILL)
+
+    runner.join(timeout=5.0)
+    assert not runner.is_alive()
+    time.sleep(0.7)
+
+    assert len(results) == 1
+    assert results[0].status == "error"
+    assert not (ctx.result_dir / "delayed.txt").exists()
+    assert not _pid_alive(child_pid)
+
+
+class _WatchdogMarkerAnalyzer(BaseAnalyzer):
+    name = "watchdog_marker"
+    label = "Watchdog Marker"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.2
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        (ctx.result_dir / "watchdog.marker").write_text(
+            str(os.getpid()), encoding="utf-8"
+        )
+        time.sleep(0.8)
+        (ctx.result_dir / "watchdog_delayed.txt").write_text(
+            "late-write-should-not-happen", encoding="utf-8"
+        )
+        return AnalyzerResult(status="found", summary="Finished unexpectedly")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork zygote")
+def test_run_analyzer_kills_child_group_on_watchdog_expiry_without_late_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.registry as registry_mod
+
+    ctx = _make_ctx(tmp_path)
+    # Warm a zygote before starting the short watchdog test budget.
+    assert run_analyzer(_PngOnlyAnalyzer(), ctx).status == "found"
+
+    monkeypatch.setattr(registry_mod, "_TERMINATE_GRACE_SECONDS", 0.15)
+    monkeypatch.setattr(registry_mod, "_WATCHDOG_SLACK_SECONDS", 0.15)
+
+    acquired_workers: list[object] = []
+    real_acquire = registry_mod._acquire_zygote_worker
+
+    def _tracking_acquire() -> object:
+        worker = real_acquire()
+        acquired_workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(registry_mod, "_acquire_zygote_worker", _tracking_acquire)
+
+    results: list[AnalyzerResult] = []
+    runner = threading.Thread(
+        target=lambda: results.append(run_analyzer(_WatchdogMarkerAnalyzer(), ctx))
+    )
+    runner.start()
+
+    child_pid = _wait_for_marker_pid(ctx.result_dir / "watchdog.marker")
+    assert len(acquired_workers) == 1
+    worker_pid = acquired_workers[0].process.pid  # type: ignore[attr-defined]
+    assert worker_pid is not None
+    os.kill(worker_pid, signal.SIGSTOP)
+
+    runner.join(timeout=5.0)
+    assert not runner.is_alive()
+    time.sleep(0.8)
+
+    assert len(results) == 1
+    assert results[0].status == "error"
+    assert not (ctx.result_dir / "watchdog_delayed.txt").exists()
+    assert not _pid_alive(child_pid)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork zygote")
+def test_run_analyzer_bounds_reap_when_child_closes_result_pipe_and_stalls(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    # Ensure a warm zygote is ready so timing reflects reap bounds, not cold worker boot.
+    assert run_analyzer(_PngOnlyAnalyzer(), ctx).status == "found"
+
+    started = time.monotonic()
+    res = run_analyzer(_ClosePipeAndStallAnalyzer(), ctx)
+    elapsed = time.monotonic() - started
+
+    assert res.status == "timeout"
+    assert "0.4s" in res.summary
+    assert elapsed < 4.5
+    stalled_pid = _wait_for_marker_pid(ctx.result_dir / "flushing.marker", timeout=1.0)
+    assert not _pid_alive(stalled_pid)
+
+
+def test_run_analyzer_cancels_before_execution(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path)
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    res = run_analyzer(_WorkerLossMarkerAnalyzer(), ctx, cancel_event=cancel_event)
+
+    assert res.status == "skipped"
+    assert "cancelled" in res.summary.lower()
+    assert not (ctx.result_dir / "start.marker").exists()
+
+
+def test_run_analyzer_cancels_mid_execution_and_stops_child_group(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    cancel_event = threading.Event()
+    results: list[AnalyzerResult] = []
+
+    runner = threading.Thread(
+        target=lambda: results.append(
+            run_analyzer(_WorkerLossMarkerAnalyzer(), ctx, cancel_event=cancel_event)
+        )
+    )
+    runner.start()
+
+    child_pid = _wait_for_marker_pid(ctx.result_dir / "start.marker")
+    cancel_event.set()
+
+    runner.join(timeout=5.0)
+    assert not runner.is_alive()
+    time.sleep(0.7)
+
+    assert len(results) == 1
+    assert results[0].status == "skipped"
+    assert "cancelled" in results[0].summary.lower()
+    assert not (ctx.result_dir / "delayed.txt").exists()
+    assert not _pid_alive(child_pid)

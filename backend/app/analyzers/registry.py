@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -43,8 +44,10 @@ _MIME_PATTERN_RE = re.compile(
 _INTERNAL_MODULES = frozenset({"base", "registry"})
 _MAX_SUMMARY_LENGTH = 500
 _TERMINATE_GRACE_SECONDS = 1.5
+_WATCHDOG_SLACK_SECONDS = 3.0
 _ORPHAN_DESCENDANT_GRACE_SECONDS = 0.2
 _POLL_INTERVAL_SECONDS = 0.02
+_CANCEL_POLL_SECONDS = 0.05
 _MAX_IDLE_ZYGOTES = 4
 _WORKER_BOOT_TIMEOUT_SECONDS = 15.0
 _READ_CHUNK_SIZE = 65_536
@@ -461,32 +464,49 @@ def _run_forked_in_zygote(
     payload_bytes: bytes,
     timeout: float,
     fds_to_close_in_child: tuple[int, ...],
+    on_child_started: Callable[[int], None] | None = None,
 ) -> tuple[str, int | None, bytes]:
     """Fork a single-use isolated child process from the warm zygote."""
     read_fd, write_fd = os.pipe()
+    ready_read, ready_write = os.pipe()
     child_pid = os.fork()
     if child_pid == 0:
-        for fd in fds_to_close_in_child:
-            with suppress(OSError):
-                os.close(fd)
-        with suppress(OSError):
-            os.close(read_fd)
-        with suppress(OSError):
-            os.setsid()
-        signal.signal(signal.SIGTERM, _handle_sigterm)
         try:
-            encoded = _execute_serialized_analyzer(payload_bytes)
+            for fd in fds_to_close_in_child:
+                with suppress(OSError):
+                    os.close(fd)
             with suppress(OSError):
-                _write_all(write_fd, encoded)
+                os.close(read_fd)
+            with suppress(OSError):
+                os.close(ready_read)
+            with suppress(OSError):
+                os.setsid()
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            # Signal session/SIGTERM readiness before executing untrusted plugin code.
+            with suppress(OSError):
+                os.close(ready_write)
+            try:
+                encoded = _execute_serialized_analyzer(payload_bytes)
+                with suppress(OSError):
+                    _write_all(write_fd, encoded)
+            finally:
+                with suppress(OSError):
+                    os.close(write_fd)
+                with suppress(OSError):
+                    sys.stdout.flush()
+                    sys.stderr.flush()
         finally:
-            with suppress(OSError):
-                os.close(write_fd)
-            with suppress(OSError):
-                sys.stdout.flush()
-                sys.stderr.flush()
             os._exit(0)
 
     os.close(write_fd)
+    os.close(ready_write)
+    with suppress(OSError):
+        os.read(ready_read, 1)
+    with suppress(OSError):
+        os.close(ready_read)
+    if on_child_started is not None:
+        on_child_started(child_pid)
+
     os.set_blocking(read_fd, False)
     selector = selectors.DefaultSelector()
     selector.register(read_fd, selectors.EVENT_READ)
@@ -539,9 +559,15 @@ def _run_forked_in_zygote(
         _terminate_posix_pid_group(child_pid)
         return ("timeout", None, b"")
 
-    if exitcode is None:
-        _, status = os.waitpid(child_pid, 0)
-        exitcode = os.waitstatus_to_exitcode(status)
+    while exitcode is None:
+        exitcode = _reap_child_nonblocking(child_pid)
+        if exitcode is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate_posix_pid_group(child_pid)
+            return ("timeout", None, b"")
+        time.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
     return ("done", exitcode, b"".join(chunks))
 
 
@@ -549,6 +575,11 @@ def _zygote_worker_loop(req_conn: Connection, res_conn: Connection) -> None:
     """Persistent single-threaded zygote worker that forks one child per run."""
     with suppress(OSError, ValueError):
         res_conn.send(b"ready")
+
+    def _notify_started(child_pid: int) -> None:
+        with suppress(OSError, ValueError):
+            res_conn.send(("started", child_pid))
+
     try:
         while True:
             try:
@@ -563,9 +594,10 @@ def _zygote_worker_loop(req_conn: Connection, res_conn: Connection) -> None:
                 payload_bytes,
                 timeout,
                 (req_conn.fileno(), res_conn.fileno()),
+                on_child_started=_notify_started,
             )
             with suppress(OSError, ValueError):
-                res_conn.send((status, exitcode, raw_payload))
+                res_conn.send(("result", status, exitcode, raw_payload))
     finally:
         with suppress(OSError, ValueError):
             req_conn.close()
@@ -660,6 +692,64 @@ def _release_zygote_worker(worker: _ZygoteWorker) -> None:
     worker.close()
 
 
+def _poll_zygote_messages(
+    res_conn: Connection,
+    active_child_pid: int | None,
+) -> tuple[int | None, tuple[str, int | None, bytes] | None, bool]:
+    """Drain queued zygote worker messages without blocking."""
+    while res_conn.poll(0):
+        try:
+            message = res_conn.recv()
+        except (EOFError, OSError):
+            return active_child_pid, None, True
+        if not isinstance(message, tuple) or not message:
+            raise RuntimeError("Unexpected zygote worker message")
+        tag = message[0]
+        if tag == "started":
+            active_child_pid = int(message[1])
+        elif tag == "result":
+            _, status, exitcode, raw_bytes = message
+            return active_child_pid, (status, exitcode, raw_bytes), False
+        else:
+            raise RuntimeError(f"Unexpected zygote worker message: {tag!r}")
+    return active_child_pid, None, False
+
+
+def _cleanup_failed_zygote_run(
+    worker: _ZygoteWorker, active_child_pid: int | None
+) -> None:
+    """Terminate any active child process group before disposing *worker*."""
+    with suppress(OSError, ValueError, RuntimeError):
+        active_child_pid, _, _ = _poll_zygote_messages(
+            worker.res_conn, active_child_pid
+        )
+    if active_child_pid is not None:
+        _terminate_posix_pid_group(active_child_pid)
+        worker.close()
+        return
+
+    with suppress(OSError, ValueError):
+        worker.req_conn.send(None)
+    with suppress(OSError, ValueError):
+        worker.req_conn.close()
+    if worker.process.pid is not None:
+        if worker.process.is_alive():
+            worker.process.join(timeout=0.5)
+        if worker.process.is_alive():
+            _terminate_process_group(worker.process)
+    with suppress(OSError, ValueError, RuntimeError):
+        active_child_pid, _, _ = _poll_zygote_messages(
+            worker.res_conn, active_child_pid
+        )
+    with suppress(OSError, ValueError):
+        worker.res_conn.close()
+    if worker.process.pid is not None:
+        with suppress(ValueError):
+            worker.process.close()
+    if active_child_pid is not None:
+        _terminate_posix_pid_group(active_child_pid)
+
+
 def _isolated_spawn_child(
     payload_bytes: bytes,
     sys_path: list[str],
@@ -689,7 +779,9 @@ def _recv_json_payload(recv_conn: Connection) -> dict[str, object] | None:
 
 
 def _run_via_spawn(
-    analyzer: BaseAnalyzer, payload_bytes: bytes
+    analyzer: BaseAnalyzer,
+    payload_bytes: bytes,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, int | None, dict[str, object] | None]:
     """Fallback per-run isolated execution via ``spawn`` on non-POSIX hosts."""
     process: multiprocessing.Process | None = None
@@ -704,13 +796,21 @@ def _run_via_spawn(
         send_conn.close()
 
         deadline = time.monotonic() + float(analyzer.timeout)
+        poll_cap = (
+            _CANCEL_POLL_SECONDS
+            if cancel_event is not None
+            else _POLL_INTERVAL_SECONDS
+        )
         payload: dict[str, object] | None = None
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_group(process)
+                return ("cancelled", None, None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _terminate_process_group(process)
                 return ("timeout", None, None)
-            if recv_conn.poll(min(remaining, _POLL_INTERVAL_SECONDS)):
+            if recv_conn.poll(min(remaining, poll_cap)):
                 payload = _recv_json_payload(recv_conn)
                 break
             if not process.is_alive():
@@ -718,9 +818,11 @@ def _run_via_spawn(
                     payload = _recv_json_payload(recv_conn)
                 break
 
-        process.join(timeout=_TERMINATE_GRACE_SECONDS)
         if process.is_alive():
-            _terminate_process_group(process)
+            process.join(timeout=max(0.0, deadline - time.monotonic()))
+            if process.is_alive():
+                _terminate_process_group(process)
+                return ("timeout", None, None)
         return ("done", process.exitcode, payload)
     finally:
         with suppress(OSError, ValueError):
@@ -734,23 +836,39 @@ def _run_via_spawn(
                 process.close()
 
 
-def run_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult:
+def run_analyzer(
+    analyzer: BaseAnalyzer,
+    ctx: AnalyzerContext,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> AnalyzerResult:
     """Skip or run one analyzer safely in an isolated subprocess with timeout enforcement.
 
     On POSIX, a warm single-threaded zygote worker caches imported modules and
     forks a dedicated session/process-group child for every run, keeping startup
     minimal while guaranteeing full per-run process isolation and complete
-    SIGTERM -> SIGKILL cleanup of timed-out plugins and CLI descendants.
+    SIGTERM -> SIGKILL cleanup of timed-out, cancelled, or orphaned plugins and
+    CLI descendants.
     """
     precheck = _evaluate_eligibility(analyzer, ctx)
     if precheck is not None:
         return precheck
+
+    if cancel_event is not None and cancel_event.is_set():
+        logger.info("Analyzer %s cancelled before execution", analyzer.name)
+        return AnalyzerResult(
+            status="skipped",
+            summary=_bounded_summary(analyzer.label, " cancelled before execution"),
+        )
 
     try:
         payload_bytes = pickle.dumps((analyzer, ctx), protocol=pickle.HIGHEST_PROTOCOL)
         if hasattr(os, "fork"):
             worker = _acquire_zygote_worker()
             reusable = False
+            active_child_pid: int | None = None
+            cancelled = False
+            result_message: tuple[str, int | None, bytes] | None = None
             try:
                 worker.req_conn.send(
                     (
@@ -760,19 +878,55 @@ def run_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult
                         float(analyzer.timeout),
                     )
                 )
-                outer_timeout = (
-                    float(analyzer.timeout) + _TERMINATE_GRACE_SECONDS + 3.0
+                outer_deadline = (
+                    time.monotonic()
+                    + float(analyzer.timeout)
+                    + _TERMINATE_GRACE_SECONDS
+                    + _WATCHDOG_SLACK_SECONDS
                 )
-                if not worker.res_conn.poll(outer_timeout):
-                    raise TimeoutError("Analyzer worker watchdog timed out")
-                status, exitcode, raw_bytes = worker.res_conn.recv()
-                reusable = True
+                poll_cap = (
+                    _CANCEL_POLL_SECONDS
+                    if cancel_event is not None
+                    else _POLL_INTERVAL_SECONDS
+                )
+                while result_message is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    remaining = outer_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Analyzer worker watchdog timed out")
+                    if worker.res_conn.poll(min(remaining, poll_cap)):
+                        active_child_pid, result_message, pipe_eof = (
+                            _poll_zygote_messages(worker.res_conn, active_child_pid)
+                        )
+                        if pipe_eof and result_message is None:
+                            raise EOFError("Analyzer worker pipe closed unexpectedly")
+                    elif not worker.process.is_alive():
+                        active_child_pid, result_message, _ = _poll_zygote_messages(
+                            worker.res_conn, active_child_pid
+                        )
+                        if result_message is None:
+                            raise EOFError("Analyzer worker exited unexpectedly")
+                if not cancelled and result_message is not None:
+                    reusable = True
             finally:
                 if reusable:
                     _release_zygote_worker(worker)
                 else:
-                    worker.close()
+                    _cleanup_failed_zygote_run(worker, active_child_pid)
 
+            if cancelled:
+                logger.info("Analyzer %s cancelled during execution", analyzer.name)
+                return AnalyzerResult(
+                    status="skipped",
+                    summary=_bounded_summary(
+                        analyzer.label, " cancelled during execution"
+                    ),
+                )
+
+            assert result_message is not None
+            status, exitcode, raw_bytes = result_message
             if status == "timeout":
                 logger.warning(
                     "Analyzer %s timed out after %.1fs",
@@ -792,7 +946,17 @@ def run_analyzer(analyzer: BaseAnalyzer, ctx: AnalyzerContext) -> AnalyzerResult
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
         else:
-            status, exitcode, payload = _run_via_spawn(analyzer, payload_bytes)
+            status, exitcode, payload = _run_via_spawn(
+                analyzer, payload_bytes, cancel_event=cancel_event
+            )
+            if status == "cancelled":
+                logger.info("Analyzer %s cancelled during execution", analyzer.name)
+                return AnalyzerResult(
+                    status="skipped",
+                    summary=_bounded_summary(
+                        analyzer.label, " cancelled during execution"
+                    ),
+                )
             if status == "timeout":
                 logger.warning(
                     "Analyzer %s timed out after %.1fs",
