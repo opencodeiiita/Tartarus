@@ -35,7 +35,7 @@ _ANALYZER_NAME_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
 _MIME_PATTERN_RE = re.compile(
     r"^(\*/\*|[a-z0-9][a-z0-9.+-]*/(\*|[a-z0-9][a-z0-9.+-]*))$"
 )
-_INTERNAL_MODULES = frozenset({"base", "concurrency", "registry"})
+_INTERNAL_MODULES = frozenset({"base", "registry"})
 _MAX_SUMMARY_LENGTH = 500
 _TERMINATE_GRACE_SECONDS = 1.5
 

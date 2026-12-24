@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app.analyzers import (
     AnalyzerContext,
@@ -18,7 +19,7 @@ from app.analyzers import (
     run_analyzer_bounded,
     run_analyzers_bounded,
 )
-from app.analyzers.file_size import FileSizeAnalyzer
+from app.config import Settings
 from tests.concurrency_test_helpers import (
     CrashingAnalyzer,
     DelayedWriteAnalyzer,
@@ -28,6 +29,24 @@ from tests.concurrency_test_helpers import (
 
 
 def _is_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+        import ctypes.wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -59,6 +78,17 @@ def _make_ctx(tmp_path: Path, name: str, content: bytes = b"png") -> AnalyzerCon
     )
 
 
+def test_concurrency_configuration_validation() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, analyzer_max_workers=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, analyzer_max_workers=-2)
+    with pytest.raises(ValueError, match="positive integer"):
+        BoundedAnalyzerRunner(0)
+    with pytest.raises(ValueError, match="positive integer"):
+        BoundedAnalyzerRunner(True)
+
+
 def test_configurable_concurrency_limit_enforces_peak_active(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -77,7 +107,6 @@ def test_configurable_concurrency_limit_enforces_peak_active(
             peak = max(peak, active)
             if active == 2:
                 entered_two.set()
-        # Hold the slot briefly so additional callers queue behind the semaphore.
         entered_two.wait(timeout=2.0)
         time.sleep(0.05)
         with active_lock:
@@ -86,7 +115,7 @@ def test_configurable_concurrency_limit_enforces_peak_active(
 
     monkeypatch.setattr("app.analyzers.concurrency.run_analyzer", fake_run_analyzer)
 
-    analyzer = FileSizeAnalyzer()
+    analyzer = IsoFileSizeAnalyzer()
     contexts = [_make_ctx(tmp_path, f"sub_{i}") for i in range(6)]
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -134,7 +163,7 @@ def test_capacity_recovers_after_analyzer_errors(tmp_path: Path) -> None:
     assert runner.active_count == 0
 
 
-def test_capacity_recovery_and_slot_retention_on_cancellation(
+def test_case_a_cancellation_before_execution_never_spawns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = BoundedAnalyzerRunner(max_concurrent=1)
@@ -150,23 +179,15 @@ def test_capacity_recovery_and_slot_retention_on_cancellation(
 
     ctx_running = _make_ctx(tmp_path, "running")
     ctx_waiting = _make_ctx(tmp_path, "waiting")
-    cancel_running = threading.Event()
     cancel_waiting = threading.Event()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_running = pool.submit(
-            runner.run, FileSizeAnalyzer(), ctx_running, cancel_event=cancel_running
-        )
+        fut_running = pool.submit(runner.run, IsoFileSizeAnalyzer(), ctx_running)
         assert started.wait(timeout=2.0)
         assert runner.active_count == 1
 
-        # Setting cancel on an already-running task must NOT release its slot early.
-        cancel_running.set()
-        assert runner.active_count == 1
-
-        # Waiting task cancelled while blocked on the semaphore aborts without running.
         fut_waiting = pool.submit(
-            runner.run, FileSizeAnalyzer(), ctx_waiting, cancel_event=cancel_waiting
+            runner.run, IsoFileSizeAnalyzer(), ctx_waiting, cancel_event=cancel_waiting
         )
         time.sleep(0.05)
         cancel_waiting.set()
@@ -175,11 +196,85 @@ def test_capacity_recovery_and_slot_retention_on_cancellation(
         assert "Cancelled" in waiting_res.summary
         assert runner.active_count == 1
 
-        # Only once underlying work finishes is the slot released.
         release.set()
-        running_res = fut_running.result(timeout=2.0)
-        assert running_res.status == "nothing"
+        assert fut_running.result(timeout=2.0).status == "nothing"
         assert runner.active_count == 0
+
+
+def test_case_b_cancellation_during_execution_terminates_child_process(
+    tmp_path: Path,
+) -> None:
+    runner = BoundedAnalyzerRunner(max_concurrent=1)
+    ctx = _make_ctx(tmp_path, "cancel_running")
+    cancel_event = threading.Event()
+    pid_file = ctx.result_dir / "pid_cancel_running.txt"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(
+            runner.run, DelayedWriteAnalyzer(), ctx, cancel_event=cancel_event
+        )
+        deadline = time.monotonic() + 10.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        assert runner.active_count == 1
+
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        cancel_event.set()
+        res = fut.result(timeout=10.0)
+
+    assert res.status == "skipped"
+    assert "cancelled" in res.summary.lower()
+    assert runner.active_count == 0
+    assert _wait_pid_dead(child_pid)
+    assert not (ctx.result_dir / "delayed_cancel_running.txt").exists()
+
+    # Capacity recovered cleanly for next run.
+    ok_res = runner.run(IsoFileSizeAnalyzer(), _make_ctx(tmp_path, "post_cancel", b"xy"))
+    assert ok_res.status == "nothing"
+    assert ok_res.meta["size_bytes"] == 2
+
+
+def test_case_c_cancellation_during_timeout_cleanup_waits_for_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.analyzers import concurrency as conc_mod
+
+    orig_terminate = conc_mod._terminate_process_group
+    cleanup_entered = threading.Event()
+    allow_cleanup_finish = threading.Event()
+
+    def slow_terminate(process) -> None:
+        cleanup_entered.set()
+        allow_cleanup_finish.wait(timeout=5.0)
+        orig_terminate(process)
+
+    monkeypatch.setattr(conc_mod, "_terminate_process_group", slow_terminate)
+
+    runner = BoundedAnalyzerRunner(max_concurrent=1)
+    ctx = _make_ctx(tmp_path, "cancel_cleanup")
+    cancel_event = threading.Event()
+    pid_file = ctx.result_dir / "pid_cancel_cleanup.txt"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(
+            runner.run, DelayedWriteAnalyzer(), ctx, cancel_event=cancel_event
+        )
+        assert cleanup_entered.wait(timeout=20.0)
+        # Slot MUST remain occupied while timeout cleanup is still in progress.
+        assert runner.active_count == 1
+        cancel_event.set()
+        time.sleep(0.1)
+        assert runner.active_count == 1
+
+        allow_cleanup_finish.set()
+        res = fut.result(timeout=10.0)
+
+    assert res.status == "timeout"
+    assert runner.active_count == 0
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_pid_dead(child_pid)
 
 
 def test_capacity_recovers_only_after_timed_out_process_exits(tmp_path: Path) -> None:
@@ -195,7 +290,6 @@ def test_capacity_recovers_only_after_timed_out_process_exits(tmp_path: Path) ->
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
     assert _wait_pid_dead(child_pid)
 
-    # Subsequent run executes normally once slot is free.
     ok_res = runner.run(
         IsoFileSizeAnalyzer(), _make_ctx(tmp_path, "after_timeout", b"abc")
     )
@@ -221,16 +315,15 @@ def test_delayed_write_cannot_occur_after_timeout_cleanup(
 
     delayed_file = ctx.result_dir / f"delayed_delayed_{run_idx}.txt"
     assert not delayed_file.exists()
-    # Confirm no background process writes the file after timeout return.
     time.sleep(0.2)
     assert not delayed_file.exists()
 
 
 def test_marker_sleep_analyzer_runs_within_concurrency_limit(tmp_path: Path) -> None:
     runner = BoundedAnalyzerRunner(max_concurrent=2)
-    contexts = [_make_ctx(tmp_path, f"m_{i}") for i in range(3)]
+    contexts = [_make_ctx(tmp_path, f"m_{i}") for i in range(4)]
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(
             pool.map(lambda c: runner.run(MarkerSleepAnalyzer(), c), contexts)
         )

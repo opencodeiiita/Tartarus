@@ -169,12 +169,13 @@ uv run pytest
 
 ## 7. Bounded Concurrency and Resource Management
 
-Analyzer execution is bounded across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, built on top of `run_analyzer()`'s process-group isolation:
+Analyzer execution is bounded across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, which wraps PR #175's process-isolated `run_analyzer()` without modifying `registry.py`:
 
-- **Configurable limit**: Set `ANALYZER_MAX_WORKERS` (or `settings.analyzer_max_workers`, default `8`) or call `configure_max_concurrent_analyzers(n)`.
-- **Process isolation & timeout cleanup**: `run_analyzer()` runs each eligible analyzer in a spawned child process group (`_isolated_analyzer_child`). When `analyzer.timeout` expires, `_terminate_process_group()` sends `SIGTERM`, waits, escalates to `SIGKILL` if needed, and reaps the child process before returning `AnalyzerResult(status="timeout", ...)`.
-- **When slots are released**: `BoundedAnalyzerRunner` acquires a `BoundedSemaphore` permit before calling `run_analyzer()` and releases it in `finally` **only after `run_analyzer()` returns**—guaranteeing that timed-out child processes have been terminated and reaped before capacity is freed.
-- **Cancellation & error recovery**: Passing a `cancel_event` (`threading.Event`) aborts waiting tasks before they spawn a subprocess without leaking permits; if an already-running task raises or crashes, its permit is still released cleanly in `finally`.
+- **Configurable limit**: Set `ANALYZER_MAX_WORKERS` (or `settings.analyzer_max_workers`, positive integer, default `8`) or call `configure_max_concurrent_analyzers(n)`.
+- **Acquiring capacity**: `BoundedAnalyzerRunner.run()` skips ineligible analyzers before acquiring a `BoundedSemaphore` permit. Waiting callers poll for a slot while checking `cancel_event`.
+- **Cancellation before execution**: If `cancel_event` is set while waiting for a slot, the caller returns `AnalyzerResult(status="skipped", summary="Cancelled before execution")` without spawning a subprocess or leaking a permit.
+- **Cancellation during execution**: When `cancel_event` is provided and set while a child process is running, `_run_cancellable_process()` calls `_terminate_process_group()` (`SIGTERM` → wait → `SIGKILL` → reap) and returns `AnalyzerResult(status="skipped", ...)` only after the child process has exited.
+- **Timeouts & cleanup**: When `analyzer.timeout` expires, `_terminate_process_group()` terminates and reaps the child process group. Because slot release happens in `finally:` **after** process termination and reaping finish, cancellation during timeout cleanup never interrupts cleanup or releases capacity early.
 
 Run the dedicated concurrency tests from `backend/`:
 

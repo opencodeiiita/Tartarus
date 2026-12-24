@@ -35,13 +35,13 @@ class DelayedWriteAnalyzer(BaseAnalyzer):
     name: ClassVar[str] = "delayed_write"
     label: ClassVar[str] = "Delayed Write"
     supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
-    timeout: ClassVar[float] = 8.0
+    timeout: ClassVar[float] = 12.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         (ctx.result_dir / f"pid_{ctx.submission_id}.txt").write_text(
             str(os.getpid()), encoding="utf-8"
         )
-        time.sleep(20.0)
+        time.sleep(25.0)
         (ctx.result_dir / f"delayed_{ctx.submission_id}.txt").write_text(
             "written-after-timeout", encoding="utf-8"
         )
