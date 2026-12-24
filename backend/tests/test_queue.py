@@ -75,7 +75,11 @@ class _CrashingTool(BaseAnalyzer):
         raise RuntimeError("boom")
 
 
-from tests.process_timeout_helper import PidRecordingSlowTool
+from tests.process_timeout_helper import (
+    AbruptExitTool,
+    LargeOutputTool,
+    PidRecordingSlowTool,
+)
 
 
 class _HealthyTool(BaseAnalyzer):
@@ -665,6 +669,107 @@ def test_worker_isolates_invalid_output_bson_and_persistence_errors(
     assert saved["healthy"].status == "ok"
 
 
+def test_large_pipe_output_does_not_false_timeout(tmp_path: Path) -> None:
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(_png_bytes())
+
+    res = execute_analyzer(
+        LargeOutputTool,
+        AnalyzerContext(file_path=sample, mime="image/png", filename="sample.png"),
+    )
+    assert res.status == "found"
+    assert len(res.output) == 1024 * 1024
+    assert res.meta["bytes"] == 1024 * 1024
+
+
+def test_abrupt_child_exit_is_isolated_and_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    monkeypatch.setattr(
+        settings, "upload_password_key", SecretStr(Fernet.generate_key().decode())
+    )
+    from app.services.passwords import protect_password
+
+    secret = "secret-pw-999"
+    enc_pw, _ = protect_password(secret)
+
+    sub_repo = InMemorySubmissionRepo()
+    res_repo = InMemoryToolResultRepo()
+    sub = Submission(
+        sha256="3" * 64,
+        filename="abrupt.png",
+        mime="image/png",
+        size=10,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        encrypted_password=enc_pw,
+    )
+    (tmp_path / f"{sub.sha256}.bin").write_bytes(b"1234567890")
+    asyncio.run(sub_repo.add(sub))
+
+    with caplog.at_level("DEBUG", logger="app.workers"):
+        outcome = asyncio.run(
+            run_submission_analysis(
+                sub.id,
+                submission_repo=sub_repo,
+                result_repo=res_repo,
+                analyzer_classes=[AbruptExitTool, _HealthyTool],
+                discover=False,
+            )
+        )
+
+    assert outcome["status"] == "done"
+    saved = {r.tool: r for r in asyncio.run(res_repo.list_for_submission(sub.id))}
+    assert saved["abrupt_exit"].status == "error"
+    assert saved["healthy"].status == "ok"
+    assert secret not in caplog.text
+    assert secret not in saved["abrupt_exit"].summary
+
+
+def test_double_persistence_failure_marks_submission_failed_and_keeps_healthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    sub_repo = InMemorySubmissionRepo()
+
+    class DoubleFailRepo(InMemoryToolResultRepo):
+        async def upsert_for_submission(self, result: ToolResult) -> ToolResult:
+            if result.tool == "persist_fail":
+                raise PyMongoError("persistent db failure")
+            return await super().upsert_for_submission(result)
+
+    repo = DoubleFailRepo()
+    sub = Submission(
+        sha256="4" * 64,
+        filename="dbl_fail.png",
+        mime="image/png",
+        size=10,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    (tmp_path / f"{sub.sha256}.bin").write_bytes(b"1234567890")
+    asyncio.run(sub_repo.add(sub))
+
+    outcome = asyncio.run(
+        run_submission_analysis(
+            sub.id,
+            submission_repo=sub_repo,
+            result_repo=repo,  # type: ignore[arg-type]
+            analyzer_classes=[_PersistFailTool, _HealthyTool],
+            discover=False,
+        )
+    )
+
+    assert outcome["status"] == "failed"
+    assert outcome["progress"] == 50
+    assert sub.status == "failed"
+    assert sub.progress == 50
+    assert sub.error is not None and "persist_fail" in sub.error
+    saved = {r.tool: r for r in asyncio.run(repo.list_for_submission(sub.id))}
+    assert "healthy" in saved and saved["healthy"].status == "ok"
+
+
 # ---------------------------------------------------------------------------
 # Comment 7: Expiration & status API protection
 # ---------------------------------------------------------------------------
@@ -722,8 +827,7 @@ def test_get_submission_status_lifecycle_404_and_expired_410(api_env) -> None:
     assert r3.status_code == 200
     assert r3.json()["progress"] == 100
 
-    # Failed -> does not query or expose results
-    calls_before_failed = res_repo.list_calls
+    # Failed -> returns previously persisted partial results
     sub.status = "failed"
     sub.progress = 50
     sub.error = "Background job failed (JobTimeoutException)"
@@ -731,8 +835,26 @@ def test_get_submission_status_lifecycle_404_and_expired_410(api_env) -> None:
     assert r4.status_code == 200
     d4 = r4.json()
     assert d4["status"] == "failed"
-    assert d4["results"] == []
-    assert res_repo.list_calls == calls_before_failed
+    assert d4["progress"] == 50
+    assert len(d4["results"]) == 1
+    assert d4["results"][0]["tool"] == "file_size"
+
+    # Failed with no saved results -> returns empty list
+    sub_empty_fail = Submission(
+        sha256="5" * 64,
+        filename="empty_fail.png",
+        mime="image/png",
+        size=100,
+        status="failed",
+        progress=0,
+        error="Failed early",
+        expires_at=now + timedelta(hours=23),
+    )
+    asyncio.run(sub_repo.add(sub_empty_fail))
+    r4_empty = client.get(f"/api/submissions/{sub_empty_fail.id}")
+    assert r4_empty.status_code == 200
+    assert r4_empty.json()["status"] == "failed"
+    assert r4_empty.json()["results"] == []
 
     # Expired by timestamp -> 410 Gone and NEVER queries tool results
     calls_before_expired = res_repo.list_calls

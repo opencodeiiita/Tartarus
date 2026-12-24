@@ -71,22 +71,6 @@ async def get_submission_status(
     if submission.status == "expired" or submission.expires_at <= datetime.now(UTC):
         raise HTTPException(status_code=410, detail="Submission has expired")
 
-    if submission.status == "failed":
-        return SubmissionStatusResponse(
-            submission_id=submission.id,
-            sha256=submission.sha256,
-            filename=submission.filename,
-            mime=submission.mime,
-            size=submission.size,
-            status=submission.status,
-            progress=compute_effective_progress(submission, []),
-            total_analyzers=submission.total_analyzers,
-            error=submission.error,
-            created_at=submission.created_at,
-            expires_at=submission.expires_at,
-            results=[],
-        )
-
     results = await result_repo.list_for_submission(submission_id)
     progress = compute_effective_progress(submission, results)
 

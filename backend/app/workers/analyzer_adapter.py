@@ -252,8 +252,9 @@ def execute_analyzer(
     child_conn.close()
 
     try:
-        proc.join(timeout=analyzer.timeout)
-        if proc.is_alive():
+        # Wait on the pipe rather than proc.join() so large payloads that exceed
+        # the OS pipe buffer can be drained immediately without deadlocking.
+        if not parent_conn.poll(timeout=analyzer.timeout):
             proc.terminate()
             proc.join(timeout=1.0)
             if proc.is_alive():
@@ -270,19 +271,29 @@ def execute_analyzer(
                 meta={"timeout_seconds": analyzer.timeout, "terminated": True},
             )
 
-        if not parent_conn.poll():
+        try:
+            outcome = parent_conn.recv()
+        except (EOFError, OSError) as exc:
+            proc.join(timeout=1.0)
             logger.error(
-                "Analyzer %r process exited without result (exitcode=%s)",
+                "Analyzer %r process exited abruptly without result (%s, exitcode=%s)",
                 analyzer.name,
+                type(exc).__name__,
                 proc.exitcode,
             )
             return AnalyzerResult(
                 status="error",
                 summary=f"Analyzer process exited unexpectedly (exitcode={proc.exitcode})",
-                meta={"exitcode": proc.exitcode},
+                meta={"exitcode": proc.exitcode, "exception_type": type(exc).__name__},
             )
 
-        outcome = parent_conn.recv()
+        proc.join(timeout=1.0)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=1.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1.0)
 
         kind = outcome[0]
         if kind == "ok":

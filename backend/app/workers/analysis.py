@@ -54,8 +54,8 @@ async def _persist_tool_result_safely(
     analyzer_result: Any,
     duration_ms: int,
     result_repo: ToolResultRepository,
-) -> None:
-    """Convert and persist one analyzer result without letting errors abort the job."""
+) -> bool:
+    """Convert and persist one analyzer result; return ``True`` if persisted."""
     try:
         tool_result = map_analyzer_result_to_tool_result(
             submission_id=submission_id,
@@ -105,6 +105,9 @@ async def _persist_tool_result_safely(
                 submission_id,
                 type(fallback_exc).__name__,
             )
+            return False
+        return True
+    return True
 
 
 async def run_submission_analysis(
@@ -197,6 +200,8 @@ async def run_submission_analysis(
             progress=_compute_running_progress(completed_count, total),
         )
 
+    persistence_failures: list[str] = []
+
     for analyzer_cls in classes:
         if analyzer_cls.name in completed_tools:
             continue
@@ -205,7 +210,7 @@ async def run_submission_analysis(
         analyzer_result = await asyncio.to_thread(execute_analyzer, analyzer_cls, ctx)
         duration_ms = int((time.monotonic() - started) * 1000)
 
-        await _persist_tool_result_safely(
+        persisted = await _persist_tool_result_safely(
             submission_id=submission_id,
             analyzer_cls=analyzer_cls,
             analyzer_result=analyzer_result,
@@ -213,12 +218,38 @@ async def run_submission_analysis(
             result_repo=result_repo,
         )
 
-        completed_tools.add(analyzer_cls.name)
-        completed_count = len(completed_tools)
+        if persisted:
+            completed_tools.add(analyzer_cls.name)
+            completed_count = len(completed_tools)
+            await submission_repo.update_progress(
+                submission_id,
+                progress=_compute_running_progress(completed_count, total),
+            )
+        else:
+            persistence_failures.append(analyzer_cls.name)
+
+    if persistence_failures:
+        final_progress = _compute_running_progress(len(completed_tools), total)
+        error_msg = (
+            f"Failed to persist results for: {', '.join(persistence_failures)}"
+        )[:500]
+        logger.error(
+            "Submission %s finished with persistence failures (%s)",
+            submission_id,
+            ", ".join(persistence_failures),
+        )
         await submission_repo.update_progress(
             submission_id,
-            progress=_compute_running_progress(completed_count, total),
+            status="failed",
+            progress=final_progress,
+            error=error_msg,
         )
+        return {
+            "submission_id": submission_id,
+            "status": "failed",
+            "progress": final_progress,
+            "claimed": True,
+        }
 
     await submission_repo.update_progress(
         submission_id,
