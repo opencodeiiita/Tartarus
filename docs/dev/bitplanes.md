@@ -1,0 +1,95 @@
+# Bit-Plane Decomposition Engine (`bitplanes`)
+
+The `bitplanes` analyzer decomposes an image into its individual binary bit planes, a combined RGB least-significant-bit (LSB) visualization, and four deterministic colour-remapped views. It integrates directly with Tartarus's `BaseAnalyzer` plugin contract and automatic `@register_analyzer` registry.
+
+## 1. What Bit-Plane Decomposition Is
+
+An 8-bit pixel channel stores an integer from `0` to `255` (`8` bits). Visually, the most significant bits (bits `7`, `6`, `5`) carry structural shapes and shading, while the least significant bits (bits `0`, `1`, `2`) resemble noise in natural photographs. Steganography tools, hidden watermarks, and encoding artifacts frequently alter the lower bit planes, making bit-plane inspection a core forensic technique.
+
+### Concrete Pixel Example
+
+Suppose a single RGBA pixel has `R = 173` (`0b10101101` in binary):
+
+| Bit Index | Weight | Formula `(173 >> bit) & 1` | Output Pixel (`0` = black, `1` = white) |
+|---|---|---|---|
+| `0` (LSB) | `2^0 = 1` | `1` | `255` (white) |
+| `1` | `2^1 = 2` | `0` | `0` (black) |
+| `2` | `2^2 = 4` | `1` | `255` (white) |
+| `3` | `2^3 = 8` | `1` | `255` (white) |
+| `4` | `2^4 = 16` | `0` | `0` (black) |
+| `5` | `2^5 = 32` | `1` | `255` (white) |
+| `6` | `2^6 = 64` | `0` | `0` (black) |
+| `7` (MSB) | `2^7 = 128` | `1` | `255` (white) |
+
+Summing `sum(bit_val * (1 << bit))` reconstructs `1 + 4 + 8 + 32 + 128 = 173` exactly.
+
+## 2. Bit Ordering and Mathematical Contract
+
+- **Bit `0`** is the **least significant bit (LSB)**.
+- **Bit `7`** is the **most significant bit (MSB)**.
+- For every channel `c in {r, g, b, a}` and bit `b in 0..7`:
+
+  ```python
+  plane(c, b) = (channel_value >> b) & 1
+  ```
+
+- `0` maps to **black** (`0`), and `1` maps to **white** (`255` / 1-bit `1`).
+- Binary planes are encoded as packed 1-bit PNGs (`mode="1"` via `numpy.packbits(..., bitorder="big")`), keeping disk usage small while preserving exact 1-bit pixel values.
+
+## 3. Output Artifacts (37 Mandatory PNGs + Supplementary Files)
+
+All outputs are written inside `ctx.result_dir` under `bitplanes/` using safe relative paths:
+
+| Output | Count | Description |
+|---|---|---|
+| `bitplanes/{r,g,b,a}_bit_{0..7}.png` | 32 | Individual binary bit planes for Red, Green, Blue, and Alpha |
+| `bitplanes/rgb_lsb.png` | 1 | Combined RGB LSB image (`((rgb & 1) * 255)`); Alpha is excluded |
+| `bitplanes/remap_{0..3}.png` | 4 | Four deterministic seeded 256-colour palette remaps |
+| `bitplanes/contact_sheet.png` | 1 | Labeled visual overview grid (supplementary) |
+| `bitplanes/manifest.json` | 1 | Metadata, SHA-256 inventory, per-plane stats, and reconstruction check |
+| `bitplanes/previews/*.png` | 37 (conditional) | Downscaled previews (`<= 1024 px`) when `max(width, height) > 4096` |
+
+### Combined RGB LSB (`rgb_lsb.png`)
+
+Each pixel takes `(R & 1) * 255`, `(G & 1) * 255`, `(B & 1) * 255` as an `RGB` PNG. Alpha is explicitly excluded so transparency cannot contaminate RGB LSB patterns.
+
+### Deterministic Random-Palette Colour Remaps (`remap_0..3.png`)
+
+Each pixel is quantized to an 8-bit palette index `(R & 7) << 5 | (G & 7) << 2 | (B & 3)` and assigned a 256-colour RGB palette generated with an isolated `numpy.random.default_rng(seed + idx)` instance (`DEFAULT_SEED = 20261226`, `idx in 0..3`). Global `random` / `np.random` state is never touched, guaranteeing identical outputs across runs and platforms.
+
+## 4. Image Modes, Transparency, and 16-Bit Policy
+
+`normalize_to_rgba()` converts supported Pillow modes to `(H, W, 4)` `uint8` RGBA with explicit policies recorded in `manifest.json`:
+
+- **`RGBA`, `LA`, `RGBa`**: Alpha channel is preserved verbatim.
+- **`P`, `PA`**: Palette entries are expanded to RGBA; palette transparency (`image.info["transparency"]` or `PA`) is preserved in the Alpha channel.
+- **`RGB`, `L`, `1`**: Missing alpha is initialized to `255` (fully opaque).
+- **`I;16`, `I;16L`, `I;16B`, `I;16N`**: Quantized to 8-bit grayscale via `(np.clip(raw, 0, 65535).astype(np.uint16) >> 8)`, expanded to RGBA with opaque alpha, and flagged with `lossless_vs_source=False` and a warning noting that the lower 8 bits were omitted.
+- **`I` (32-bit signed int)**: Values within `[0, 255]` map losslessly; values within `[0, 65535]` quantize via `>> 8`; values outside `[0, 65535]` are rejected with `ValueError`.
+- **`CMYK`, `YCbCr`, `HSV`, `LAB`**: Converted to RGBA with `lossless_vs_source=False` and a warning.
+- **Unsupported modes** (such as unbounded floating-point `F`): Rejected explicitly with `ValueError`.
+
+## 5. Large Images, Memory Bounds, and Preview Generation
+
+- **Pixel limit**: `MAX_IMAGE_PIXELS = 100_000_000` (100 megapixels). Images exceeding this limit raise `ValueError` before allocating full RGBA buffers.
+- **Large-image previews**: When `max(width, height) > 4096` (`PREVIEW_THRESHOLD_SIDE`), all 37 full-resolution PNGs are preserved at their exact original dimensions, and downscaled previews (`<= 1024 px` on the longest side) are generated in `bitplanes/previews/`.
+- **Performance design**:
+  - Binary planes are packed directly via `np.packbits` into 1-bit Pillow images without intermediate 8-bit `L` copies.
+  - PNGs are encoded and written concurrently across a bounded `ThreadPoolExecutor` (`_PNG_COMPRESS_LEVEL = 1`) while computing SHA-256 digests in the same pass.
+  - `contact_sheet.png` thumbnails are strided directly from in-memory arrays rather than re-opening 37 PNG files from disk.
+
+## 6. Reconstruction Verification and Plane Statistics
+
+For every plane, `decompose()` computes `zero_count`, `one_count`, `zero_pct`, `one_pct`, and binary Shannon entropy `H(X)` in bits (`0.0` for constant planes, `1.0` for an equal 50/50 split). It also reconstructs each channel from its 8 extracted bit planes and compares against the normalized RGBA array (`exact_vs_normalized=True`, `mismatch_count=0`). `verify_reconstruction_from_files()` is also exposed for independent on-disk PNG verification.
+
+## 7. Running Tests and Benchmarks
+
+From `backend/`:
+
+```powershell
+# Run the bit-plane unit & integration tests
+uv run --locked pytest tests/test_bitplanes.py -v
+
+# Run the reproducible performance benchmark
+uv run --locked python scripts/benchmark_bitplanes.py --runs 3
+```
