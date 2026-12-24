@@ -1,19 +1,23 @@
-"""Compatibility adapter for the Issue #159 analyzer plugin architecture.
+"""Compatibility adapter and process-isolated runner for analyzer plugins.
 
-When Issue #159 (PR #177) is merged, this module imports directly from
-``app.analyzers``. While ``app.analyzers`` is still a placeholder on ``main``,
-it provides a minimal, interface-compatible fallback so the background worker
-can execute without duplicating or conflicting with ``app.analyzers``.
+When Issue #159 (PR #177) is merged, this module imports the contract and
+registry from ``app.analyzers``. While ``app.analyzers`` is still a placeholder
+on ``main``, it provides a compatible contract and a working ``FileSizeAnalyzer``
+stub so background jobs execute real analysis without merge conflicts.
+
+All analyzer executions in the worker run in an isolated child process using
+``multiprocessing`` (``spawn`` context) so per-tool timeouts terminate the
+underlying process rather than leaving hung threads behind.
 """
 
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,7 +35,6 @@ try:
         AnalyzerResult,
         BaseAnalyzer,
         discover_analyzers,
-        execute_analyzer,
         list_analyzer_classes,
     )
 except ImportError:
@@ -84,85 +87,234 @@ except ImportError:
         def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
             """Execute the analyzer against ``ctx``."""
 
-    _compat_classes: list[type[BaseAnalyzer]] = []
+    _SIZE_UNITS: tuple[str, ...] = ("B", "KiB", "MiB", "GiB", "TiB")
+
+    def _format_file_size(size_bytes: int) -> str:
+        if size_bytes < 1024:
+            return f"{size_bytes} B"
+        value = float(size_bytes)
+        for unit in _SIZE_UNITS[1:]:
+            value /= 1024.0
+            if value < 1024.0 or unit == _SIZE_UNITS[-1]:
+                return f"{value:.2f} {unit}"
+        return f"{size_bytes} B"
+
+    class FileSizeAnalyzer(BaseAnalyzer):
+        """Compatibility file-size analyzer stub until Issue #159 merges."""
+
+        name = "file_size"
+        label = "File Size"
+        supported_mimes = ("*/*",)
+        needs_password = False
+        deep_only = False
+        timeout = 15.0
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            try:
+                stat_result = ctx.file_path.stat()
+            except FileNotFoundError:
+                return AnalyzerResult(
+                    status="error",
+                    summary=f"File not found: {ctx.file_path.name}",
+                    meta={"error": "file_not_found"},
+                )
+            except OSError as exc:
+                return AnalyzerResult(
+                    status="error",
+                    summary=f"Unable to read file size: {exc}",
+                    meta={"error": type(exc).__name__},
+                )
+
+            if not ctx.file_path.is_file():
+                return AnalyzerResult(
+                    status="error",
+                    summary=f"Target is not a regular file: {ctx.file_path.name}",
+                    meta={"error": "not_a_file"},
+                )
+
+            size_bytes = stat_result.st_size
+            human_size = _format_file_size(size_bytes)
+            summary = f"File size: {human_size} ({size_bytes} bytes)"
+            return AnalyzerResult(
+                status="found",
+                summary=summary,
+                output=summary,
+                meta={"size_bytes": size_bytes, "human_size": human_size},
+            )
+
+    _compat_classes: list[type[BaseAnalyzer]] = [FileSizeAnalyzer]
 
     def discover_analyzers(*_args: Any, **_kwargs: Any) -> list[str]:  # type: ignore[no-redef]
-        """Fallback discovery when ``app.analyzers`` is not yet merged."""
-        return []
+        """Return compatibility analyzer modules when ``app.analyzers`` is absent."""
+        return ["app.workers.analyzer_adapter.file_size"]
 
     def list_analyzer_classes() -> list[type[BaseAnalyzer]]:  # type: ignore[no-redef]
-        """Return registered analyzer classes in deterministic order."""
+        """Return registered compatibility analyzer classes in deterministic order."""
         return sorted(_compat_classes, key=lambda cls: cls.name)
 
-    def _mime_matches(supported_mimes: Sequence[str], file_mime: str) -> bool:
-        cleaned = file_mime.split(";", 1)[0].strip().lower()
-        if "/" not in cleaned:
-            return False
-        file_type, file_sub = cleaned.split("/", 1)
-        for pat in supported_mimes:
-            p = pat.split(";", 1)[0].strip().lower()
-            if "/" not in p:
-                continue
-            pt, ps = p.split("/", 1)
-            if (pt == "*" and ps == "*") or (
-                pt == file_type and (ps == "*" or ps == file_sub)
-            ):
-                return True
+
+def _mime_matches(supported_mimes: Sequence[str], file_mime: str) -> bool:
+    cleaned = file_mime.split(";", 1)[0].strip().lower()
+    if "/" not in cleaned or any(ch.isspace() for ch in cleaned):
         return False
+    file_type, file_sub = cleaned.split("/", 1)
+    if not file_type or not file_sub or file_type == "*" or file_sub == "*":
+        return False
+    for pat in supported_mimes:
+        p = pat.split(";", 1)[0].strip().lower()
+        if "/" not in p or any(ch.isspace() for ch in p):
+            continue
+        pt, ps = p.split("/", 1)
+        if (pt == "*" and ps == "*") or (
+            pt == file_type and (ps == "*" or ps == file_sub)
+        ):
+            return True
+    return False
 
-    def execute_analyzer(  # type: ignore[no-redef]
-        analyzer: BaseAnalyzer | type[BaseAnalyzer],
-        ctx: AnalyzerContext,
-    ) -> AnalyzerResult:
-        """Execute one analyzer with eligibility checks, fresh instantiation, and timeout."""
-        if analyzer.deep_only and not ctx.deep:
-            return AnalyzerResult(
-                status="skipped",
-                summary="Skipped: deep-only analyzer requires deep=True",
+
+def _sanitize_exception_message(exc: BaseException, password: str | None) -> str:
+    message = str(exc)
+    if password:
+        return message.replace(password, "[REDACTED]")
+    return message
+
+
+def _child_run_analyzer(
+    analyzer: BaseAnalyzer | type[BaseAnalyzer],
+    ctx_payload: dict[str, Any],
+    conn: Any,
+) -> None:
+    """Top-level picklable entrypoint executed inside an isolated child process."""
+    password: str | None = ctx_payload["password"]
+    try:
+        child_ctx = AnalyzerContext(
+            file_path=Path(ctx_payload["file_path"]),
+            mime=ctx_payload["mime"],
+            filename=ctx_payload["filename"],
+            password=password,
+            deep=ctx_payload["deep"],
+            work_dir=(
+                Path(ctx_payload["work_dir"])
+                if ctx_payload["work_dir"] is not None
+                else None
+            ),
+        )
+        instance = analyzer() if isinstance(analyzer, type) else analyzer
+        result = instance.run(child_ctx)
+        if not isinstance(result, AnalyzerResult):
+            conn.send(("invalid_return", type(result).__name__))
+            return
+        conn.send(("ok", result.model_dump()))
+    except Exception as exc:  # noqa: BLE001 - isolate plugin failures without leaking secrets
+        sanitized = _sanitize_exception_message(exc, password)
+        conn.send(("error", type(exc).__name__, sanitized))
+    finally:
+        conn.close()
+
+
+def execute_analyzer(
+    analyzer: BaseAnalyzer | type[BaseAnalyzer],
+    ctx: AnalyzerContext,
+) -> AnalyzerResult:
+    """Execute one analyzer in an isolated child process with hard timeout termination."""
+    if analyzer.deep_only and not ctx.deep:
+        return AnalyzerResult(
+            status="skipped",
+            summary="Skipped: deep-only analyzer requires deep=True",
+        )
+    if analyzer.needs_password and not ctx.password:
+        return AnalyzerResult(
+            status="skipped",
+            summary="Skipped: analyzer requires a password",
+        )
+    if not _mime_matches(analyzer.supported_mimes, ctx.mime):
+        return AnalyzerResult(
+            status="skipped",
+            summary=f"Skipped: MIME type {ctx.mime!r} is not supported",
+        )
+
+    mp_ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = mp_ctx.Pipe(duplex=False)
+    ctx_payload = {
+        "file_path": str(ctx.file_path),
+        "mime": ctx.mime,
+        "filename": ctx.filename,
+        "password": ctx.password,
+        "deep": ctx.deep,
+        "work_dir": str(ctx.work_dir) if ctx.work_dir is not None else None,
+    }
+    proc = mp_ctx.Process(
+        target=_child_run_analyzer,
+        args=(analyzer, ctx_payload, child_conn),
+        daemon=True,
+    )
+    proc.start()
+    child_conn.close()
+
+    try:
+        proc.join(timeout=analyzer.timeout)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=1.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=1.0)
+            logger.warning(
+                "Analyzer %r timed out after %.2fs; child process terminated",
+                analyzer.name,
+                analyzer.timeout,
             )
-        if analyzer.needs_password and not ctx.password:
-            return AnalyzerResult(
-                status="skipped",
-                summary="Skipped: analyzer requires a password",
-            )
-        if not _mime_matches(analyzer.supported_mimes, ctx.mime):
-            return AnalyzerResult(
-                status="skipped",
-                summary=f"Skipped: MIME type {ctx.mime!r} is not supported",
-            )
-
-        exec_ctx = replace(ctx, cancel_event=threading.Event())
-
-        def _run() -> AnalyzerResult:
-            instance = analyzer() if isinstance(analyzer, type) else analyzer
-            return instance.run(exec_ctx)
-
-        pool = ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(_run)
-        done, _ = wait((future,), timeout=analyzer.timeout)
-        if not done:
-            exec_ctx.cancel_event.set()
-            future.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
             return AnalyzerResult(
                 status="timeout",
                 summary=f"Analyzer timed out after {analyzer.timeout:g}s",
-                meta={"timeout_seconds": analyzer.timeout},
+                meta={"timeout_seconds": analyzer.timeout, "terminated": True},
             )
-        try:
-            return future.result()
-        except Exception as exc:  # noqa: BLE001 - isolate plugin failures without leaking secrets
-            msg = str(exc)
-            if exec_ctx.password:
-                msg = msg.replace(exec_ctx.password, "[REDACTED]")
-            logger.error("Analyzer %r raised %s", analyzer.name, type(exc).__name__)
+
+        if not parent_conn.poll():
+            logger.error(
+                "Analyzer %r process exited without result (exitcode=%s)",
+                analyzer.name,
+                proc.exitcode,
+            )
             return AnalyzerResult(
                 status="error",
-                summary=f"Analyzer failed: {msg}",
-                meta={"exception_type": type(exc).__name__},
+                summary=f"Analyzer process exited unexpectedly (exitcode={proc.exitcode})",
+                meta={"exitcode": proc.exitcode},
             )
-        finally:
-            pool.shutdown(wait=False)
+
+        outcome = parent_conn.recv()
+
+        kind = outcome[0]
+        if kind == "ok":
+            return AnalyzerResult.model_validate(outcome[1])
+        if kind == "invalid_return":
+            return AnalyzerResult(
+                status="error",
+                summary=(
+                    f"Analyzer {analyzer.name!r} returned {outcome[1]} "
+                    "instead of AnalyzerResult"
+                ),
+                meta={"returned_type": outcome[1]},
+            )
+        if kind == "error":
+            exc_type, sanitized_msg = outcome[1], outcome[2]
+            logger.error("Analyzer %r raised %s", analyzer.name, exc_type)
+            return AnalyzerResult(
+                status="error",
+                summary=f"Analyzer failed: {sanitized_msg}",
+                meta={"exception_type": exc_type},
+            )
+
+        return AnalyzerResult(
+            status="error",
+            summary=f"Unexpected child response from {analyzer.name!r}",
+        )
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=1.0)
+        proc.close()
+        parent_conn.close()
 
 
 _STATUS_MAP: dict[str, ToolStatus] = {
