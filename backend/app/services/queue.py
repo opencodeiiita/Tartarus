@@ -20,8 +20,8 @@ _ACTIVE_JOB_STATUSES = frozenset({"queued", "started", "deferred", "scheduled"})
 
 
 def build_job_id(submission_id: str) -> str:
-    """Return a deterministic RQ job ID for a submission."""
-    return f"analyze:{submission_id}"
+    """Return a deterministic RQ-compatible job ID for a submission."""
+    return f"analyze-{submission_id}"
 
 
 class AnalysisQueue:
