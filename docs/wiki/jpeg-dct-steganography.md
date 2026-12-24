@@ -10,7 +10,7 @@ tags: [steganography, jpeg, dct, forensics]
 
 Normal pixel-level LSB steganography works well on lossless formats like PNG, but it breaks right away in JPEG images. Because JPEG uses lossy compression, saving a JPEG re-encodes the image and alters exact pixel RGB values, wiping out raw LSBs.
 
-JPEG DCT-based steganography solves this by hiding secret bits **inside the frequency domain** instead of raw pixels. Before writing the final compressed file, JPEG converts each 8x8 block of pixels into frequency numbers called **Discrete Cosine Transform (DCT) coefficients** and rounds them down. Hiding bits inside those quantized integer coefficients lets the message survive JPEG storage without changing how the picture looks.
+JPEG DCT-based steganography solves this by hiding secret bits **inside the frequency domain** instead of raw pixels. Before writing the final compressed file, JPEG converts each 8x8 block of pixels into frequency numbers called **Discrete Cosine Transform (DCT) coefficients**, divides each coefficient by its quantization step, and rounds to the nearest integer. Hiding bits inside those quantized integer coefficients lets the message survive JPEG storage without changing how the picture looks.
 
 ## How It Works
 
@@ -29,8 +29,8 @@ During JPEG compression, an image passes through color conversion, 8x8 blocking,
 ## How to Detect It
 
 1. **Histogram / Chi-Square checks:** Sequential embedding pairs adjacent coefficient values (such as `2` and `3`, or `-2` and `-3`), making their counts unusually close. Plotting quantized DCT histograms with Python (`jpegio`) exposes this balancing pattern.
-2. **Dictionary and signature scans:** Many CTF JPEG challenges use `steghide` or `outguess` under the hood. Testing common rockyou wordlists with `stegseek` or `steghide info` often identifies or extracts the hidden payload quickly.
-3. **Double-compression artifacts:** Re-saving an image after embedding leaves mismatched quantization tables or abnormal non-zero AC counts that stand out against clean camera JPEGs.
+2. **Dictionary and signature scans:** Many CTF JPEG challenges use `steghide` or `outguess` under the hood. Cracking passphrases against wordlists like `rockyou` with `stegseek`, or inspecting file headers with `steghide info`, can quickly reveal or extract the payload.
+3. **Double-compression artifacts:** Re-saving an image after embedding can leave mismatched quantization tables or unusual non-zero AC counts. Since ordinary image editing and re-saving also cause double compression, this is only a supporting clue and does not establish steganography on its own.
 
 ## Which Tartarus Tool Finds It
 
