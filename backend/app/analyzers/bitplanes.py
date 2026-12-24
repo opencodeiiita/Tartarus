@@ -659,8 +659,10 @@ def format_analysis_report(result_data: dict[str, Any]) -> str:
             if manifest["preview_generated"]
             else ""
         ),
-        f"Reconstruction: exact_vs_normalized={recon['exact_vs_normalized']} "
-        f"(mismatches={recon['mismatch_count']}/{recon['total_channel_values_compared']})",
+        (
+            f"Reconstruction: exact_vs_normalized={recon['exact_vs_normalized']} "
+            + f"(mismatches={recon['mismatch_count']}/{recon['total_channel_values_compared']})"
+        ),
         "Channel LSB (bit 0) one-% & mean entropy:",
     ]
     for ch in CHANNELS:
