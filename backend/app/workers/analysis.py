@@ -15,6 +15,7 @@ from rq.job import Job
 
 from app.config import settings
 from app.db.repository import SubmissionRepository, ToolResultRepository
+from app.models import ToolResult
 from app.services.passwords import decrypt_password
 from app.workers.analyzer_adapter import (
     AnalyzerContext,
@@ -46,6 +47,66 @@ def _compute_running_progress(completed: int, total: int) -> int:
     return max(0, min(99, pct))
 
 
+async def _persist_tool_result_safely(
+    *,
+    submission_id: str,
+    analyzer_cls: type[BaseAnalyzer],
+    analyzer_result: Any,
+    duration_ms: int,
+    result_repo: ToolResultRepository,
+) -> None:
+    """Convert and persist one analyzer result without letting errors abort the job."""
+    try:
+        tool_result = map_analyzer_result_to_tool_result(
+            submission_id=submission_id,
+            analyzer=analyzer_cls,
+            result=analyzer_result,
+            duration_ms=duration_ms,
+        )
+    except Exception as exc:  # noqa: BLE001 - isolate invalid analyzer output
+        logger.error(
+            "Invalid output from analyzer %r on submission %s (%s)",
+            analyzer_cls.name,
+            submission_id,
+            type(exc).__name__,
+        )
+        tool_result = ToolResult(
+            submission_id=submission_id,
+            tool=analyzer_cls.name,
+            status="error",
+            summary=f"Analyzer output validation failed ({type(exc).__name__})",
+            output={"error": type(exc).__name__},
+            duration_ms=max(0, duration_ms),
+        )
+
+    try:
+        await result_repo.upsert_for_submission(tool_result)
+    except Exception as exc:  # noqa: BLE001 - isolate BSON/DB persistence failures
+        logger.error(
+            "Failed to persist result for analyzer %r on submission %s (%s)",
+            analyzer_cls.name,
+            submission_id,
+            type(exc).__name__,
+        )
+        fallback = ToolResult(
+            submission_id=submission_id,
+            tool=analyzer_cls.name,
+            status="error",
+            summary=f"Result persistence failed ({type(exc).__name__})",
+            output={"error": type(exc).__name__},
+            duration_ms=max(0, duration_ms),
+        )
+        try:
+            await result_repo.upsert_for_submission(fallback)
+        except Exception as fallback_exc:  # noqa: BLE001 - never abort remaining tools
+            logger.error(
+                "Fallback result persistence also failed for %r on %s (%s)",
+                analyzer_cls.name,
+                submission_id,
+                type(fallback_exc).__name__,
+            )
+
+
 async def run_submission_analysis(
     submission_id: str,
     *,
@@ -54,20 +115,7 @@ async def run_submission_analysis(
     analyzer_classes: Sequence[type[BaseAnalyzer]] | None = None,
     discover: bool = True,
 ) -> dict[str, Any]:
-    """Execute all registered analyzers for ``submission_id`` and persist results."""
-    submission = await submission_repo.get(submission_id)
-    if submission is None:
-        logger.warning("Submission %s not found; skipping job", submission_id)
-        return {"submission_id": submission_id, "status": "missing"}
-
-    if submission.status in {"done", "completed"}:
-        logger.info("Submission %s already %s; skipping duplicate run", submission_id, submission.status)
-        return {
-            "submission_id": submission_id,
-            "status": submission.status,
-            "progress": 100,
-        }
-
+    """Atomically claim ``submission_id`` and execute registered analyzers."""
     if discover:
         discover_analyzers()
 
@@ -78,22 +126,36 @@ async def run_submission_analysis(
     )
     total = len(classes)
 
-    await submission_repo.update_progress(
-        submission_id,
-        status="running",
-        progress=0,
-        total_analyzers=total,
-        clear_error=True,
+    submission = await submission_repo.claim_for_processing(
+        submission_id, total_analyzers=total
     )
+    if submission is None:
+        existing = await submission_repo.get(submission_id)
+        if existing is None:
+            logger.warning("Submission %s not found; skipping job", submission_id)
+            return {"submission_id": submission_id, "status": "missing"}
+        logger.info(
+            "Submission %s not claimed (status=%s); skipping duplicate or expired run",
+            submission_id,
+            existing.status,
+        )
+        return {
+            "submission_id": submission_id,
+            "status": existing.status,
+            "progress": existing.progress,
+            "claimed": False,
+        }
 
     if total == 0:
+        logger.error("No analyzers registered; failing submission %s", submission_id)
         await submission_repo.update_progress(
             submission_id,
-            status="done",
-            progress=100,
+            status="failed",
+            progress=0,
             total_analyzers=0,
+            error="No analyzers are registered",
         )
-        return {"submission_id": submission_id, "status": "done", "progress": 100}
+        return {"submission_id": submission_id, "status": "failed", "progress": 0}
 
     password: str | None = None
     if submission.encrypted_password:
@@ -143,13 +205,13 @@ async def run_submission_analysis(
         analyzer_result = await asyncio.to_thread(execute_analyzer, analyzer_cls, ctx)
         duration_ms = int((time.monotonic() - started) * 1000)
 
-        tool_result = map_analyzer_result_to_tool_result(
+        await _persist_tool_result_safely(
             submission_id=submission_id,
-            analyzer=analyzer_cls,
-            result=analyzer_result,
+            analyzer_cls=analyzer_cls,
+            analyzer_result=analyzer_result,
             duration_ms=duration_ms,
+            result_repo=result_repo,
         )
-        await result_repo.upsert_for_submission(tool_result)
 
         completed_tools.add(analyzer_cls.name)
         completed_count = len(completed_tools)
@@ -168,7 +230,12 @@ async def run_submission_analysis(
         submission_id,
         total,
     )
-    return {"submission_id": submission_id, "status": "done", "progress": 100}
+    return {
+        "submission_id": submission_id,
+        "status": "done",
+        "progress": 100,
+        "claimed": True,
+    }
 
 
 async def _run_job_with_db(submission_id: str) -> dict[str, Any]:

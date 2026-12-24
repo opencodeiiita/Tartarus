@@ -6,7 +6,10 @@ these classes, which keeps the storage details (collection names, the
 """
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any
 
+from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
@@ -60,6 +63,40 @@ class SubmissionRepository:
             {"sha256": sha256}, {"_id": 1}
         )
         return document is not None
+
+    async def claim_for_processing(
+        self,
+        submission_id: str,
+        *,
+        total_analyzers: int | None = None,
+        now: datetime | None = None,
+    ) -> Submission | None:
+        """Atomically claim a queued or failed non-expired submission for processing.
+
+        Uses ``find_one_and_update`` so concurrent workers cannot both claim
+        and execute the same submission.
+        """
+        current_time = now if now is not None else datetime.now(UTC)
+        updates: dict[str, Any] = {
+            "status": "running",
+            "progress": 0,
+            "error": None,
+        }
+        if total_analyzers is not None:
+            updates["total_analyzers"] = total_analyzers
+
+        document = await self._collection.find_one_and_update(
+            {
+                "_id": submission_id,
+                "status": {"$in": ["queued", "failed"]},
+                "expires_at": {"$gt": current_time},
+            },
+            {"$set": updates},
+            return_document=ReturnDocument.AFTER,
+        )
+        if document is None:
+            return None
+        return Submission.from_document(document)
 
     async def set_status(
         self, submission_id: str, status: SubmissionStatus
