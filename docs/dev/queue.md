@@ -15,26 +15,26 @@ Steganography tools (`exiftool`, `binwalk`, `steghide`, `zsteg`, bit-plane extra
 ```
 Client ──POST /api/upload──▶ FastAPI API ──save──▶ MongoDB (status="queued", progress=0)
                                  │
-                                 └──enqueue("analyze_submission", submission_id)──▶ Redis / RQ
-                                                                                       │
-Client ◀─GET /api/submissions/{id}─ MongoDB ◀──upsert ToolResult & progress── RQ Worker
+                                 └──enqueue("analyze_submission", job_id="analyze-{id}")──▶ Redis / RQ
+                                                                                               │
+Client ◀─GET /api/submissions/{id}─ MongoDB ◀──atomic claim + upsert ToolResult── RQ Worker
 ```
 
 1. `POST /api/upload` validates the image bytes, deduplicates by `(sha256, options_hash)`, and persists the `Submission` with `status="queued"` and `progress=0`.
-2. `AnalysisQueue.enqueue_submission(submission_id)` enqueues `app.workers.analysis.analyze_submission` on the `default` queue with only `submission_id` (no DB sessions, file handles, or request objects).
+2. `AnalysisQueue.enqueue_submission(submission_id)` enqueues `app.workers.analysis.analyze_submission` on the `default` queue with only `submission_id` and deterministic `job_id = f"analyze-{submission_id}"` (RQ rejects colons in custom job IDs).
 3. If enqueueing fails, the API marks the submission `failed` and returns HTTP `503` so a submission is never left permanently `queued`.
 
 ---
 
-## 3. Worker responsibilities
+## 3. Worker responsibilities & atomic claiming
 
 The worker entrypoint `analyze_submission(submission_id)` in `backend/app/workers/analysis.py`:
 
 1. Opens a dedicated `AsyncMongoClient` for the job and closes it in a `finally` block (never keeping a transaction open while analyzers run).
-2. Fetches the `Submission` and returns early if it is missing or already `done`/`completed`.
-3. Discovers registered analyzer classes and sets `status="running"`, `progress=0`, `total_analyzers=N`.
+2. Discovers registered analyzer classes. If zero analyzers are registered, it fails the submission explicitly (`"No analyzers are registered"`) rather than marking it `done`.
+3. Atomically claims the submission via `SubmissionRepository.claim_for_processing` (`find_one_and_update` matching `status in ["queued", "failed"]` and `expires_at > now`, setting `status="running"`). Concurrent deliveries that lose the claim exit immediately without running analyzers.
 4. Decrypts `encrypted_password` in memory if present (never logging it).
-5. Executes each analyzer independently with a fresh instance, persists each `ToolResult` immediately via `upsert_for_submission`, and updates `progress`.
+5. Executes each analyzer in an isolated child process, validates and persists each `ToolResult` immediately via `upsert_for_submission`, and updates `progress`.
 6. Marks the submission `status="done"` and `progress=100` once all analyzers complete.
 
 ---
@@ -53,43 +53,32 @@ Configured via `Settings` in `backend/app/config.py` (matching `docker-compose.y
 
 ---
 
-## 5. Submission status transitions & progress calculation
+## 5. Submission status, progress, and expiration
 
-- **Lifecycle**: `queued` → `running` → `done` (or `failed` on unrecoverable job/enqueue error).
-- **Progress (`0`–`100`)**:
-  - `queued`: `0%`.
-  - `running`: `int((completed / total_analyzers) * 100)`, clamped to `0..99` so `100%` is never reported before every analyzer finishes.
-  - `done` (or `completed`): `100%`.
-  - `failed`: retains the last recorded progress alongside `error` so clients can see partial results.
-- `GET /api/submissions/{submission_id}` reads persisted `Submission` + `ToolResult`s without running any analyzers and never returns `encrypted_password`.
+- **Lifecycle**: `queued` → `running` → `done` (or `failed` / `expired`).
+- **Progress (`0`–`100`)**: `0%` when `queued`, `int((completed / total) * 100)` clamped to `0..99%` while `running`, `100%` when `done`, and preserved alongside `error` when `failed`.
+- **Expiration & access**: `GET /api/submissions/{submission_id}` checks `status == "expired"` and `expires_at <= now` (UTC) **before** querying `tool_results`, returning HTTP `410 Gone` so expired submissions never expose results. Failed submissions return `results=[]` without querying `tool_results`, and `encrypted_password` is never returned.
 
 ---
 
-## 6. Per-tool timeout vs. global job timeout
+## 6. Process isolation, timeouts, and error isolation
 
-- **Per-tool timeout**: Each analyzer defines its own `timeout` (enforced by `execute_analyzer`). A slow analyzer records an error/timeout `ToolResult` and does not stop subsequent analyzers.
-- **Global job timeout**: `rq_job_timeout` bounds the entire RQ job. If exceeded, RQ terminates the job and invokes `handle_job_failure`, which marks the submission `failed` so it never stays `running`.
-- **Thread limitation**: Python threads cannot forcibly kill arbitrary running Python code (`Future.cancel()` only cancels queued work). External CLI tools requiring hard OS termination should use `app.utils.runner.run_tool`.
-
----
-
-## 7. Exception isolation, retries, and crash recovery
-
-- **Isolation**: An exception in analyzer A is caught, sanitized (redacting any password), persisted as `ToolResult(status="error")`, and execution continues with analyzer B.
-- **Idempotent enqueueing**: `AnalysisQueue` uses a deterministic `job_id = f"analyze:{submission_id}"` and reuses active queued/started jobs.
-- **Retry-safe persistence**: `ToolResultRepository.upsert_for_submission` keys on `(submission_id, tool)`, and the worker skips tools that already have an `ok` or `skipped` result, preserving completed work across retries.
+- **Per-tool process isolation**: `execute_analyzer` in `backend/app/workers/analyzer_adapter.py` runs each analyzer in a `multiprocessing` child process (`spawn` context for cross-platform compatibility). When `analyzer.timeout` expires, the parent calls `terminate()`, waits, escalates to `kill()` if still alive, and reaps the process—preventing timed-out plugins from continuing to run.
+- **Global job timeout**: `rq_job_timeout` bounds the entire RQ job. If exceeded, RQ invokes `handle_job_failure`, marking the submission `failed` so it never stays `running`.
+- **Per-tool conversion & persistence isolation**: `AnalyzerResult` → `ToolResult` validation and MongoDB `upsert_for_submission` (including BSON `InvalidDocument` or `PyMongoError`) are isolated per tool in `_persist_tool_result_safely`. A malformed or unserializable result records a safe `error` `ToolResult` and continues executing remaining analyzers.
+- **Retries & idempotency**: `AnalysisQueue` reuses active `analyze-{submission_id}` jobs, and the worker skips tools that already have an `ok` or `skipped` result.
 
 ---
 
-## 8. Compatibility adapter for Issue #159
+## 7. Compatibility adapter for Issue #159
 
-`backend/app/workers/analyzer_adapter.py` imports directly from `app.analyzers` when Issue #159 (PR #177) is present. Until PR #177 is merged into `main`, it provides a small interface-compatible fallback (`BaseAnalyzer`, `AnalyzerContext`, `AnalyzerResult`, `execute_analyzer`) and maps `AnalyzerResult` → `ToolResult` without creating merge conflicts in `app/analyzers/`.
+`backend/app/workers/analyzer_adapter.py` imports from `app.analyzers` when Issue #159 (PR #177) is merged. Until then, it provides a compatible contract and a working `FileSizeAnalyzer` stub so submissions run real file-size analysis without creating merge conflicts in `app/analyzers/`.
 
 ---
 
-## 9. Running the worker
+## 8. Running the worker and tests
 
-**Docker Compose** (recommended):
+**Docker Compose**:
 
 ```sh
 docker compose up --build
@@ -99,4 +88,8 @@ docker compose up --build
 
 ```sh
 uv run --locked rq worker --url redis://localhost:6379/0 default
+uv run --locked ruff check .
+uv run --locked pytest -v
 ```
+
+In GitHub Actions CI, `redis:7-alpine` is started as a service container with `TARTARUS_REQUIRE_REDIS_TESTS=1` so `tests/test_queue_integration.py` runs against real Redis and an RQ `SimpleWorker`.
