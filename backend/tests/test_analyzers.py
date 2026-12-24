@@ -165,6 +165,79 @@ class _LongLabelInvalidReturnAnalyzer(BaseAnalyzer):
         return "not-an-analyzer-result"  # type: ignore[return-value]
 
 
+class _BrokenSupportsMimeAnalyzer(BaseAnalyzer):
+    name = "broken_mime_check"
+    label = "Broken Mime Check"
+    supported_mimes = frozenset({"image/*"})
+
+    @classmethod
+    def supports_mime(cls, mime: str) -> bool:
+        raise RuntimeError(f"broken supports_mime for {mime}")
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="nothing", summary="unreachable")
+
+
+class _BrokenSkipReasonAnalyzer(BaseAnalyzer):
+    name = "broken_skip_reason"
+    label = "Broken Skip Reason"
+    supported_mimes = frozenset({"image/*"})
+
+    def skip_reason(self, ctx: AnalyzerContext) -> str | None:
+        raise ValueError(f"bad eligibility check: {ctx.password}")
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="nothing", summary="unreachable")
+
+
+class _DelayedWriteDescendantAnalyzer(BaseAnalyzer):
+    name = "delayed_write_descendant"
+    label = "Delayed Write Descendant"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.25
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        pid_file = ctx.result_dir / "descendant.pid"
+        late_file = ctx.result_dir / "late_write.txt"
+        script = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(0.6); "
+            f"pathlib.Path({str(late_file)!r}).write_text('should-not-exist', encoding='utf-8')"
+        )
+        subprocess.Popen([sys.executable, "-c", script], shell=False)
+        time.sleep(5.0)
+        return AnalyzerResult(status="nothing", summary="unreachable")
+
+
+class _StatePolluterAnalyzer(BaseAnalyzer):
+    name = "state_polluter"
+    label = "State Polluter"
+    supported_mimes = frozenset({"image/*"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        os.environ["TARTARUS_POLLUTED_ENV"] = "leaked"
+        os.chdir(ctx.result_dir)
+        return AnalyzerResult(status="found", summary="Mutated local process state")
+
+
+class _StateObserverAnalyzer(BaseAnalyzer):
+    name = "state_observer"
+    label = "State Observer"
+    supported_mimes = frozenset({"image/*"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(
+            status="nothing",
+            summary="Observed clean process state",
+            meta={
+                "env_leaked": "TARTARUS_POLLUTED_ENV" in os.environ,
+                "cwd": os.getcwd(),
+            },
+        )
+
+
 def test_context_redacts_password_in_repr(tmp_path: Path) -> None:
     ctx = _make_ctx(tmp_path, password="super-secret-passphrase")
     assert "super-secret-passphrase" not in repr(ctx)
@@ -572,3 +645,73 @@ def test_file_size_analyzer_regular_empty_missing_and_directory(
     )
     dir_res = analyzer.run(dir_ctx)
     assert dir_res.status == "error"
+
+
+def test_eligibility_exception_is_isolated_across_select_plan_and_run_analyzer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = AnalyzerRegistry()
+    registry.register(_BrokenSupportsMimeAnalyzer)
+    registry.register(_BrokenSkipReasonAnalyzer)
+    registry.register(_PngOnlyAnalyzer)
+
+    ctx = _make_ctx(tmp_path, mime="image/png", password="super-secret-value")
+
+    with caplog.at_level(logging.ERROR):
+        selected = registry.select(ctx)
+        assert [a.name for a in selected] == ["png_only"]
+
+        plan = {item.analyzer.name: item for item in registry.plan(ctx)}
+        assert not plan["broken_mime_check"].should_run
+        assert plan["broken_mime_check"].skipped is not None
+        assert plan["broken_mime_check"].skipped.status == "error"
+        assert "RuntimeError" in plan["broken_mime_check"].skipped.summary
+
+        assert not plan["broken_skip_reason"].should_run
+        assert plan["broken_skip_reason"].skipped is not None
+        assert plan["broken_skip_reason"].skipped.status == "error"
+        assert "ValueError" in plan["broken_skip_reason"].skipped.summary
+        assert "super-secret-value" not in plan["broken_skip_reason"].skipped.summary
+
+        assert plan["png_only"].should_run
+        assert plan["png_only"].skipped is None
+
+        broken_mime_res = run_analyzer(_BrokenSupportsMimeAnalyzer(), ctx)
+        broken_skip_res = run_analyzer(_BrokenSkipReasonAnalyzer(), ctx)
+        healthy_res = run_analyzer(selected[0], ctx)
+
+    assert broken_mime_res.status == "error"
+    assert "RuntimeError" in broken_mime_res.summary
+    assert broken_skip_res.status == "error"
+    assert "ValueError" in broken_skip_res.summary
+    assert "super-secret-value" not in broken_skip_res.summary
+    assert "super-secret-value" not in caplog.text
+    assert healthy_res.status == "found"
+    assert healthy_res.summary == "PNG chunk detected"
+
+
+def test_run_analyzer_sigkills_surviving_descendant_and_stops_delayed_write(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    res = run_analyzer(_DelayedWriteDescendantAnalyzer(), ctx)
+    time.sleep(0.6)
+
+    assert res.status == "timeout"
+    desc_pid = int((ctx.result_dir / "descendant.pid").read_text(encoding="utf-8"))
+    assert not (ctx.result_dir / "late_write.txt").exists()
+    assert not _pid_alive(desc_pid)
+
+
+def test_run_analyzer_isolates_state_across_warm_runs(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path)
+    expected_cwd = os.getcwd()
+
+    polluter_res = run_analyzer(_StatePolluterAnalyzer(), ctx)
+    observer_res = run_analyzer(_StateObserverAnalyzer(), ctx)
+
+    assert polluter_res.status == "found"
+    assert observer_res.status == "nothing"
+    assert observer_res.meta["env_leaked"] is False
+    assert observer_res.meta["cwd"] == expected_cwd
+    assert "TARTARUS_POLLUTED_ENV" not in os.environ
