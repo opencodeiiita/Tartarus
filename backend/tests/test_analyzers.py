@@ -1,941 +1,574 @@
-"""Tests for the analyzer plugin contract, registry, filtering, and execution."""
+"""Tests for the analyzer plugin contract, auto-discovery registry, and example plugin."""
 
 from __future__ import annotations
 
+import logging
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from app.analyzers import (
-    VALID_ANALYZER_STATUSES,
     AnalyzerContext,
-    AnalyzerExecutor,
-    AnalyzerRegistrationError,
     AnalyzerRegistry,
     AnalyzerResult,
     BaseAnalyzer,
-    check_eligibility,
-    create_analyzer,
     discover_analyzers,
-    execute_analyzer,
-    get_analyzer,
-    get_analyzer_class,
-    list_analyzer_classes,
-    list_analyzers,
-    mime_matches,
+    get_default_registry,
     register_analyzer,
-    run_analyzers,
-    select_analyzers,
+    run_analyzer,
 )
-from app.analyzers.file_size import FileSizeAnalyzer, format_file_size
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+from app.analyzers.file_size import FileSizeAnalyzer
+from app.utils.runner import run_tool
 
 
-def make_context(
-    file_path: Path,
+def _make_ctx(
+    tmp_path: Path,
+    *,
     mime: str = "image/png",
-    **overrides: Any,
+    deep: bool = False,
+    password: str | None = None,
+    content: bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
 ) -> AnalyzerContext:
-    data: dict[str, Any] = {
-        "file_path": file_path,
-        "mime": mime,
-        "filename": file_path.name,
-    }
-    data.update(overrides)
-    return AnalyzerContext(**data)
-
-
-class _PngAnalyzer(BaseAnalyzer):
-    name = "png_test"
-    label = "PNG Test"
-    supported_mimes = ("image/png",)
-    deep_only = False
-    timeout = 2.0
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-        self.calls += 1
-        return AnalyzerResult(status="found", summary="png ok")
-
-
-class _DeepJpegAnalyzer(BaseAnalyzer):
-    name = "deep_jpeg_test"
-    label = "Deep JPEG Test"
-    supported_mimes = ("image/jpeg",)
-    deep_only = True
-    timeout = 2.0
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-        self.calls += 1
-        return AnalyzerResult(status="nothing", summary="no jpeg secrets")
-
-
-# ---------------------------------------------------------------------------
-# Base contract tests
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("status", VALID_ANALYZER_STATUSES)
-def test_analyzer_result_accepts_all_valid_statuses(status: str) -> None:
-    result = AnalyzerResult(status=status)  # type: ignore[arg-type]
-    assert result.status == status
-
-
-def test_analyzer_result_defaults_and_types() -> None:
-    result = AnalyzerResult(status="nothing")
-
-    assert result.summary == ""
-    assert result.output == ""
-    assert result.files == []
-    assert result.meta == {}
-
-
-def test_analyzer_result_rejects_invalid_status() -> None:
-    with pytest.raises(ValidationError):
-        AnalyzerResult(status="ok")  # type: ignore[arg-type]
-
-
-def test_analyzer_result_rejects_blank_file_paths() -> None:
-    with pytest.raises(ValidationError):
-        AnalyzerResult(status="found", files=["   "])
-
-
-def test_analyzer_result_forbids_extra_fields() -> None:
-    with pytest.raises(ValidationError):
-        AnalyzerResult(status="nothing", unexpected="value")  # type: ignore[call-arg]
-
-
-def test_analyzer_context_normalizes_path_and_mime(tmp_path: Path) -> None:
-    ctx = AnalyzerContext(
-        file_path=str(tmp_path / "sample.png"),  # type: ignore[arg-type]
-        mime="  IMAGE/PNG ",
+    img = tmp_path / "sample.png"
+    img.write_bytes(content)
+    res_dir = tmp_path / "results"
+    res_dir.mkdir(exist_ok=True)
+    return AnalyzerContext(
+        file_path=img,
+        result_dir=res_dir,
+        mime=mime,
+        deep=deep,
+        password=password,
+        submission_id="sub-123",
     )
 
-    assert isinstance(ctx.file_path, Path)
-    assert ctx.mime == "image/png"
-    assert ctx.deep is False
-    assert ctx.password is None
-    assert ctx.work_dir is None
+
+class _PngOnlyAnalyzer(BaseAnalyzer):
+    name = "png_only"
+    label = "PNG Only"
+    supported_mimes = frozenset({"image/png"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="found", summary="PNG chunk detected")
 
 
-# ---------------------------------------------------------------------------
-# Registry and discovery tests
-# ---------------------------------------------------------------------------
+class _DeepStegAnalyzer(BaseAnalyzer):
+    name = "deep_steg"
+    label = "Deep Steg"
+    supported_mimes = frozenset({"image/png", "image/jpeg"})
+    deep_only = True
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="nothing", summary="No hidden payload")
 
 
-def test_discover_analyzers_finds_file_size_deterministically() -> None:
-    from app.analyzers.registry import registry
+class _PasswordAnalyzer(BaseAnalyzer):
+    name = "pass_tool"
+    label = "Passphrase Tool"
+    supported_mimes = frozenset({"image/*"})
+    needs_password = True
 
-    imported_first = discover_analyzers()
-    imported_second = discover_analyzers()
-
-    assert "app.analyzers.file_size" in imported_first
-    assert imported_first == imported_second
-    assert isinstance(get_analyzer("file_size"), FileSizeAnalyzer)
-    assert isinstance(create_analyzer("file_size"), FileSizeAnalyzer)
-    assert create_analyzer("file_size") is not create_analyzer("file_size")
-    assert get_analyzer_class("file_size") is FileSizeAnalyzer
-    assert FileSizeAnalyzer in list_analyzer_classes()
-    names = [analyzer.name for analyzer in list_analyzers()]
-    assert names == sorted(names)
-    assert len(names) == len(set(names))
-    assert registry.get_class("file_size") is FileSizeAnalyzer
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="found", summary="Extracted archive")
 
 
-def test_discover_clear_discover_restores_registrations() -> None:
-    from app.analyzers.registry import registry
+class _CatchAllAnalyzer(BaseAnalyzer):
+    name = "catch_all"
+    label = "Catch All"
+    supported_mimes = frozenset({"*/*"})
 
-    discover_analyzers()
-    initial_classes = list_analyzer_classes()
-    assert FileSizeAnalyzer in initial_classes
-
-    registry.clear()
-    assert list_analyzer_classes() == []
-    assert get_analyzer_class("file_size") is None
-
-    discover_analyzers()
-    restored_classes = list_analyzer_classes()
-    assert restored_classes == initial_classes
-    assert get_analyzer_class("file_size") is FileSizeAnalyzer
-
-    # Repeated discovery without clearing remains idempotent with no duplicates.
-    discover_analyzers()
-    assert list_analyzer_classes() == initial_classes
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="nothing", summary="Checked")
 
 
-def test_registry_register_and_retrieve() -> None:
-    local_registry = AnalyzerRegistry()
+@register_analyzer
+class _CrashAnalyzer(BaseAnalyzer):
+    name = "crasher"
+    label = "Crasher"
+    supported_mimes = frozenset({"image/*"})
+    needs_password = True
 
-    @register_analyzer(target_registry=local_registry)
-    class SampleAnalyzer(BaseAnalyzer):
-        name = "sample_tool"
-        label = "Sample Tool"
-        supported_mimes = ("image/png",)
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            return AnalyzerResult(status="nothing")
-
-    assert local_registry.get_class("sample_tool") is SampleAnalyzer
-    first = local_registry.create("sample_tool")
-    second = local_registry.get("sample_tool")
-    assert isinstance(first, SampleAnalyzer)
-    assert isinstance(second, SampleAnalyzer)
-    assert first is not second
-    assert local_registry.get("missing") is None
-    assert local_registry.get_class("missing") is None
-    assert local_registry.list_classes() == [SampleAnalyzer]
-    assert [a.name for a in local_registry.list()] == ["sample_tool"]
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        raise RuntimeError(f"failed using {ctx.password}")
 
 
-def test_registry_same_class_is_idempotent_but_duplicate_name_raises() -> None:
-    local_registry = AnalyzerRegistry()
-    local_registry.register(_PngAnalyzer)
-    # Re-registering the exact same class should succeed idempotently.
-    local_registry.register(_PngAnalyzer)
+class _TimeoutAnalyzer(BaseAnalyzer):
+    name = "slow_tool"
+    label = "Slow Tool"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 2.5
 
-    class ConflictingAnalyzer(BaseAnalyzer):
-        name = "png_test"
-        label = "Conflicting"
-        supported_mimes = ("image/png",)
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        raise subprocess.TimeoutExpired(cmd=["tool"], timeout=2.5)
 
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            return AnalyzerResult(status="nothing")
 
-    with pytest.raises(AnalyzerRegistrationError, match="Duplicate analyzer name"):
-        local_registry.register(ConflictingAnalyzer)
+class _InfiniteLoopAnalyzer(BaseAnalyzer):
+    name = "infinite_loop"
+    label = "Infinite Loop"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.5
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        while True:
+            pass
+
+
+class _SlowCliAnalyzer(BaseAnalyzer):
+    name = "slow_cli"
+    label = "Slow CLI"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.8
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        (ctx.result_dir / "analyzer.pid").write_text(str(os.getpid()), encoding="utf-8")
+        cli_pid_file = ctx.result_dir / "cli.pid"
+        cli_script = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(cli_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(30.0)"
+        )
+        run_tool([sys.executable, "-c", cli_script], timeout=30.0)
+        return AnalyzerResult(status="nothing", summary="unreachable")
+
+
+class _LongLabelCrashAnalyzer(BaseAnalyzer):
+    name = "long_label_crash"
+    label = "L" * 600
+    supported_mimes = frozenset({"image/*"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        raise RuntimeError("boom")
+
+
+class _LongLabelTimeoutAnalyzer(BaseAnalyzer):
+    name = "long_label_timeout"
+    label = "T" * 600
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.4
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        time.sleep(10.0)
+        return AnalyzerResult(status="nothing", summary="unreachable")
+
+
+class _LongLabelInvalidReturnAnalyzer(BaseAnalyzer):
+    name = "long_label_invalid"
+    label = "I" * 600
+    supported_mimes = frozenset({"image/*"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return "not-an-analyzer-result"  # type: ignore[return-value]
+
+
+def test_context_redacts_password_in_repr(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path, password="super-secret-passphrase")
+    assert "super-secret-passphrase" not in repr(ctx)
+    assert ctx.password == "super-secret-passphrase"
+
+
+def test_analyzer_result_validation_and_tool_result_bridge() -> None:
+    res = AnalyzerResult(
+        status="found",
+        summary="  Found hidden ZIP  ",
+        output="offset 1024",
+        files=["bitplanes/r0.png"],
+        meta={"offset": 1024},
+    )
+    assert res.summary == "Found hidden ZIP"
+
+    tool_res = res.to_tool_result(
+        submission_id="sub-1",
+        tool="binwalk",
+        duration_ms=42,
+    )
+    assert tool_res.status == "ok"
+    assert tool_res.output["analyzer_status"] == "found"
+    assert tool_res.output["text"] == "offset 1024"
+    assert tool_res.output["meta"] == {"offset": 1024}
+    assert tool_res.files == ["bitplanes/r0.png"]
+
+    timeout_tool = AnalyzerResult(
+        status="timeout", summary="Timed out"
+    ).to_tool_result(submission_id="sub-1", tool="zsteg", duration_ms=30000)
+    assert timeout_tool.status == "error"
+    assert timeout_tool.output["analyzer_status"] == "timeout"
+
+    skipped_tool = AnalyzerResult(
+        status="skipped", summary="Requires deep analysis mode"
+    ).to_tool_result(submission_id="sub-1", tool="zsteg", duration_ms=0)
+    assert skipped_tool.status == "skipped"
 
 
 @pytest.mark.parametrize(
-    "bad_cls",
+    "kwargs",
     [
-        object,
-        type("IncompleteAnalyzer", (BaseAnalyzer,), {"name": "inc", "label": "Inc"}),
-        type(
-            "InvalidNameAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "Bad Name!",
-                "label": "Bad",
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "BlankLabelAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "valid_name",
-                "label": "   ",
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "BadTimeoutAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "bad_timeout",
-                "label": "Bad Timeout",
-                "timeout": 0,
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "NanTimeoutAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "nan_timeout",
-                "label": "NaN Timeout",
-                "timeout": float("nan"),
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "InfTimeoutAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "inf_timeout",
-                "label": "Inf Timeout",
-                "timeout": float("inf"),
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "NegInfTimeoutAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "neg_inf_timeout",
-                "label": "Neg Inf Timeout",
-                "timeout": float("-inf"),
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "BadMimesAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "bad_mimes",
-                "label": "Bad Mimes",
-                "supported_mimes": "image/png",
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "NonStrMimeElementAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "non_str_mime",
-                "label": "Non Str Mime",
-                "supported_mimes": (123,),
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "EmptyMimeElementAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "empty_mime",
-                "label": "Empty Mime",
-                "supported_mimes": ("",),
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
-        type(
-            "WhitespaceMimeElementAnalyzer",
-            (BaseAnalyzer,),
-            {
-                "name": "ws_mime",
-                "label": "Whitespace Mime",
-                "supported_mimes": ("image / png",),
-                "run": lambda self, ctx: AnalyzerResult(status="nothing"),
-            },
-        ),
+        {"status": "unknown", "summary": "bad"},
+        {"status": "found", "summary": "   "},
+        {"status": "found", "summary": "ok", "files": [""]},
+        {"status": "found", "summary": "ok", "files": ["../escape.png"]},
+        {"status": "found", "summary": "ok", "files": ["/etc/passwd"]},
+        {"status": "found", "summary": "ok", "files": ["."]},
+        {"status": "found", "summary": "ok", "files": ["./"]},
+        {"status": "found", "summary": "ok", "files": ["C:/windows/system32"]},
+        {"status": "found", "summary": "ok", "files": ["./C:/out.png"]},
+        {"status": "found", "summary": "ok", "files": ["././D:\\secret.txt"]},
+        {"status": "found", "summary": "ok", "extra_field": 1},
     ],
 )
-def test_registry_rejects_invalid_analyzers(bad_cls: type[Any]) -> None:
-    local_registry = AnalyzerRegistry()
-    with pytest.raises(AnalyzerRegistrationError):
-        local_registry.register(bad_cls)
+def test_analyzer_result_rejects_invalid_payloads(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        AnalyzerResult(**kwargs)  # type: ignore[arg-type]
 
 
-def test_discover_analyzers_discovers_new_plugin_and_surfaces_import_errors(
+def test_mime_matching_exact_wildcard_case_and_parameters() -> None:
+    assert _PngOnlyAnalyzer.supports_mime("image/png")
+    assert _PngOnlyAnalyzer.supports_mime("IMAGE/PNG; charset=binary")
+    assert not _PngOnlyAnalyzer.supports_mime("image/jpeg")
+    assert not _PngOnlyAnalyzer.supports_mime("not-a-mime")
+
+    assert _PasswordAnalyzer.supports_mime("image/webp")
+    assert not _PasswordAnalyzer.supports_mime("application/pdf")
+
+    assert _CatchAllAnalyzer.supports_mime("application/octet-stream")
+
+
+def test_skip_reason_respects_mime_deep_and_password(tmp_path: Path) -> None:
+    png_ctx = _make_ctx(tmp_path, mime="image/png", deep=False, password=None)
+    jpg_ctx = _make_ctx(tmp_path, mime="image/jpeg", deep=True, password="pw")
+    deep_ctx = _make_ctx(tmp_path, mime="image/png", deep=True, password="pw")
+
+    assert _PngOnlyAnalyzer().skip_reason(png_ctx) is None
+    assert "Unsupported MIME" in (_PngOnlyAnalyzer().skip_reason(jpg_ctx) or "")
+
+    assert "deep" in (_DeepStegAnalyzer().skip_reason(png_ctx) or "").lower()
+    assert _DeepStegAnalyzer().skip_reason(deep_ctx) is None
+
+    assert "passphrase" in (_PasswordAnalyzer().skip_reason(png_ctx) or "").lower()
+    assert _PasswordAnalyzer().skip_reason(deep_ctx) is None
+
+
+def test_registry_select_and_plan(tmp_path: Path) -> None:
+    registry = AnalyzerRegistry()
+    registry.register(_PngOnlyAnalyzer)
+    registry.register(_DeepStegAnalyzer)
+    registry.register(_PasswordAnalyzer)
+
+    shallow_ctx = _make_ctx(tmp_path, mime="image/png", deep=False, password=None)
+    assert [a.name for a in registry.select(shallow_ctx)] == ["png_only"]
+
+    plan = {p.analyzer.name: p for p in registry.plan(shallow_ctx)}
+    assert plan["png_only"].should_run
+    assert plan["png_only"].skipped is None
+    assert not plan["deep_steg"].should_run
+    assert plan["deep_steg"].skipped is not None
+    assert plan["deep_steg"].skipped.status == "skipped"
+    assert not plan["pass_tool"].should_run
+    assert plan["pass_tool"].skipped is not None
+    assert plan["pass_tool"].skipped.status == "skipped"
+
+    full_ctx = _make_ctx(tmp_path, mime="image/png", deep=True, password="secret")
+    assert [a.name for a in registry.select(full_ctx)] == [
+        "deep_steg",
+        "pass_tool",
+        "png_only",
+    ]
+
+
+def test_registry_rejects_invalid_and_duplicate_analyzers() -> None:
+    class _BadName(BaseAnalyzer):
+        name = "Bad Name!"
+        label = "Bad"
+        supported_mimes = frozenset({"image/png"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _DotName(BaseAnalyzer):
+        name = ".."
+        label = "Dot"
+        supported_mimes = frozenset({"image/png"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _EmptyLabel(BaseAnalyzer):
+        name = "empty_label"
+        label = "   "
+        supported_mimes = frozenset({"image/png"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _NoMimes(BaseAnalyzer):
+        name = "no_mimes"
+        label = "No Mimes"
+        supported_mimes = frozenset()
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _BadMime(BaseAnalyzer):
+        name = "bad_mime"
+        label = "Bad Mime"
+        supported_mimes = frozenset({"not_a_mime"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _UnsupportedWildcardMime(BaseAnalyzer):
+        name = "wildcard_subtype"
+        label = "Wildcard Subtype"
+        supported_mimes = frozenset({"*/png"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _NanTimeout(BaseAnalyzer):
+        name = "nan_timeout"
+        label = "NaN Timeout"
+        supported_mimes = frozenset({"image/png"})
+        timeout = float("nan")
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _BoolTimeout(BaseAnalyzer):
+        name = "bool_timeout"
+        label = "Bool Timeout"
+        supported_mimes = frozenset({"image/png"})
+        timeout = True
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _StringNeedsPassword(BaseAnalyzer):
+        name = "str_needs_pw"
+        label = "Str Needs Password"
+        supported_mimes = frozenset({"image/png"})
+        needs_password = "false"  # type: ignore[assignment]
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _StringDeepOnly(BaseAnalyzer):
+        name = "str_deep_only"
+        label = "Str Deep Only"
+        supported_mimes = frozenset({"image/png"})
+        deep_only = "no"  # type: ignore[assignment]
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _AbstractIncomplete(BaseAnalyzer):
+        name = "incomplete"
+        label = "Incomplete"
+        supported_mimes = frozenset({"image/png"})
+
+    class _DuplicatePng(BaseAnalyzer):
+        name = "png_only"
+        label = "Duplicate PNG"
+        supported_mimes = frozenset({"image/png"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    registry = AnalyzerRegistry()
+    for bad_cls in (
+        _BadName,
+        _DotName,
+        _EmptyLabel,
+        _NoMimes,
+        _BadMime,
+        _UnsupportedWildcardMime,
+        _NanTimeout,
+        _BoolTimeout,
+    ):
+        with pytest.raises(ValueError):
+            registry.register(bad_cls)
+
+    for bad_type_cls in (_AbstractIncomplete, _StringNeedsPassword, _StringDeepOnly):
+        with pytest.raises(TypeError):
+            registry.register(bad_type_cls)
+
+    registry.register(_PngOnlyAnalyzer)
+    # Re-registering the exact same class is idempotent.
+    registry.register(_PngOnlyAnalyzer)
+    # A different class with the same name fails fast.
+    with pytest.raises(ValueError, match="Duplicate analyzer name"):
+        registry.register(_DuplicatePng)
+
+
+def test_auto_discovery_finds_new_plugin_file_without_core_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.analyzers.registry import registry
-
-    pkg_dir = tmp_path / "dummy_plugins"
+    pkg_dir = tmp_path / "demo_plugins"
     pkg_dir.mkdir()
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
-    (pkg_dir / "alpha_plugin.py").write_text(
+    (pkg_dir / "_helper.py").write_text(
         "from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer\n"
-        "from app.analyzers.registry import register_analyzer\n\n"
-        "@register_analyzer\n"
-        "class AlphaPluginAnalyzer(BaseAnalyzer):\n"
-        "    name = 'alpha_plugin'\n"
-        "    label = 'Alpha Plugin'\n"
-        "    supported_mimes = ('image/png',)\n\n"
+        "class _Ignored(BaseAnalyzer):\n"
+        "    name = 'ignored'\n"
+        "    label = 'Ignored'\n"
+        "    supported_mimes = frozenset({'image/png'})\n"
         "    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:\n"
-        "        return AnalyzerResult(status='found', summary='alpha ok')\n",
+        "        return AnalyzerResult(status='nothing', summary='ignored')\n",
         encoding="utf-8",
     )
-    (pkg_dir / "_private.py").write_text(
-        "raise RuntimeError('should not be imported')\n", encoding="utf-8"
+    (pkg_dir / "entropy.py").write_text(
+        "from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer\n"
+        "from app.analyzers.registry import register_analyzer\n"
+        "@register_analyzer\n"
+        "class EntropyAnalyzer(BaseAnalyzer):\n"
+        "    name = 'entropy'\n"
+        "    label = 'Entropy'\n"
+        "    supported_mimes = frozenset({'image/*'})\n"
+        "    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:\n"
+        "        return AnalyzerResult(status='found', summary='High entropy')\n",
+        encoding="utf-8",
     )
 
     monkeypatch.syspath_prepend(str(tmp_path))
-    try:
-        imported = discover_analyzers(
-            package_name="dummy_plugins", package_path=pkg_dir
-        )
-        assert imported == ["dummy_plugins.alpha_plugin"]
+    discovered = discover_analyzers("demo_plugins")
+    assert [a.name for a in discovered] == ["entropy"]
 
-        registered = get_analyzer("alpha_plugin")
-        assert isinstance(registered, BaseAnalyzer)
-        assert registered.label == "Alpha Plugin"
-
-        (pkg_dir / "broken_plugin.py").write_text(
-            "raise RuntimeError('broken plugin')\n", encoding="utf-8"
-        )
-        with pytest.raises(RuntimeError, match="broken plugin"):
-            discover_analyzers(package_name="dummy_plugins", package_path=pkg_dir)
-    finally:
-        registry._analyzers.pop("alpha_plugin", None)
-        for mod_name in list(sys.modules):
-            if mod_name == "dummy_plugins" or mod_name.startswith("dummy_plugins."):
-                sys.modules.pop(mod_name, None)
-
-
-# ---------------------------------------------------------------------------
-# Filtering and eligibility tests
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("supported", "file_mime", "expected"),
-    [
-        (("image/png",), "image/png", True),
-        (("image/png",), "IMAGE/PNG; charset=utf-8", True),
-        (("image/*",), "image/jpeg", True),
-        (("*/*",), "application/octet-stream", True),
-        (("image/png",), "image/jpeg", False),
-        ((), "image/png", False),
-        (("image/png",), "not-a-mime", False),
-        (("image/png",), "image/*", False),
-        (("image/png",), "image / png", False),
-        (("image/png",), "image/ png", False),
-        (("image/png",), "image /png", False),
-        (("image/png",), "image/p ng", False),
-    ],
-)
-def test_mime_matches(
-    supported: tuple[str, ...], file_mime: str, expected: bool
-) -> None:
-    assert mime_matches(supported, file_mime) is expected
-
-
-def test_deep_only_and_normal_filtering(tmp_path: Path) -> None:
-    png_analyzer = _PngAnalyzer()
-    deep_jpeg = _DeepJpegAnalyzer()
-
-    # Normal mode with PNG: png_analyzer eligible, deep_jpeg skipped (deep_only)
-    res_normal_png = select_analyzers(
-        [png_analyzer, deep_jpeg], mime="image/png", deep=False
+    # Adding a second file requires zero core changes.
+    (pkg_dir / "strings_check.py").write_text(
+        "from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer\n"
+        "class StringsAnalyzer(BaseAnalyzer):\n"
+        "    name = 'strings_check'\n"
+        "    label = 'Strings'\n"
+        "    supported_mimes = frozenset({'image/png'})\n"
+        "    deep_only = True\n"
+        "    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:\n"
+        "        return AnalyzerResult(status='nothing', summary='None')\n",
+        encoding="utf-8",
     )
-    assert res_normal_png.eligible == [png_analyzer]
-    assert [s.analyzer for s in res_normal_png.skipped] == [deep_jpeg]
-
-    # Deep mode with JPEG: deep_jpeg eligible, png_analyzer skipped (MIME mismatch)
-    res_deep_jpeg = select_analyzers(
-        [png_analyzer, deep_jpeg], mime="image/jpeg", deep=True
-    )
-    assert res_deep_jpeg.eligible == [deep_jpeg]
-    assert [s.analyzer for s in res_deep_jpeg.skipped] == [png_analyzer]
-
-    # Normal analyzer remains eligible in both deep=False and deep=True
-    assert check_eligibility(png_analyzer, mime="image/png", deep=False).eligible
-    assert check_eligibility(png_analyzer, mime="image/png", deep=True).eligible
+    discovered_after = discover_analyzers("demo_plugins")
+    assert [a.name for a in discovered_after] == ["entropy", "strings_check"]
 
 
-def test_ineligible_analyzers_are_not_executed(tmp_path: Path) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"png")
-
-    png_analyzer = _PngAnalyzer()
-    deep_jpeg = _DeepJpegAnalyzer()
-
-    results = run_analyzers(
-        make_context(sample, mime="image/png", deep=False),
-        [png_analyzer, deep_jpeg],
-    )
-
-    assert results["png_test"].status == "found"
-    assert png_analyzer.calls == 1
-    assert results["deep_jpeg_test"].status == "skipped"
-    assert "deep=True" in results["deep_jpeg_test"].summary
-    assert deep_jpeg.calls == 0
+def test_default_registry_discovers_file_size_analyzer() -> None:
+    get_default_registry.cache_clear()
+    registry = get_default_registry()
+    assert "file_size" in registry
+    assert isinstance(registry.get("file_size"), FileSizeAnalyzer)
 
 
-# ---------------------------------------------------------------------------
-# Example analyzer (FileSizeAnalyzer) tests
-# ---------------------------------------------------------------------------
-
-
-def test_file_size_analyzer_normal_file(tmp_path: Path) -> None:
-    sample = tmp_path / "image.png"
-    payload = b"x" * 2048
-    sample.write_bytes(payload)
-
-    analyzer = FileSizeAnalyzer()
-    result = analyzer.run(make_context(sample, mime="image/png"))
-
-    assert result.status == "found"
-    assert result.meta["size_bytes"] == 2048
-    assert result.meta["human_size"] == "2.00 KiB"
-    assert "2.00 KiB" in result.summary
-    assert "2048 bytes" in result.summary
-
-
-def test_file_size_analyzer_empty_file(tmp_path: Path) -> None:
-    empty = tmp_path / "empty.png"
-    empty.write_bytes(b"")
-
-    analyzer = FileSizeAnalyzer()
-    result = analyzer.run(make_context(empty, mime="image/png"))
-
-    assert result.status == "found"
-    assert result.meta["size_bytes"] == 0
-    assert result.meta["human_size"] == "0 B"
-
-
-def test_file_size_analyzer_missing_file(tmp_path: Path) -> None:
-    missing = tmp_path / "does_not_exist.png"
-
-    analyzer = FileSizeAnalyzer()
-    result = analyzer.run(make_context(missing, mime="image/png"))
-
-    assert result.status == "error"
-    assert result.meta["error"] == "file_not_found"
-    assert "File not found" in result.summary
-
-
-def test_file_size_analyzer_inaccessible_or_non_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    analyzer = FileSizeAnalyzer()
-
-    # Directory instead of regular file
-    dir_result = analyzer.run(make_context(tmp_path, mime="image/png"))
-    assert dir_result.status == "error"
-    assert dir_result.meta["error"] == "not_a_file"
-
-    # Simulated OS permission failure on stat()
-    target = tmp_path / "secret.png"
-    target.write_bytes(b"123")
-
-    def raise_permission_error(self: Path) -> Any:
-        raise PermissionError("Access denied")
-
-    monkeypatch.setattr(Path, "stat", raise_permission_error)
-    perm_result = analyzer.run(make_context(target, mime="image/png"))
-    assert perm_result.status == "error"
-    assert perm_result.meta["error"] == "PermissionError"
-
-
-def test_format_file_size_units() -> None:
-    assert format_file_size(512) == "512 B"
-    assert format_file_size(1024) == "1.00 KiB"
-    assert format_file_size(1024 * 1024) == "1.00 MiB"
-
-
-# ---------------------------------------------------------------------------
-# Error handling and timeout tests
-# ---------------------------------------------------------------------------
-
-
-def test_execute_analyzer_isolates_exceptions_and_timeouts(tmp_path: Path) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
-    ctx = make_context(sample, mime="image/png")
-
-    class CrashingAnalyzer(BaseAnalyzer):
-        name = "crashing"
-        label = "Crashing"
-        supported_mimes = ("image/png",)
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            raise ValueError("boom")
-
-    class SlowAnalyzer(BaseAnalyzer):
-        name = "slow"
-        label = "Slow"
-        supported_mimes = ("image/png",)
-        timeout = 0.05
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            time.sleep(0.3)
-            return AnalyzerResult(status="found")
-
-    class InvalidReturnAnalyzer(BaseAnalyzer):
-        name = "invalid_return"
-        label = "Invalid Return"
-        supported_mimes = ("image/png",)
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            return "not-an-analyzer-result"  # type: ignore[return-value]
-
-    healthy = FileSizeAnalyzer()
-    results = run_analyzers(
-        ctx,
-        [CrashingAnalyzer(), SlowAnalyzer(), InvalidReturnAnalyzer(), healthy],
-    )
-
-    assert results["crashing"].status == "error"
-    assert results["crashing"].meta["exception_type"] == "ValueError"
-    assert "boom" in results["crashing"].summary
-
-    assert results["slow"].status == "timeout"
-    assert results["slow"].meta["timeout_seconds"] == 0.05
-
-    assert results["invalid_return"].status == "error"
-    assert results["invalid_return"].meta["returned_type"] == "str"
-
-    # Healthy analyzer still succeeds cleanly without corruption.
-    assert results["file_size"].status == "found"
-    assert results["file_size"].meta["size_bytes"] == 4
-
-
-def test_execute_analyzer_returns_skipped_for_ineligible(tmp_path: Path) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
-    deep_jpeg = _DeepJpegAnalyzer()
-
-    result = execute_analyzer(deep_jpeg, make_context(sample, mime="image/png", deep=False))
-    assert result.status == "skipped"
-    assert deep_jpeg.calls == 0
-
-
-def test_needs_password_skips_when_missing_and_never_exposes_secret(
+def test_run_analyzer_handles_timeout_and_hides_password_on_crash(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
-    secret = "ultra-secret-pass-999"
+    ctx = _make_ctx(tmp_path, password="top-secret-password-999")
+    with caplog.at_level(logging.WARNING):
+        crash_res = run_analyzer(_CrashAnalyzer(), ctx)
+        timeout_res = run_analyzer(_TimeoutAnalyzer(), ctx)
 
-    class PasswordAnalyzer(BaseAnalyzer):
-        name = "pw_tool"
-        label = "Password Tool"
-        supported_mimes = ("image/png",)
-        needs_password = True
+    assert crash_res.status == "error"
+    assert "top-secret-password-999" not in crash_res.summary
+    assert "top-secret-password-999" not in caplog.text
 
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            self.calls += 1
-            return AnalyzerResult(status="found", summary="unlocked")
-
-    analyzer = PasswordAnalyzer()
-
-    skipped_none = execute_analyzer(
-        analyzer, make_context(sample, mime="image/png", password=None)
-    )
-    assert skipped_none.status == "skipped"
-    assert "password" in skipped_none.summary.lower()
-    assert analyzer.calls == 0
-
-    skipped_empty = execute_analyzer(
-        analyzer, make_context(sample, mime="image/png", password="")
-    )
-    assert skipped_empty.status == "skipped"
-    assert analyzer.calls == 0
-
-    with caplog.at_level("DEBUG", logger="app.analyzers"):
-        ok_result = execute_analyzer(
-            analyzer, make_context(sample, mime="image/png", password=secret)
-        )
-    assert ok_result.status == "found"
-    assert analyzer.calls == 1
-    assert secret not in ok_result.summary
-    assert secret not in ok_result.output
-    assert secret not in caplog.text
+    assert timeout_res.status == "timeout"
+    assert "2.5s" in timeout_res.summary
 
 
-# ---------------------------------------------------------------------------
-# Per-execution instance lifecycle & concurrency tests
-# ---------------------------------------------------------------------------
-
-
-def test_concurrent_executions_receive_isolated_instances(tmp_path: Path) -> None:
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    local_registry = AnalyzerRegistry()
-    barrier = threading.Barrier(2, timeout=5.0)
-
-    @register_analyzer(target_registry=local_registry)
-    class StatefulAnalyzer(BaseAnalyzer):
-        name = "stateful_test"
-        label = "Stateful Test"
-        supported_mimes = ("image/png",)
-        timeout = 5.0
-
-        def __init__(self) -> None:
-            self.seen_filenames: list[str] = []
-            self.last_filename: str | None = None
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            # Deliberately mutate instance state and synchronize both threads
-            # so any shared instance would leak across concurrent uploads.
-            self.seen_filenames.append(ctx.filename)
-            self.last_filename = ctx.filename
-            barrier.wait()
-            return AnalyzerResult(
-                status="found",
-                summary=f"processed {self.last_filename}",
-                meta={
-                    "instance_id": id(self),
-                    "seen_filenames": list(self.seen_filenames),
-                    "last_filename": self.last_filename,
-                },
-            )
-
-    file_a = tmp_path / "upload_a.png"
-    file_b = tmp_path / "upload_b.png"
-    file_a.write_bytes(b"a")
-    file_b.write_bytes(b"b")
-
-    ctx_a = make_context(file_a, mime="image/png")
-    ctx_b = make_context(file_b, mime="image/png")
-
-    cls = local_registry.get_class("stateful_test")
-    assert cls is StatefulAnalyzer
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_a = pool.submit(run_analyzers, ctx_a, local_registry.list_classes())
-        fut_b = pool.submit(run_analyzers, ctx_b, local_registry.list_classes())
-        res_a = fut_a.result(timeout=5.0)["stateful_test"]
-        res_b = fut_b.result(timeout=5.0)["stateful_test"]
-
-    assert res_a.status == "found"
-    assert res_b.status == "found"
-    assert res_a.meta["instance_id"] != res_b.meta["instance_id"]
-    assert res_a.meta["seen_filenames"] == ["upload_a.png"]
-    assert res_b.meta["seen_filenames"] == ["upload_b.png"]
-    assert res_a.meta["last_filename"] == "upload_a.png"
-    assert res_b.meta["last_filename"] == "upload_b.png"
-
-
-def test_run_analyzers_uses_fresh_registered_classes_by_default(tmp_path: Path) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"hello")
-    discover_analyzers()
-
-    results = run_analyzers(make_context(sample, mime="image/png"))
-    assert "file_size" in results
-    assert results["file_size"].status == "found"
-    assert results["file_size"].meta["size_bytes"] == 5
-
-
-def test_execute_analyzer_redacts_password_from_exceptions_and_logs(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
-    secret = "super-secret-test-123"
-
-    class LeakingExceptionAnalyzer(BaseAnalyzer):
-        name = "leaking_pw"
-        label = "Leaking Password"
-        supported_mimes = ("image/png",)
-        needs_password = True
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            raise RuntimeError(
-                f"tool rejected passphrase {ctx.password!r} "
-                f"(retry with {ctx.password} failed)"
-            )
-
-    ctx = make_context(sample, mime="image/png", password=secret)
-    with caplog.at_level("DEBUG", logger="app.analyzers"):
-        result = execute_analyzer(LeakingExceptionAnalyzer, ctx)
-
-    assert result.status == "error"
-    assert result.meta["exception_type"] == "RuntimeError"
-    assert result.summary.count("[REDACTED]") == 2
-    assert secret not in result.summary
-    assert secret not in result.output
-    assert secret not in str(result.meta)
-
-    assert secret not in caplog.text
-    assert "leaking_pw" in caplog.text
-    assert "RuntimeError" in caplog.text
-
-
-# ---------------------------------------------------------------------------
-# Bounded concurrency, cooperative cancellation, and TimeoutError tests
-# ---------------------------------------------------------------------------
-
-
-def test_plugin_raising_timeout_error_returns_error_not_timeout(tmp_path: Path) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
-
-    class PluginTimeoutErrorAnalyzer(BaseAnalyzer):
-        name = "plugin_timeout_error"
-        label = "Plugin TimeoutError"
-        supported_mimes = ("image/png",)
-        timeout = 5.0
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            raise TimeoutError("upstream socket timed out")
-
-    result = execute_analyzer(
-        PluginTimeoutErrorAnalyzer, make_context(sample, mime="image/png")
-    )
-
-    assert result.status == "error"
-    assert result.meta["exception_type"] == "TimeoutError"
-    assert "upstream socket timed out" in result.summary
-
-
-def test_bounded_executor_retains_slot_until_timed_out_task_finishes(
+def test_run_analyzer_enforces_timeout_on_hanging_python_analyzer(
     tmp_path: Path,
 ) -> None:
-    import threading
+    ctx = _make_ctx(tmp_path)
+    started = time.monotonic()
+    res = run_analyzer(_InfiniteLoopAnalyzer(), ctx)
+    elapsed = time.monotonic() - started
 
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
+    assert res.status == "timeout"
+    assert "0.5s" in res.summary
+    assert elapsed < 5.0
 
-    started = threading.Event()
-    release = threading.Event()
-    finished = threading.Event()
-    observed_cancel = threading.Event()
-    late_side_effect: list[str] = []
 
-    class BlockingAnalyzer(BaseAnalyzer):
-        name = "blocking"
-        label = "Blocking"
-        supported_mimes = ("image/png",)
-        timeout = 0.05
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            started.set()
-            # Wait until released by the test (simulating slow work),
-            # then check cooperative cancellation before side effects.
-            release.wait(timeout=5.0)
-            if ctx.is_cancelled:
-                observed_cancel.set()
-            else:
-                late_side_effect.append("should_not_happen")
-            finished.set()
-            return AnalyzerResult(status="found", summary="late success")
-
-    executor = AnalyzerExecutor(max_workers=1)
+def _pid_alive(pid: int) -> bool:
     try:
-        timeout_result = execute_analyzer(
-            BlockingAnalyzer,
-            make_context(sample, mime="image/png"),
-            executor=executor,
-        )
-        assert timeout_result.status == "timeout"
-        assert started.wait(timeout=2.0)
-
-        # Timed-out task is still running, so it retains its capacity slot.
-        assert executor.in_flight == 1
-
-        # New execution while saturated fails predictably with capacity_exhausted.
-        saturated_result = execute_analyzer(
-            FileSizeAnalyzer,
-            make_context(sample, mime="image/png"),
-            executor=executor,
-        )
-        assert saturated_result.status == "error"
-        assert saturated_result.meta["error"] == "capacity_exhausted"
-        assert executor.in_flight == 1
-
-        # Release the timed-out worker; it observes cancellation and frees slot.
-        release.set()
-        assert finished.wait(timeout=2.0)
-        assert observed_cancel.is_set()
-        assert late_side_effect == []
-        # Returned timeout_result remains unchanged ("timeout", not "found").
-        assert timeout_result.status == "timeout"
-
-        # Wait briefly for done_callback to decrement in_flight on the worker thread.
-        deadline = time.monotonic() + 2.0
-        while executor.in_flight != 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert executor.in_flight == 0
-
-        # Capacity is now available again for normal execution.
-        ok_result = execute_analyzer(
-            FileSizeAnalyzer,
-            make_context(sample, mime="image/png"),
-            executor=executor,
-        )
-        assert ok_result.status == "found"
-        assert executor.in_flight == 0
-    finally:
-        release.set()
-        executor.shutdown(wait=True)
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
-def test_multiple_timed_out_analyzers_never_exceed_max_workers(tmp_path: Path) -> None:
-    import threading
-
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
-
-    release = threading.Event()
-    all_started = threading.Barrier(3, timeout=5.0)  # 2 workers + test thread
-
-    class SlowWorkerAnalyzer(BaseAnalyzer):
-        name = "slow_worker"
-        label = "Slow Worker"
-        supported_mimes = ("image/png",)
-        timeout = 0.05
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            all_started.wait()
-            release.wait(timeout=5.0)
-            return AnalyzerResult(status="found")
-
-    executor = AnalyzerExecutor(max_workers=2)
-    try:
-        res1 = execute_analyzer(
-            SlowWorkerAnalyzer, make_context(sample, mime="image/png"), executor=executor
-        )
-        res2 = execute_analyzer(
-            SlowWorkerAnalyzer, make_context(sample, mime="image/png"), executor=executor
-        )
-        assert res1.status == "timeout"
-        assert res2.status == "timeout"
-        all_started.wait()
-        assert executor.in_flight == 2
-
-        # Third request cannot exceed max_workers=2.
-        res3 = execute_analyzer(
-            SlowWorkerAnalyzer, make_context(sample, mime="image/png"), executor=executor
-        )
-        assert res3.status == "error"
-        assert res3.meta["error"] == "capacity_exhausted"
-        assert executor.in_flight == 2
-    finally:
-        release.set()
-        executor.shutdown(wait=True)
-
-    assert executor.in_flight == 0
-
-
-def test_capacity_released_on_submission_failure_and_pre_exec_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_run_analyzer_timeout_terminates_actual_run_tool_cli_process(
+    tmp_path: Path,
 ) -> None:
-    from concurrent.futures import Future
+    ctx = _make_ctx(tmp_path)
+    started = time.monotonic()
+    res = run_analyzer(_SlowCliAnalyzer(), ctx)
+    elapsed = time.monotonic() - started
 
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"data")
+    assert res.status == "timeout"
+    assert "0.8s" in res.summary
+    assert elapsed < 5.0
 
-    # 1. Submission failure releases permit cleanly.
-    executor = AnalyzerExecutor(max_workers=1)
-    try:
-        def failing_submit(*_args: Any, **_kwargs: Any) -> Any:
-            raise RuntimeError("pool submit failed")
+    analyzer_pid = int((ctx.result_dir / "analyzer.pid").read_text(encoding="utf-8"))
+    cli_pid = int((ctx.result_dir / "cli.pid").read_text(encoding="utf-8"))
+    assert analyzer_pid != cli_pid
+    assert not _pid_alive(analyzer_pid)
+    assert not _pid_alive(cli_pid)
 
-        monkeypatch.setattr(executor._pool, "submit", failing_submit)
-        fail_res = execute_analyzer(
-            FileSizeAnalyzer, make_context(sample, mime="image/png"), executor=executor
-        )
-        assert fail_res.status == "error"
-        assert fail_res.meta["error"] == "submission_failed"
-        assert executor.in_flight == 0
-    finally:
-        executor.shutdown(wait=True)
 
-    # 2. Pre-execution cancellation (future.cancel() == True) releases permit once.
-    executor2 = AnalyzerExecutor(max_workers=1)
-    try:
-        pending_future: Future[AnalyzerResult] = Future()
-        monkeypatch.setattr(executor2._pool, "submit", lambda *_a, **_kw: pending_future)
-        monkeypatch.setattr(
-            "app.analyzers.filtering.wait",
-            lambda futs, timeout=None: (set(), set(futs)),
-        )
+def test_run_analyzer_bounds_generated_summaries_for_long_labels(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
 
-        cancel_res = execute_analyzer(
-            FileSizeAnalyzer, make_context(sample, mime="image/png"), executor=executor2
-        )
-        assert cancel_res.status == "timeout"
-        assert pending_future.cancelled()
-        assert executor2.in_flight == 0
-    finally:
-        executor2.shutdown(wait=True)
+    crash_res = run_analyzer(_LongLabelCrashAnalyzer(), ctx)
+    timeout_res = run_analyzer(_LongLabelTimeoutAnalyzer(), ctx)
+    invalid_res = run_analyzer(_LongLabelInvalidReturnAnalyzer(), ctx)
+
+    for res, expected_status in (
+        (crash_res, "error"),
+        (timeout_res, "timeout"),
+        (invalid_res, "error"),
+    ):
+        assert res.status == expected_status
+        assert 1 <= len(res.summary) <= 500
+
+
+def test_file_size_analyzer_regular_empty_missing_and_directory(
+    tmp_path: Path,
+) -> None:
+    analyzer = FileSizeAnalyzer()
+
+    # Regular file
+    ctx = _make_ctx(tmp_path, content=b"x" * 2048)
+    result = analyzer.run(ctx)
+    assert result.status == "nothing"
+    assert result.meta["size_bytes"] == 2048
+    assert result.meta["human_size"] == "2.00 KB"
+    assert "2048 bytes" in result.summary
+
+    # Empty file
+    empty_ctx = _make_ctx(tmp_path, content=b"")
+    empty_res = analyzer.run(empty_ctx)
+    assert empty_res.status == "nothing"
+    assert empty_res.meta["size_bytes"] == 0
+    assert empty_res.meta["human_size"] == "0 B"
+
+    # Missing file
+    missing_ctx = AnalyzerContext(
+        file_path=tmp_path / "does_not_exist.png",
+        result_dir=tmp_path / "results",
+        mime="image/png",
+    )
+    missing_res = analyzer.run(missing_ctx)
+    assert missing_res.status == "error"
+
+    # Directory instead of regular file
+    dir_ctx = AnalyzerContext(
+        file_path=tmp_path,
+        result_dir=tmp_path / "results",
+        mime="image/png",
+    )
+    dir_res = analyzer.run(dir_ctx)
+    assert dir_res.status == "error"

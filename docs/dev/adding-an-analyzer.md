@@ -1,208 +1,183 @@
 # Adding an Analyzer Plugin
 
-This guide explains how Tartarus's analyzer plugin architecture works and how to add a new analyzer in a single file.
+Every forensic and steganography tool in Tartarus is a self-contained plugin under `backend/app/analyzers/`. Adding a new tool requires **one new Python file** and **zero changes to core code**.
 
 ---
 
-## 1. What is an analyzer?
+## 1. Quickstart (5 Minutes)
 
-An **analyzer** is a self-contained plugin that inspects an uploaded file (for example, checking file size, reading EXIF metadata, scanning strings, or running a CLI tool) and returns a standardized `AnalyzerResult`.
+1. Create a new file in `backend/app/analyzers/<your_tool>.py` (do not start the filename with `_`).
+2. Subclass `BaseAnalyzer` and decorate it with `@register_analyzer`.
+3. Define `name`, `label`, and `supported_mimes`, then implement `run(self, ctx)`.
+4. Add unit tests in `backend/tests/test_<your_tool>.py`.
+5. Run `uv run ruff check . && uv run pytest` inside `backend/`.
 
----
-
-## 2. How the plugin architecture works
-
-The analyzer framework lives in `backend/app/analyzers/` and has three core parts:
-
-1. **Contract (`base.py`)** — defines `BaseAnalyzer`, `AnalyzerContext`, and `AnalyzerResult`.
-2. **Registry (`registry.py`)** — automatically discovers modules in `app/analyzers/` and registers classes decorated with `@register_analyzer`.
-3. **Filtering & Execution (`filtering.py`)** — checks `deep_only` and `supported_mimes` eligibility before running an analyzer, enforces timeouts, and isolates failures.
-
-Because discovery is automatic, adding a new analyzer requires **only one new file** inside `backend/app/analyzers/`—no edits to core code or central lists are needed.
+The registry (`AnalyzerRegistry.discover()`) automatically imports every non-private module in `backend/app/analyzers/` and registers every concrete `BaseAnalyzer` subclass it finds.
 
 ---
 
-## 3. The `BaseAnalyzer` contract
+## 2. The Plugin Contract
 
-Every analyzer subclasses `app.analyzers.BaseAnalyzer` and implements `run(self, ctx: AnalyzerContext) -> AnalyzerResult`.
+### `BaseAnalyzer` Class Attributes
 
-### Class attributes
+| Attribute | Type | Required | Default | Rules / Notes |
+| :--- | :--- | :---: | :--- | :--- |
+| `name` | `str` | Yes | — | Unique ID matching `^[a-z0-9_.-]{1,64}$` (not `.` or `..`). Used as `ToolResult.tool` in MongoDB. |
+| `label` | `str` | Yes | — | Human-readable display name shown in the UI (e.g. `"ExifTool"`). |
+| `supported_mimes` | `frozenset[str]` | Yes | — | Non-empty set of MIME types. Supports exact types (`"image/png"`), type wildcards (`"image/*"`), or `"*/*"`. |
+| `needs_password` | `bool` | No | `False` | When `True`, the plugin is skipped automatically if the upload has no passphrase. |
+| `deep_only` | `bool` | No | `False` | When `True`, the plugin runs only when the user enables **Deep analysis** on upload. |
+| `timeout` | `float` | No | `30.0` | Positive finite timeout in seconds. Enforced by the worker and passed to `run_tool()`. |
 
-| Attribute | Type | Default | Description |
-|---|---|---|---|
-| `name` | `str` | *(required)* | Unique machine identifier matching `^[a-z0-9_.-]+$` (e.g., `"file_size"`). |
-| `label` | `str` | *(required)* | Non-empty human-readable name shown in UI/logs (e.g., `"File Size"`). |
-| `supported_mimes` | `Sequence[str]` | `()` | MIME patterns this analyzer supports (e.g., `("image/png",)` or `("*/*",)`). |
-| `needs_password` | `bool` | `False` | If `True`, the analyzer requires a non-empty `ctx.password` and is skipped when missing. |
-| `deep_only` | `bool` | `False` | If `True`, the analyzer only runs when `ctx.deep` is `True`. |
-| `timeout` | `float` | `30.0` | Positive execution timeout in seconds. |
+> **Fail-fast validation:** Missing `label`, empty `supported_mimes`, invalid `name`, duplicate `name`, or non-positive/NaN `timeout` raise `ValueError` at discovery time so misconfigured plugins never fail silently.
 
-### `AnalyzerContext` (`ctx`)
+### `AnalyzerContext` (What You Receive)
 
-`ctx` is a frozen dataclass containing only what an analyzer needs:
+`run(self, ctx: AnalyzerContext)` receives an immutable context object:
 
-- `ctx.file_path` (`Path`): path to the staged/stored file on disk.
-- `ctx.mime` (`str`): normalized MIME type (e.g., `"image/png"`).
-- `ctx.filename` (`str`): sanitized original filename (optional, defaults to `""`).
-- `ctx.password` (`str | None`): optional plaintext passphrase (defaults to `None`).
-- `ctx.deep` (`bool`): whether deep analysis mode was requested (defaults to `False`).
-- `ctx.work_dir` (`Path | None`): optional scratch directory for extracted artifacts (defaults to `None`).
-- `ctx.cancel_event` (`threading.Event`) and `ctx.is_cancelled` (`bool`): cooperative cancellation signal set when an execution exceeds `timeout`.
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `ctx.file_path` | `Path` | Path to the uploaded image on disk (treat as read-only). |
+| `ctx.result_dir` | `Path` | Directory where your analyzer may write extracted files or preview images. |
+| `ctx.mime` | `str` | MIME type of the uploaded file (use `ctx.normalized_mime` for lowercase without parameters). |
+| `ctx.deep` | `bool` | `True` when the user enabled deep analysis. |
+| `ctx.password` | `str \| None` | Optional decrypted passphrase (`repr=False` so it stays out of logs). Never log or include `ctx.password` in `summary`, `output`, or `meta`. |
+| `ctx.submission_id` | `str` | Optional submission identifier for correlation. |
 
-Database handles, application settings, and encrypted secrets are intentionally excluded from `AnalyzerContext`.
+### `AnalyzerResult` (What You Return)
 
----
+| Field | Type | Required | Notes |
+| :--- | :--- | :---: | :--- |
+| `status` | `Literal["found", "nothing", "error", "timeout", "skipped"]` | Yes | Pick `"found"` when you discover hidden data or suspicious artifacts, `"nothing"` when the tool ran cleanly with no findings, `"error"` when the tool failed on bad input, `"timeout"` if timed out. (`"skipped"` is normally produced by the registry.) |
+| `summary` | `str` | Yes | 1–500 character one-line summary shown in the UI. Must not be blank. |
+| `output` | `str` | No | Full text output (e.g. CLI stdout or formatted details). |
+| `files` | `list[str]` | No | Paths **relative to `ctx.result_dir`** (e.g. `["bitplanes/r0.png"]`). Absolute paths and `..` segments are rejected. |
+| `meta` | `dict[str, Any]` | No | Structured JSON-serializable metadata for the UI or downstream tools. |
 
-## 4. What `AnalyzerResult` contains
-
-`AnalyzerResult` is a Pydantic model (`ConfigDict(extra="forbid")`) with consistent fields across all analyzers:
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `status` | `Literal["found", "nothing", "error", "timeout", "skipped"]` | *(required)* | Outcome of the analysis. |
-| `summary` | `str` | `""` | Short human-readable summary of what happened. |
-| `output` | `str` | `""` | Detailed text output (e.g., CLI stdout or formatted report). |
-| `files` | `list[str]` | `[]` | Paths to extracted files (blank strings are rejected). |
-| `meta` | `dict[str, Any]` | `{}` | Structured metadata (e.g., `{"size_bytes": 2048}`). |
+The worker converts every `AnalyzerResult` into the database `ToolResult` model via `result.to_tool_result(submission_id=..., tool=analyzer.name, duration_ms=...)`.
 
 ---
 
-## 5. How automatic registration and instance lifecycle work
+## 3. Minimal Example (Pure Python)
 
-1. Decorate your class with `@register_analyzer` from `app.analyzers.registry`.
-2. Calling `discover_analyzers()` imports every non-private module in `app/analyzers/` in sorted filename order (skipping `_`-prefixed files and internal framework modules).
-3. Each `@register_analyzer` class is validated (`validate_analyzer_class`) and stored **as a class** in the `registry` by `name` (never as a globally shared mutable instance).
-4. Duplicate names across different classes raise `AnalyzerRegistrationError`, and import errors in a plugin module are logged and re-raised rather than hidden.
-5. **Idempotent discovery & rediscovery**: `discover_analyzers()` is idempotent and also re-registers `@register_analyzer` classes from already-imported modules, so calling `discover_analyzers()` again after `registry.clear()` restores all plugin registrations without requiring module reloads.
-6. **Per-execution instance lifecycle & thread safety**:
-   - `get_analyzer_class(name)` / `list_analyzer_classes()` return the registered classes; `create_analyzer(name)` / `get_analyzer(name)` / `list_analyzers()` instantiate fresh objects on every call.
-   - `execute_analyzer(analyzer_cls, ctx)` and `run_analyzers(ctx)` create a **fresh analyzer instance per upload/execution**, preventing cross-request state leakage when multiple uploads run concurrently.
-   - Keep class-level attributes (`name`, `label`, `supported_mimes`, `needs_password`, `deep_only`, `timeout`) immutable (e.g., use tuples for `supported_mimes`), and keep all request-specific data in `ctx` or local variables inside `run(ctx)` rather than mutating class attributes or module-level globals.
-
----
-
-## 6. Supported MIME types
-
-Define `supported_mimes` as a tuple or list of MIME patterns:
-
-- Exact match: `("image/png", "image/jpeg")`
-- Subtype wildcard: `("image/*",)`
-- All files: `("*/*",)`
-
-MIME matching is case-insensitive and strips parameters (e.g., `"IMAGE/PNG; charset=utf-8"` matches `"image/png"`). An empty `supported_mimes = ()` matches nothing so analyzers fail closed.
-
----
-
-## 7. How `deep_only` works
-
-- `deep_only = False` (default): eligible in both normal (`deep=False`) and deep (`deep=True`) modes.
-- `deep_only = True`: skipped when `deep=False` and eligible only when `deep=True`.
-
-Ineligible analyzers are never executed (`run()` is not called) and receive `AnalyzerResult(status="skipped", summary=...)` when run via `execute_analyzer` or `run_analyzers`.
-
----
-
-## 8. How timeouts, concurrency, and errors are handled
-
-When executed through `execute_analyzer(analyzer, ctx)` or `run_analyzers(ctx, analyzers)`:
-
-- **Global concurrency limit**: All analyzer runs share a globally bounded `AnalyzerExecutor` sized by `settings.analyzer_max_workers` (`ANALYZER_MAX_WORKERS`, default `8`). If all slots are occupied (including by timed-out tasks still finishing), new executions fail predictably with `AnalyzerResult(status="error", meta={"error": "capacity_exhausted", ...})`.
-- **Timeouts & cooperative cancellation**: `execute_analyzer` uses `concurrent.futures.wait()` to enforce `analyzer.timeout`. When the deadline expires, it sets `ctx.cancel_event` (`ctx.is_cancelled == True`), attempts `future.cancel()` (if not yet started), and returns `AnalyzerResult(status="timeout", summary=..., meta={"timeout_seconds": ...})`. Any late result from a timed-out task is discarded and cannot overwrite the returned timeout result.
-- **Why running threads cannot be forcibly stopped**: Python cannot forcibly kill an already-running thread, so a timed-out task retains its capacity slot until it actually returns. Plugins must check `ctx.is_cancelled` before expensive loops or side effects, and external CLI tools requiring hard termination must use `app.utils.runner.run_tool` (subprocess process-group isolation).
-- **Plugin `TimeoutError` vs. executor timeout**: Because `concurrent.futures.wait()` checks completion unambiguously, a plugin that raises `TimeoutError` before the deadline is classified as an ordinary plugin exception (`status="error"`, `meta={"exception_type": "TimeoutError"}`), not an executor timeout (`status="timeout"`).
-- **Unhandled exceptions & secret redaction**: Caught and converted to `AnalyzerResult(status="error", summary=..., meta={"exception_type": ...})` with any exact `ctx.password` occurrences redacted to `[REDACTED]`. Logs record only the analyzer name and exception type—never raw messages or tracebacks.
-- **Expected file errors**: Inside `run()`, handle predictable errors (such as `FileNotFoundError` or `OSError`) and return `AnalyzerResult(status="error", ...)` with a clear summary.
-
-> **Security note:** Never use `shell=True` in `subprocess` calls (CI enforces this with an AST check). For external CLI tools, use `app.utils.runner.run_tool`.
-
----
-
-## 9. Complete example analyzer
-
-Create `backend/app/analyzers/my_header_check.py`:
+See `backend/app/analyzers/file_size.py` for the working reference implementation:
 
 ```python
-"""Example analyzer that checks whether a PNG starts with the PNG signature."""
-
-from __future__ import annotations
+from stat import S_ISREG
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
 
 @register_analyzer
-class PngSignatureAnalyzer(BaseAnalyzer):
-    name = "png_signature"
-    label = "PNG Signature Check"
-    supported_mimes = ("image/png",)
-    needs_password = False
-    deep_only = False
+class FileSizeAnalyzer(BaseAnalyzer):
+    name = "file_size"
+    label = "File Size"
+    supported_mimes = frozenset({"image/*"})
     timeout = 5.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
-            with ctx.file_path.open("rb") as handle:
-                header = handle.read(len(PNG_SIGNATURE))
-        except OSError as exc:
-            return AnalyzerResult(
-                status="error",
-                summary=f"Could not read file: {exc}",
-                meta={"error": type(exc).__name__},
-            )
+            info = ctx.file_path.stat()
+        except OSError:
+            return AnalyzerResult(status="error", summary="Unable to inspect uploaded file")
 
-        if header == PNG_SIGNATURE:
-            return AnalyzerResult(
-                status="found",
-                summary="Valid PNG signature detected",
-                meta={"valid_signature": True},
-            )
+        if not S_ISREG(info.st_mode):
+            return AnalyzerResult(status="error", summary="Uploaded path is not a regular file")
 
+        size = info.st_size
         return AnalyzerResult(
             status="nothing",
-            summary="PNG signature not found",
-            meta={"valid_signature": False},
+            summary=f"File size: {size} bytes",
+            output=f"Size: {size} bytes\n",
+            meta={"size_bytes": size},
         )
 ```
 
 ---
 
-## 10. Writing and running tests
+## 4. Running External CLI Tools Safely
 
-Place tests in `backend/tests/` using `pytest` and `tmp_path` fixtures (no network calls or real user uploads).
+If your analyzer wraps a system binary (`exiftool`, `steghide`, `zsteg`, `binwalk`, `strings`, etc.):
+
+- **Always use `app.utils.runner.run_tool()`** — never call `subprocess.run(..., shell=True)`. CI actively blocks `shell=True` anywhere in `backend/`.
+- Pass `timeout=self.timeout` and `cwd=ctx.result_dir` when the tool extracts files.
+- Never write `ctx.password` into logs, `output`, or exception messages.
 
 ```python
-from pathlib import Path
-from app.analyzers import AnalyzerContext
-from app.analyzers.file_size import FileSizeAnalyzer
+from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
+from app.analyzers.registry import register_analyzer
+from app.utils.runner import run_tool
 
 
-def test_file_size(tmp_path: Path) -> None:
-    sample = tmp_path / "sample.png"
-    sample.write_bytes(b"hello")
+@register_analyzer
+class ExifToolAnalyzer(BaseAnalyzer):
+    name = "exiftool"
+    label = "ExifTool"
+    supported_mimes = frozenset({"image/jpeg", "image/png", "image/webp"})
+    timeout = 15.0
 
-    ctx = AnalyzerContext(file_path=sample, mime="image/png", filename="sample.png")
-    result = FileSizeAnalyzer().run(ctx)
-
-    assert result.status == "found"
-    assert result.meta["size_bytes"] == 5
-```
-
-Run the analyzer tests and CI checks from `backend/`:
-
-```sh
-uv run --locked ruff check .
-uv run --locked pytest tests/test_analyzers.py
-uv run --locked pytest
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        proc = run_tool(
+            ["exiftool", "-j", str(ctx.file_path)],
+            timeout=self.timeout,
+        )
+        if proc.timed_out:
+            return AnalyzerResult(status="timeout", summary="ExifTool timed out")
+        if proc.returncode != 0:
+            return AnalyzerResult(
+                status="error",
+                summary=f"ExifTool exited with code {proc.returncode}",
+                output=proc.stderr,
+            )
+        return AnalyzerResult(
+            status="nothing",
+            summary="Metadata extracted",
+            output=proc.stdout,
+        )
 ```
 
 ---
 
-## 11. Common mistakes and debugging tips
+## 5. Writing Extracted Files
 
-- **Forgot `@register_analyzer`**: Your file is imported by `discover_analyzers()`, but the class won't appear in `list_analyzers()`.
-- **Invalid `name`**: `name` must be lowercase (`^[a-z0-9_.-]+$`). Uppercase letters or spaces raise `AnalyzerRegistrationError`.
-- **Empty `supported_mimes`**: Defaults to `()`, which matches no MIME types. Always set `supported_mimes = ("image/png",)` or `("*/*",)`.
-- **Duplicate `name`**: Two different classes sharing the same `name` will raise `AnalyzerRegistrationError`.
-- **Slow or blocking code without `timeout`**: Set a realistic `timeout` on your class and avoid unbounded reads on large files.
+When your analyzer creates files (for example bit-plane PNGs or carved archives):
+
+1. Write them inside a subfolder of `ctx.result_dir`, e.g. `out_dir = ctx.result_dir / self.name`.
+2. Create `out_dir.mkdir(parents=True, exist_ok=True)`.
+3. Return **relative** POSIX paths in `AnalyzerResult.files` (for example `f"{self.name}/r0.png"`).
+
+---
+
+## 6. Testing Your Analyzer
+
+Every new analyzer should include unit tests in `backend/tests/test_<your_tool>.py` covering:
+
+1. **Discovery:** `assert "<your_tool>" in get_default_registry()`
+2. **Skipping:** MIME mismatch, `deep=False` (if `deep_only = True`), and missing password (if `needs_password = True`).
+3. **Happy path & error path:** valid sample input plus a missing/corrupt file case.
+
+Run the same checks CI runs:
+
+```bash
+cd backend
+uv run ruff check .
+uv run pytest
+```
+
+---
+
+## 7. Bounded Concurrency and Resource Management
+
+Analyzer execution is bounded across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, built on top of `run_analyzer()`'s process-group isolation:
+
+- **Configurable limit**: Set `ANALYZER_MAX_WORKERS` (or `settings.analyzer_max_workers`, default `8`) or call `configure_max_concurrent_analyzers(n)`.
+- **Process isolation & timeout cleanup**: `run_analyzer()` runs each eligible analyzer in a spawned child process group (`_isolated_analyzer_child`). When `analyzer.timeout` expires, `_terminate_process_group()` sends `SIGTERM`, waits, escalates to `SIGKILL` if needed, and reaps the child process before returning `AnalyzerResult(status="timeout", ...)`.
+- **When slots are released**: `BoundedAnalyzerRunner` acquires a `BoundedSemaphore` permit before calling `run_analyzer()` and releases it in `finally` **only after `run_analyzer()` returns**—guaranteeing that timed-out child processes have been terminated and reaped before capacity is freed.
+- **Cancellation & error recovery**: Passing a `cancel_event` (`threading.Event`) aborts waiting tasks before they spawn a subprocess without leaking permits; if an already-running task raises or crashes, its permit is still released cleanly in `finally`.
+
+Run the dedicated concurrency tests from `backend/`:
+
+```bash
+uv run --locked pytest tests/test_analyzer_concurrency.py -v
+```

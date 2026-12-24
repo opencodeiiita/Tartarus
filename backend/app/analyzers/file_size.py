@@ -2,68 +2,54 @@
 
 from __future__ import annotations
 
+from stat import S_ISREG
+
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
 
-_SIZE_UNITS: tuple[str, ...] = ("B", "KiB", "MiB", "GiB", "TiB")
 
-
-def format_file_size(size_bytes: int) -> str:
-    """Return a human-readable size string using binary (1024-based) units."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-
-    value = float(size_bytes)
-    for unit in _SIZE_UNITS[1:]:
-        value /= 1024.0
-        if value < 1024.0 or unit == _SIZE_UNITS[-1]:
-            return f"{value:.2f} {unit}"
-
-    return f"{size_bytes} B"
+def _format_size(num_bytes: int) -> str:
+    """Format a byte count into a compact human-readable string."""
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"
 
 
 @register_analyzer
 class FileSizeAnalyzer(BaseAnalyzer):
-    """Report raw and human-readable file size for any file."""
+    """Minimal reference analyzer that inspects file size via ``stat``."""
 
     name = "file_size"
     label = "File Size"
-    supported_mimes = ("*/*",)
+    supported_mimes = frozenset({"image/*"})
     needs_password = False
     deep_only = False
     timeout = 5.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
-            stat_result = ctx.file_path.stat()
-        except FileNotFoundError:
+            info = ctx.file_path.stat()
+        except OSError:
             return AnalyzerResult(
                 status="error",
-                summary=f"File not found: {ctx.file_path.name}",
-                meta={"error": "file_not_found"},
+                summary="Unable to inspect uploaded file",
             )
-        except OSError as exc:
+
+        if not S_ISREG(info.st_mode):
             return AnalyzerResult(
                 status="error",
-                summary=f"Unable to read file size: {exc}",
-                meta={"error": type(exc).__name__},
+                summary="Uploaded path is not a regular file",
             )
 
-        if not ctx.file_path.is_file():
-            return AnalyzerResult(
-                status="error",
-                summary=f"Target is not a regular file: {ctx.file_path.name}",
-                meta={"error": "not_a_file"},
-            )
-
-        size_bytes = stat_result.st_size
-        human_size = format_file_size(size_bytes)
-        summary = f"File size: {human_size} ({size_bytes} bytes)"
-
+        size_bytes = info.st_size
+        human_size = _format_size(size_bytes)
         return AnalyzerResult(
-            status="found",
-            summary=summary,
-            output=summary,
+            status="nothing",
+            summary=f"File size: {human_size} ({size_bytes} bytes)",
+            output=f"Filename: {ctx.file_path.name}\nSize: {human_size} ({size_bytes} bytes)\n",
             meta={
                 "size_bytes": size_bytes,
                 "human_size": human_size,
