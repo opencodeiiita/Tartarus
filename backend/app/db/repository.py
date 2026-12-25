@@ -71,6 +71,29 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
+    async def claim_for_processing(
+        self, submission_id: str, planned_analyzers: int
+    ) -> bool:
+        """Atomically transition a queued submission to running."""
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "queued"},
+            {
+                "$set": {
+                    "status": "running",
+                    "planned_analyzers": planned_analyzers,
+                }
+            },
+        )
+        return result.modified_count == 1
+
+    async def requeue_failed(self, submission_id: str) -> bool:
+        """Atomically transition a failed submission back to queued for retry."""
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "failed"},
+            {"$set": {"status": "queued"}},
+        )
+        return result.modified_count == 1
+
 
 class ToolResultRepository:
     """Reads and writes for analyzer results."""
@@ -79,8 +102,8 @@ class ToolResultRepository:
         self._collection = database[TOOL_RESULTS]
         self._submissions = database[SUBMISSIONS]
 
-    async def add(self, result: ToolResult) -> ToolResult:
-        """Store the result with the same expiry as its submission."""
+    async def _build_document(self, result: ToolResult) -> dict:
+        """Build a tool result document inheriting expiry from its submission."""
         submission = await self._submissions.find_one(
             {"_id": result.submission_id}, {"expires_at": 1}
         )
@@ -88,7 +111,22 @@ class ToolResultRepository:
             raise ValueError("Cannot store a result for a missing submission")
         document = result.to_document()
         document["expires_at"] = submission["expires_at"]
+        return document
+
+    async def add(self, result: ToolResult) -> ToolResult:
+        """Store the result with the same expiry as its submission."""
+        document = await self._build_document(result)
         await self._collection.insert_one(document)
+        return result
+
+    async def upsert(self, result: ToolResult) -> ToolResult:
+        """Replace any prior result for the same submission and tool, keeping expiry."""
+        document = await self._build_document(result)
+        await self._collection.replace_one(
+            {"submission_id": result.submission_id, "tool": result.tool},
+            document,
+            upsert=True,
+        )
         return result
 
     async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
