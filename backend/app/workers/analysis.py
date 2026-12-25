@@ -22,7 +22,6 @@ from app.workers.analyzer_adapter import (
     BaseAnalyzer,
     discover_analyzers,
     execute_analyzer,
-    list_analyzer_classes,
     map_analyzer_result_to_tool_result,
 )
 
@@ -119,15 +118,14 @@ async def run_submission_analysis(
     discover: bool = True,
 ) -> dict[str, Any]:
     """Atomically claim ``submission_id`` and execute registered analyzers."""
-    if discover:
-        discover_analyzers()
-
-    classes = (
-        list(analyzer_classes)
-        if analyzer_classes is not None
-        else list_analyzer_classes()
-    )
-    total = len(classes)
+    analyzers: list[BaseAnalyzer | type[BaseAnalyzer]]
+    if analyzer_classes is not None:
+        analyzers = list(analyzer_classes)
+    elif discover:
+        analyzers = list(discover_analyzers())
+    else:
+        analyzers = []
+    total = len(analyzers)
 
     submission = await submission_repo.claim_for_processing(
         submission_id, total_analyzers=total
@@ -178,13 +176,16 @@ async def run_submission_analysis(
             return {"submission_id": submission_id, "status": "failed", "progress": 0}
 
     image_path = Path(settings.upload_dir) / f"{submission.sha256}.bin"
+    result_dir = Path(settings.upload_dir) / "results" / submission_id
+    result_dir.mkdir(parents=True, exist_ok=True)
     deep = bool(submission.options.get("deep", False))
     ctx = AnalyzerContext(
         file_path=image_path,
+        result_dir=result_dir,
         mime=submission.mime,
-        filename=submission.filename,
-        password=password,
         deep=deep,
+        password=password,
+        submission_id=submission_id,
     )
 
     # Preserve already-completed results across retries (e.g. worker crash recovery).
@@ -202,7 +203,7 @@ async def run_submission_analysis(
 
     persistence_failures: list[str] = []
 
-    for analyzer_cls in classes:
+    for analyzer_cls in analyzers:
         if analyzer_cls.name in completed_tools:
             continue
 

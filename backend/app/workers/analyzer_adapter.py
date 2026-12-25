@@ -14,10 +14,9 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
-import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,7 +34,6 @@ try:
         AnalyzerResult,
         BaseAnalyzer,
         discover_analyzers,
-        list_analyzer_classes,
     )
 except ImportError:
     USING_COMPAT_ADAPTER = True
@@ -47,20 +45,11 @@ except ImportError:
         """Minimal execution context passed to an analyzer plugin."""
 
         file_path: Path
+        result_dir: Path
         mime: str
-        filename: str = ""
-        password: str | None = None
         deep: bool = False
-        work_dir: Path | None = None
-        cancel_event: threading.Event = field(
-            default_factory=threading.Event,
-            compare=False,
-            repr=False,
-        )
-
-        @property
-        def is_cancelled(self) -> bool:
-            return self.cancel_event.is_set()
+        password: str | None = None
+        submission_id: str = ""
 
     class AnalyzerResult(BaseModel):  # type: ignore[no-redef]
         """Standardized result returned by an analyzer plugin."""
@@ -142,15 +131,9 @@ except ImportError:
                 meta={"size_bytes": size_bytes, "human_size": human_size},
             )
 
-    _compat_classes: list[type[BaseAnalyzer]] = [FileSizeAnalyzer]
-
-    def discover_analyzers(*_args: Any, **_kwargs: Any) -> list[str]:  # type: ignore[no-redef]
-        """Return compatibility analyzer modules when ``app.analyzers`` is absent."""
-        return ["app.workers.analyzer_adapter.file_size"]
-
-    def list_analyzer_classes() -> list[type[BaseAnalyzer]]:  # type: ignore[no-redef]
-        """Return registered compatibility analyzer classes in deterministic order."""
-        return sorted(_compat_classes, key=lambda cls: cls.name)
+    def discover_analyzers(*_args: Any, **_kwargs: Any) -> tuple[BaseAnalyzer, ...]:  # type: ignore[no-redef]
+        """Return compatibility analyzer instances when ``app.analyzers`` is absent."""
+        return (FileSizeAnalyzer(),)
 
 
 def _mime_matches(supported_mimes: Sequence[str], file_mime: str) -> bool:
@@ -189,15 +172,11 @@ def _child_run_analyzer(
     try:
         child_ctx = AnalyzerContext(
             file_path=Path(ctx_payload["file_path"]),
+            result_dir=Path(ctx_payload["result_dir"]),
             mime=ctx_payload["mime"],
-            filename=ctx_payload["filename"],
-            password=password,
             deep=ctx_payload["deep"],
-            work_dir=(
-                Path(ctx_payload["work_dir"])
-                if ctx_payload["work_dir"] is not None
-                else None
-            ),
+            password=password,
+            submission_id=ctx_payload["submission_id"],
         )
         instance = analyzer() if isinstance(analyzer, type) else analyzer
         result = instance.run(child_ctx)
@@ -237,11 +216,11 @@ def execute_analyzer(
     parent_conn, child_conn = mp_ctx.Pipe(duplex=False)
     ctx_payload = {
         "file_path": str(ctx.file_path),
+        "result_dir": str(ctx.result_dir),
         "mime": ctx.mime,
-        "filename": ctx.filename,
-        "password": ctx.password,
         "deep": ctx.deep,
-        "work_dir": str(ctx.work_dir) if ctx.work_dir is not None else None,
+        "password": ctx.password,
+        "submission_id": ctx.submission_id,
     }
     proc = mp_ctx.Process(
         target=_child_run_analyzer,

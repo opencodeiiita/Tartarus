@@ -35,12 +35,12 @@ from app.models import Submission, ToolResult
 from app.services.queue import WORKER_ENTRYPOINT, AnalysisQueue, build_job_id
 from app.workers.analysis import handle_job_failure, run_submission_analysis
 from app.workers.analyzer_adapter import (
+    USING_COMPAT_ADAPTER,
     AnalyzerContext,
     AnalyzerResult,
     BaseAnalyzer,
     discover_analyzers,
     execute_analyzer,
-    list_analyzer_classes,
 )
 
 # ---------------------------------------------------------------------------
@@ -371,9 +371,9 @@ def test_fallback_registry_provides_working_file_size_analyzer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
-    discover_analyzers()
-    classes = list_analyzer_classes()
-    assert any(cls.name == "file_size" for cls in classes)
+    assert USING_COMPAT_ADAPTER is False
+    discovered = discover_analyzers()
+    assert any(analyzer.name == "file_size" for analyzer in discovered)
 
     sub_repo = InMemorySubmissionRepo()
     res_repo = InMemoryToolResultRepo()
@@ -402,9 +402,15 @@ def test_fallback_registry_provides_working_file_size_analyzer(
     assert file_size_res.output["meta"]["size_bytes"] == len(png)
 
     # Missing file on disk produces an explicit error ToolResult, not fabricated ok.
+    fs_analyzer = next(a for a in discovered if a.name == "file_size")
+    monkeypatch.setattr(type(fs_analyzer), "timeout", 15.0)
     missing_res = execute_analyzer(
-        next(c for c in classes if c.name == "file_size"),
-        AnalyzerContext(file_path=tmp_path / "missing.bin", mime="image/png"),
+        fs_analyzer,
+        AnalyzerContext(
+            file_path=tmp_path / "missing.bin",
+            result_dir=tmp_path / "res_missing",
+            mime="image/png",
+        ),
     )
     assert missing_res.status == "error"
 
@@ -467,9 +473,9 @@ def test_process_timeout_terminates_child_process_and_continues(
 
     ctx = AnalyzerContext(
         file_path=sample,
+        result_dir=work_dir,
         mime="image/png",
-        filename="sample.png",
-        work_dir=work_dir,
+        submission_id="sub-timeout-pid",
     )
     res = execute_analyzer(PidRecordingSlowTool, ctx)
 
@@ -673,9 +679,11 @@ def test_large_pipe_output_does_not_false_timeout(tmp_path: Path) -> None:
     sample = tmp_path / "sample.png"
     sample.write_bytes(_png_bytes())
 
+    res_dir = tmp_path / "res_large"
+    res_dir.mkdir()
     res = execute_analyzer(
         LargeOutputTool,
-        AnalyzerContext(file_path=sample, mime="image/png", filename="sample.png"),
+        AnalyzerContext(file_path=sample, result_dir=res_dir, mime="image/png"),
     )
     assert res.status == "found"
     assert len(res.output) == 1024 * 1024
@@ -885,3 +893,52 @@ def test_rq_failure_callback_marks_submission_failed(
 
     handle_job_failure(fake_job, None, TimeoutError, TimeoutError("job timeout"), None)
     assert recorded == [("sub-99", "Background job failed (TimeoutError)")]
+
+
+def test_merged_registry_discovery_and_context_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real ``app.analyzers.discover_analyzers()`` and parent/child ``AnalyzerContext``."""
+    from app.analyzers import discover_analyzers as real_discover_analyzers
+    from app.analyzers.file_size import FileSizeAnalyzer as MergedFileSizeAnalyzer
+    from tests.process_timeout_helper import ContextCheckTool
+
+    assert USING_COMPAT_ADAPTER is False
+    discovered = discover_analyzers()
+    real_discovered = real_discover_analyzers()
+    assert len(discovered) == len(real_discovered)
+    assert any(isinstance(a, MergedFileSizeAnalyzer) for a in discovered)
+
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    sub_repo = InMemorySubmissionRepo()
+    res_repo = InMemoryToolResultRepo()
+    png = _png_bytes()
+    sub = Submission(
+        sha256="2" * 64,
+        filename="ctx.png",
+        mime="image/png",
+        size=len(png),
+        options={"deep": True},
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    (tmp_path / f"{sub.sha256}.bin").write_bytes(png)
+    asyncio.run(sub_repo.add(sub))
+
+    outcome = asyncio.run(
+        run_submission_analysis(
+            sub.id,
+            submission_repo=sub_repo,
+            result_repo=res_repo,
+            analyzer_classes=[ContextCheckTool],
+            discover=False,
+        )
+    )
+    assert outcome["status"] == "done"
+    results = asyncio.run(res_repo.list_for_submission(sub.id))
+    assert len(results) == 1
+    meta = results[0].output["meta"]
+    expected_result_dir = tmp_path / "results" / sub.id
+    assert meta["result_dir"] == str(expected_result_dir)
+    assert meta["submission_id"] == sub.id
+    assert meta["deep"] is True
+    assert (expected_result_dir / "context_ok.txt").read_text(encoding="utf-8") == f"{sub.id}:True"

@@ -9,7 +9,7 @@ from app.workers.analyzer_adapter import AnalyzerContext, AnalyzerResult, BaseAn
 
 
 class PidRecordingSlowTool(BaseAnalyzer):
-    """Writes child PID to ``ctx.work_dir / 'child.pid'`` then sleeps past timeout."""
+    """Writes child PID to ``ctx.result_dir / 'child.pid'`` then sleeps past timeout."""
 
     name = "slow_pid"
     label = "Slow PID"
@@ -17,13 +17,11 @@ class PidRecordingSlowTool(BaseAnalyzer):
     timeout = 5.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-        if ctx.work_dir is not None:
-            (ctx.work_dir / "child.pid").write_text(
-                str(os.getpid()), encoding="utf-8"
-            )
+        (ctx.result_dir / "child.pid").write_text(
+            str(os.getpid()), encoding="utf-8"
+        )
         time.sleep(30)
-        if ctx.work_dir is not None:
-            (ctx.work_dir / "finished.marker").write_text("late", encoding="utf-8")
+        (ctx.result_dir / "finished.marker").write_text("late", encoding="utf-8")
         return AnalyzerResult(status="found", summary="late")
 
 
@@ -55,3 +53,28 @@ class AbruptExitTool(BaseAnalyzer):
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         os._exit(1)
+
+
+class ContextCheckTool(BaseAnalyzer):
+    """Writes a file into ``ctx.result_dir`` and returns context metadata."""
+
+    name = "context_check"
+    label = "Context Check"
+    supported_mimes = ("image/png",)
+    timeout = 10.0
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        out_file = ctx.result_dir / "context_ok.txt"
+        out_file.write_text(f"{ctx.submission_id}:{ctx.deep}", encoding="utf-8")
+        return AnalyzerResult(
+            status="found",
+            summary="context verified",
+            files=["context_ok.txt"],
+            meta={
+                "result_dir": str(ctx.result_dir),
+                "submission_id": ctx.submission_id,
+                "deep": ctx.deep,
+                "mime": ctx.mime,
+            },
+        )
