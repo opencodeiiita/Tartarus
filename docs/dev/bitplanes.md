@@ -96,3 +96,17 @@ uv run --locked python scripts/benchmark_bitplanes.py --runs 3
 # Run the 100 MP high-entropy RGBA memory (RSS) benchmark
 uv run --locked python scripts/benchmark_100mp_rss.py
 ```
+
+## 8. Benchmark Summary (`f242abb`)
+
+Measured on Windows 11 (Python 3.12.10, Pillow 12.3.0, NumPy 2.5.5, 6 logical cores):
+
+- **`2000x2000` (`scripts/benchmark_bitplanes.py --runs 3`)**:
+  - RGB smooth: **6.327s** median (`57.85 MiB` `tracemalloc`, `exact=True`)
+  - RGB high-entropy: **13.837s** median (`71.91 MiB` `tracemalloc`, `exact=True`)
+  - RGBA high-entropy: **9.659s** median (`71.55 MiB` `tracemalloc`, `exact=True`)
+  - `4200x3000` RGB (`>4096` preview): **19.137s** median (`183.39 MiB` `tracemalloc`, `exact=True`)
+- **Through `get_default_registry().get("bitplanes")` + `run_analyzer()` (`timeout = 30.0s`)**:
+  - `2000x2000` RGBA high-entropy PNG: `status="nothing"` in **18.12s** wall time (including `spawn` startup and PNG decode)
+  - `4200x3000` RGB PNG: `status="timeout"` at **30.20s** (under concurrent CPU load on Windows `spawn`)
+  - `10000x10000` (`100 MP`) RGBA high-entropy PNG: `status="timeout"` at **30.47s** (`171.14s` standalone, `1,563.95 MiB` peak OS RSS, `29.17 MiB` post-cleanup RSS); `run_analyzer()` cleanly terminates the child at the 30s deadline.
