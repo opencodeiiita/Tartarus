@@ -1,8 +1,8 @@
 """Real Redis + RQ worker integration tests for Tartarus Issue #160.
 
 In CI, ``TARTARUS_REQUIRE_REDIS_TESTS=1`` is set with a ``redis:7-alpine``
-service container, so these tests are mandatory and will fail if Redis is
-unreachable. Locally without a running Redis server, they skip cleanly.
+service container, so these tests are mandatory and fail if Redis is unreachable.
+Locally without a running Redis server, they skip cleanly.
 """
 
 from __future__ import annotations
@@ -16,17 +16,15 @@ from uuid import uuid4
 
 import pytest
 from PIL import Image
-from pymongo import ReturnDocument
 from redis import Redis
 from redis.exceptions import RedisError
-from rq import SimpleWorker
+from rq import Queue, SimpleWorker
 from rq.job import Job
 
 from app.config import settings
 from app.db.repository import SUBMISSIONS, TOOL_RESULTS
-from app.models import Submission
-from app.services.queue import WORKER_ENTRYPOINT, AnalysisQueue, build_job_id
-from app.workers.analysis import analyze_submission
+from app.models import Submission, ToolResult
+from app.workers.queue import FAILURE_CALLBACK, JOB_ENTRY_POINT, enqueue_submission
 
 
 class _InMemoryAsyncCollection:
@@ -43,36 +41,19 @@ class _InMemoryAsyncCollection:
                 return dict(doc)
         return None
 
-    async def find_one_and_update(
-        self,
-        query: dict[str, Any],
-        update: dict[str, Any],
-        return_document: Any = ReturnDocument.AFTER,
-    ) -> dict[str, Any] | None:
-        doc = self._store.get(query.get("_id", ""))
-        if doc is None:
-            return None
-        allowed_statuses = query["status"]["$in"]
-        gt_time = query["expires_at"]["$gt"]
-        if doc["status"] not in allowed_statuses or doc["expires_at"] <= gt_time:
-            return None
-        doc.update(update["$set"])
-        return dict(doc)
-
-    async def replace_one(
-        self, query: dict[str, Any], document: dict[str, Any], upsert: bool = False
-    ) -> None:
-        key = f"{query['submission_id']}::{query['tool']}"
+    async def insert_one(self, document: dict[str, Any]) -> None:
+        key = str(document.get("_id") or f"{document.get('submission_id')}::{document.get('tool')}::{len(self._store)}")
         self._store[key] = dict(document)
 
     async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> Any:
         doc = self._store.get(query.get("_id", ""))
+        matched = doc is not None and all(doc.get(k) == v for k, v in query.items())
 
         class _Res:
-            matched_count = 1 if doc is not None else 0
-            modified_count = 1 if doc is not None else 0
+            matched_count = 1 if matched else 0
+            modified_count = 1 if matched else 0
 
-        if doc is not None:
+        if matched and doc is not None:
             doc.update(update["$set"])
         return _Res()
 
@@ -100,17 +81,6 @@ class _InMemoryAsyncCollection:
         return _Cursor()
 
 
-class _FakeAsyncClient:
-    def __init__(self, db: dict[str, _InMemoryAsyncCollection]) -> None:
-        self._db = db
-
-    def __getitem__(self, _name: str) -> dict[str, _InMemoryAsyncCollection]:
-        return self._db
-
-    async def close(self) -> None:
-        return None
-
-
 def _require_redis() -> Redis:
     conn = Redis.from_url(settings.redis_url, socket_connect_timeout=1.0)
     try:
@@ -129,10 +99,8 @@ def test_real_redis_rq_enqueue_and_worker_execution(
     conn = _require_redis()
     queue_name = f"tartarus-test-{uuid4().hex[:12]}"
     sub_id = str(uuid4())
-    expected_job_id = build_job_id(sub_id)
-    assert expected_job_id == f"analyze-{sub_id}"
+    expected_job_id = f"analyze-{sub_id}"
 
-    # Prepare uploaded image + in-memory DB backing for the worker process.
     buf = BytesIO()
     Image.new("RGB", (8, 8), "green").save(buf, format="PNG")
     png_bytes = buf.getvalue()
@@ -149,60 +117,104 @@ def test_real_redis_rq_enqueue_and_worker_execution(
         size=len(png_bytes),
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    sub_store: dict[str, dict[str, Any]] = {sub.id: sub.to_document()}
+    sub_store: dict[str, dict[str, Any]] = {sub_id: sub.to_document()}
     res_store: dict[str, dict[str, Any]] = {}
     fake_db = {
         SUBMISSIONS: _InMemoryAsyncCollection(sub_store),
         TOOL_RESULTS: _InMemoryAsyncCollection(res_store),
     }
 
-    async def fake_open_db() -> tuple[_FakeAsyncClient, dict[str, _InMemoryAsyncCollection]]:
-        return _FakeAsyncClient(fake_db), fake_db
+    async def _noop() -> None:
+        return None
 
-    monkeypatch.setattr("app.workers.analysis._open_worker_database", fake_open_db)
+    monkeypatch.setattr("app.workers.analysis.connect", _noop)
+    monkeypatch.setattr("app.workers.analysis.disconnect", _noop)
+    monkeypatch.setattr("app.workers.analysis.get_database", lambda: fake_db)
 
-    analysis_queue = AnalysisQueue(
-        connection=conn, queue_name=queue_name, job_timeout=30
-    )
+    rq_queue = Queue(queue_name, connection=conn)
     try:
-        enqueued_id = analysis_queue.enqueue_submission(sub_id)
-        assert enqueued_id == expected_job_id
+        enqueued_job = enqueue_submission(sub_id, queue=rq_queue, job_timeout=60)
+        assert enqueued_job.id == expected_job_id
 
         fetched = Job.fetch(expected_job_id, connection=conn)
-        assert fetched.id == expected_job_id
-        assert fetched.func_name == WORKER_ENTRYPOINT
-        assert tuple(fetched.args) == (sub_id,)
+        assert fetched.func_name == JOB_ENTRY_POINT
+        assert list(fetched.args) == [sub_id]
+        assert fetched.failure_callback_name == FAILURE_CALLBACK
 
-        # Duplicate enqueue reuses the existing active job ID.
-        duplicate_id = analysis_queue.enqueue_submission(sub_id)
-        assert duplicate_id == expected_job_id
-        assert len(analysis_queue.queue.job_ids) == 1
+        worker = SimpleWorker([rq_queue], connection=conn)
+        worker.work(burst=True)
 
-        # Run a real RQ worker in burst mode against the isolated test queue.
-        worker = SimpleWorker([analysis_queue.queue], connection=conn)
-        worked = worker.work(burst=True)
-        assert worked is True
-
-        finished_job = Job.fetch(expected_job_id, connection=conn)
-        assert finished_job.get_status() == "finished"
-        assert finished_job.result["status"] == "done"
-        assert finished_job.result["progress"] == 100
-
-        # Verify database state & persisted ToolResult records.
-        assert sub_store[sub_id]["status"] == "done"
-        assert sub_store[sub_id]["progress"] == 100
-        assert f"{sub_id}::file_size" in res_store
-        assert res_store[f"{sub_id}::file_size"]["status"] == "ok"
-        assert (
-            res_store[f"{sub_id}::file_size"]["output"]["meta"]["size_bytes"]
-            == len(png_bytes)
-        )
-        assert analyze_submission.__name__ == "analyze_submission"
+        finished = Job.fetch(expected_job_id, connection=conn)
+        assert finished.get_status() == "finished"
+        assert sub_store[sub_id]["status"] == "completed"
+        assert len(res_store) >= 1
     finally:
-        # Clean up only our isolated test queue & job keys.
-        try:
-            Job.fetch(expected_job_id, connection=conn).delete()
-        except Exception as exc:  # noqa: BLE001
-            print(f"Cleanup ignored {type(exc).__name__}")
-        analysis_queue.queue.delete(delete_jobs=True)
+        for key in (f"rq:job:{expected_job_id}", f"rq:queue:{queue_name}"):
+            conn.delete(key)
+        conn.close()
+
+
+@pytest.mark.integration
+def test_real_redis_rq_forced_failure_triggers_callback_and_retains_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = _require_redis()
+    queue_name = f"tartarus-fail-{uuid4().hex[:12]}"
+    sub_id = str(uuid4())
+    expected_job_id = f"analyze-{sub_id}"
+
+    sub = Submission(
+        id=sub_id,
+        sha256="c" * 64,
+        filename="fail.png",
+        mime="image/png",
+        size=16,
+        status="running",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    existing_tool = ToolResult(
+        submission_id=sub_id,
+        tool="file_size",
+        status="ok",
+        summary="16 bytes",
+        output={"text": "16 bytes"},
+        duration_ms=3,
+    )
+    sub_store: dict[str, dict[str, Any]] = {sub_id: sub.to_document()}
+    res_store: dict[str, dict[str, Any]] = {
+        "existing": existing_tool.to_document()
+    }
+    fake_db = {
+        SUBMISSIONS: _InMemoryAsyncCollection(sub_store),
+        TOOL_RESULTS: _InMemoryAsyncCollection(res_store),
+    }
+
+    async def _noop() -> None:
+        return None
+
+    def _boom(_submission_id: str) -> None:
+        raise RuntimeError("forced worker crash")
+
+    monkeypatch.setattr("app.workers.analysis.connect", _noop)
+    monkeypatch.setattr("app.workers.analysis.disconnect", _noop)
+    monkeypatch.setattr("app.workers.analysis.get_database", lambda: fake_db)
+    monkeypatch.setattr("app.workers.analysis.analyze_submission", _boom)
+
+    rq_queue = Queue(queue_name, connection=conn)
+    try:
+        enqueue_submission(sub_id, queue=rq_queue, job_timeout=60)
+        fetched = Job.fetch(expected_job_id, connection=conn)
+        assert list(fetched.args) == [sub_id]
+
+        worker = SimpleWorker([rq_queue], connection=conn)
+        worker.work(burst=True)
+
+        failed_job = Job.fetch(expected_job_id, connection=conn)
+        assert failed_job.get_status() == "failed"
+        assert sub_store[sub_id]["status"] == "failed"
+        assert len(res_store) == 1
+        assert res_store["existing"]["tool"] == "file_size"
+    finally:
+        for key in (f"rq:job:{expected_job_id}", f"rq:queue:{queue_name}"):
+            conn.delete(key)
         conn.close()

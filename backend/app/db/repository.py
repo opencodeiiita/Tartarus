@@ -6,10 +6,7 @@ these classes, which keeps the storage details (collection names, the
 """
 
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
-from typing import Any
 
-from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
@@ -64,40 +61,6 @@ class SubmissionRepository:
         )
         return document is not None
 
-    async def claim_for_processing(
-        self,
-        submission_id: str,
-        *,
-        total_analyzers: int | None = None,
-        now: datetime | None = None,
-    ) -> Submission | None:
-        """Atomically claim a queued or failed non-expired submission for processing.
-
-        Uses ``find_one_and_update`` so concurrent workers cannot both claim
-        and execute the same submission.
-        """
-        current_time = now if now is not None else datetime.now(UTC)
-        updates: dict[str, Any] = {
-            "status": "running",
-            "progress": 0,
-            "error": None,
-        }
-        if total_analyzers is not None:
-            updates["total_analyzers"] = total_analyzers
-
-        document = await self._collection.find_one_and_update(
-            {
-                "_id": submission_id,
-                "status": {"$in": ["queued", "failed"]},
-                "expires_at": {"$gt": current_time},
-            },
-            {"$set": updates},
-            return_document=ReturnDocument.AFTER,
-        )
-        if document is None:
-            return None
-        return Submission.from_document(document)
-
     async def set_status(
         self, submission_id: str, status: SubmissionStatus
     ) -> bool:
@@ -108,37 +71,40 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
-    async def update_progress(
-        self,
-        submission_id: str,
-        *,
-        status: SubmissionStatus | None = None,
-        progress: int | None = None,
-        total_analyzers: int | None = None,
-        error: str | None = None,
-        clear_error: bool = False,
+    async def claim_for_processing(
+        self, submission_id: str, planned_analyzers: int
     ) -> bool:
-        """Atomically update submission status, progress, and error metadata."""
-        updates: dict[str, object] = {}
-        if status is not None:
-            updates["status"] = status
-        if progress is not None:
-            updates["progress"] = progress
-        if total_analyzers is not None:
-            updates["total_analyzers"] = total_analyzers
-        if clear_error:
-            updates["error"] = None
-        elif error is not None:
-            updates["error"] = error
-
-        if not updates:
-            return False
-
+        """Atomically transition a queued submission to running."""
         result = await self._collection.update_one(
-            {"_id": submission_id},
-            {"$set": updates},
+            {"_id": submission_id, "status": "queued"},
+            {
+                "$set": {
+                    "status": "running",
+                    "planned_analyzers": planned_analyzers,
+                }
+            },
         )
-        return result.matched_count == 1
+        return result.modified_count == 1
+
+    async def requeue_failed(self, submission_id: str) -> bool:
+        """Atomically transition a failed submission back to queued for retry."""
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "failed"},
+            {"$set": {"status": "queued"}},
+        )
+        return result.modified_count == 1
+
+    async def mark_failed_if_running(self, submission_id: str) -> bool:
+        """Atomically transition a running submission to failed.
+
+        Guards against a late RQ failure callback overwriting a submission that
+        has already completed or been requeued.
+        """
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "running"},
+            {"$set": {"status": "failed"}},
+        )
+        return result.modified_count == 1
 
 
 class ToolResultRepository:
@@ -158,22 +124,6 @@ class ToolResultRepository:
         document = result.to_document()
         document["expires_at"] = submission["expires_at"]
         await self._collection.insert_one(document)
-        return result
-
-    async def upsert_for_submission(self, result: ToolResult) -> ToolResult:
-        """Insert or replace one tool result for a submission (retry-safe)."""
-        submission = await self._submissions.find_one(
-            {"_id": result.submission_id}, {"expires_at": 1}
-        )
-        if submission is None:
-            raise ValueError("Cannot store a result for a missing submission")
-        document = result.to_document()
-        document["expires_at"] = submission["expires_at"]
-        await self._collection.replace_one(
-            {"submission_id": result.submission_id, "tool": result.tool},
-            document,
-            upsert=True,
-        )
         return result
 
     async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
