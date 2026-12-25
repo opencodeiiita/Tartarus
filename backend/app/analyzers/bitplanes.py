@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import gc
 import os
+import shutil
 import struct
+import tempfile
+import threading
 import warnings
 import zlib
 from collections.abc import Callable, Iterator
@@ -41,6 +44,10 @@ _REMAP_PERMS: tuple[tuple[int, int, int], ...] = (
 
 class ImagePixelLimitError(ValueError):
     """Raised when an image exceeds the configured pixel safety limit."""
+
+
+class _AbortedWriteError(Exception):
+    """Internal signal raised inside a worker thread when execution is cancelled."""
 
 
 @dataclass(frozen=True)
@@ -242,12 +249,12 @@ def _subsample_rgba(
     *,
     max_side: int = PREVIEW_MAX_SIDE,
 ) -> tuple[np.ndarray, tuple[int, int]]:
-    """Sample a small nearest-neighbor RGBA view without allocating full buffers."""
+    """Sample a small nearest-neighbor RGBA view directly without full-width copies."""
     height, width, _ = rgba.shape
     pw, ph = _compute_preview_size(width, height, max_side=max_side)
     ys = np.linspace(0, height - 1, ph, dtype=np.intp)
     xs = np.linspace(0, width - 1, pw, dtype=np.intp)
-    return np.ascontiguousarray(rgba[ys][:, xs]), (pw, ph)
+    return np.ascontiguousarray(rgba[ys[:, None], xs]), (pw, ph)
 
 
 def _prepend_filter_zero(rows_2d: np.ndarray) -> bytes:
@@ -275,6 +282,7 @@ def _write_streaming_png(
     bit_depth: int,
     strip_bytes_iter: Iterator[bytes],
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Write a standard PNG to disk in bounded strips without full-frame copies."""
     ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
@@ -285,6 +293,8 @@ def _write_streaming_png(
         fh.write(_PNG_SIGNATURE)
         fh.write(_png_chunk(b"IHDR", ihdr))
         for raw_strip in strip_bytes_iter:
+            if stop_event is not None and stop_event.is_set():
+                raise _AbortedWriteError
             compressed = compressor.compress(raw_strip)
             if compressed:
                 buffer.extend(compressed)
@@ -307,6 +317,7 @@ def _stream_bitplane_png(
     out_path: Path,
     *,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
 ) -> tuple[int, float]:
     """Stream one 1-bit monochrome PNG bit plane and compute its white ratio."""
     height, width = channel.shape
@@ -321,15 +332,19 @@ def _stream_bitplane_png(
             ones_count += int(np.count_nonzero(bits))
             yield _prepend_filter_zero(np.packbits(bits, axis=1))
 
-    num_bytes = _write_streaming_png(
-        out_path,
-        width,
-        height,
-        color_type=0,
-        bit_depth=1,
-        strip_bytes_iter=strips(),
-        compress_level=compress_level,
-    )
+    try:
+        num_bytes = _write_streaming_png(
+            out_path,
+            width,
+            height,
+            color_type=0,
+            bit_depth=1,
+            strip_bytes_iter=strips(),
+            compress_level=compress_level,
+            stop_event=stop_event,
+        )
+    except _AbortedWriteError:
+        return 0, 0.0
     ratio = ones_count / (width * height)
     return num_bytes, round(ratio, 6)
 
@@ -339,6 +354,7 @@ def _stream_rgb_lsb_png(
     out_path: Path,
     *,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Stream the combined RGB LSB (bit 0 of R, G, B scaled to 0/255) as RGB PNG."""
     height, width, _ = rgba.shape
@@ -352,15 +368,19 @@ def _stream_rgb_lsb_png(
             )
             yield _prepend_filter_zero(rgb)
 
-    return _write_streaming_png(
-        out_path,
-        width,
-        height,
-        color_type=2,
-        bit_depth=8,
-        strip_bytes_iter=strips(),
-        compress_level=compress_level,
-    )
+    try:
+        return _write_streaming_png(
+            out_path,
+            width,
+            height,
+            color_type=2,
+            bit_depth=8,
+            strip_bytes_iter=strips(),
+            compress_level=compress_level,
+            stop_event=stop_event,
+        )
+    except _AbortedWriteError:
+        return 0
 
 
 def _stream_remap_png(
@@ -369,6 +389,7 @@ def _stream_remap_png(
     out_path: Path,
     *,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Stream a bijective 24-bit seeded colour remap as an RGB PNG."""
     height, width, _ = rgba.shape
@@ -380,15 +401,19 @@ def _stream_remap_png(
             remapped = _apply_remap_slice(rgba[y0:y1], tables)
             yield _prepend_filter_zero(remapped.reshape(strip_h, width * 3))
 
-    return _write_streaming_png(
-        out_path,
-        width,
-        height,
-        color_type=2,
-        bit_depth=8,
-        strip_bytes_iter=strips(),
-        compress_level=compress_level,
-    )
+    try:
+        return _write_streaming_png(
+            out_path,
+            width,
+            height,
+            color_type=2,
+            bit_depth=8,
+            strip_bytes_iter=strips(),
+            compress_level=compress_level,
+            stop_event=stop_event,
+        )
+    except _AbortedWriteError:
+        return 0
 
 
 def _build_in_memory_views(
@@ -486,6 +511,7 @@ def _write_view_set(
     total_bytes = 0
     max_outstanding = max(1, max_workers)
 
+    stop_event = threading.Event()
     tasks: list[tuple[str, str, Callable[[], Any]]] = []
     for ch_idx, ch_name in enumerate(CHANNELS):
         channel = rgba[:, :, ch_idx]
@@ -499,7 +525,7 @@ def _write_view_set(
                     "plane",
                     key,
                     lambda c=channel, b=bit, p=out_path: _stream_bitplane_png(
-                        c, b, p, compress_level=compress_level
+                        c, b, p, compress_level=compress_level, stop_event=stop_event
                     ),
                 )
             )
@@ -510,7 +536,7 @@ def _write_view_set(
             "view",
             "rgb_lsb",
             lambda p=target_dir / "rgb_lsb.png": _stream_rgb_lsb_png(
-                rgba, p, compress_level=compress_level
+                rgba, p, compress_level=compress_level, stop_event=stop_event
             ),
         )
     )
@@ -525,7 +551,7 @@ def _write_view_set(
                 "view",
                 key,
                 lambda t=tables, p=target_dir / filename: _stream_remap_png(
-                    rgba, t, p, compress_level=compress_level
+                    rgba, t, p, compress_level=compress_level, stop_event=stop_event
                 ),
             )
         )
@@ -544,22 +570,26 @@ def _write_view_set(
             else:
                 total_bytes += int(res)
 
-    with ThreadPoolExecutor(max_workers=max_outstanding) as executor:
-        try:
-            for kind, key, fn in tasks:
-                while len(pending) >= max_outstanding:
-                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                    _drain(done)
-                fut = executor.submit(fn)
-                pending[fut] = (kind, key)
-
-            while pending:
+    executor = ThreadPoolExecutor(max_workers=max_outstanding)
+    try:
+        for kind, key, fn in tasks:
+            while len(pending) >= max_outstanding:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 _drain(done)
-        except Exception:
-            for fut in pending:
-                fut.cancel()
-            raise
+            fut = executor.submit(fn)
+            pending[fut] = (kind, key)
+
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            _drain(done)
+    except BaseException:
+        stop_event.set()
+        for fut in pending:
+            fut.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
 
     ordered_ratios = {
         f"{ch}_bit_{bit}": ones_ratio[f"{ch}_bit_{bit}"]
@@ -632,7 +662,8 @@ class BitPlanesAnalyzer(BaseAnalyzer):
     supported_mimes = frozenset({"image/*"})
     needs_password = False
     deep_only = False
-    timeout = 30.0
+    # Sized above worst-case 100 MP high-entropy RGBA (~40-48s) within 300s job limit.
+    timeout = 90.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
@@ -649,7 +680,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                 summary="Uploaded path is not a regular file",
             )
 
-        max_workers = max(1, min(6, os.cpu_count() or 4))
+        max_workers = max(1, min(8, os.cpu_count() or 4))
 
         try:
             with warnings.catch_warnings():
@@ -674,10 +705,14 @@ class BitPlanesAnalyzer(BaseAnalyzer):
 
         height, width, _ = rgba.shape
         pixels = width * height
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        stage_root = Path(tempfile.mkdtemp(prefix=".bitplanes-stage-", dir=ctx.result_dir))
+        staged_bp_dir = stage_root / "bitplanes"
+        final_bp_dir = ctx.result_dir / "bitplanes"
         try:
             full_paths, ones_ratio, full_bytes = _write_view_set(
                 rgba,
-                ctx.result_dir / "bitplanes",
+                staged_bp_dir,
                 "bitplanes",
                 max_workers=max_workers,
                 compress_level=_DEFAULT_COMPRESS_LEVEL,
@@ -691,14 +726,19 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                 try:
                     preview_paths, _, preview_bytes = _write_view_set(
                         sub_rgba,
-                        ctx.result_dir / "bitplanes" / "previews",
+                        staged_bp_dir / "previews",
                         "bitplanes/previews",
                         max_workers=max_workers,
                         compress_level=_DEFAULT_COMPRESS_LEVEL,
                     )
                 finally:
                     del sub_rgba
+
+            if final_bp_dir.exists():
+                shutil.rmtree(final_bp_dir)
+            staged_bp_dir.rename(final_bp_dir)
         finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
             del rgba
             if pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
                 gc.collect()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import threading
 import time
+import tracemalloc
 import zlib
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from app.analyzers.bitplanes import (
     PREVIEW_MAX_SIDE,
     BitPlanesAnalyzer,
     ImagePixelLimitError,
+    _subsample_rgba,
     decompose,
     normalize_to_rgba,
     validate_image_dimensions,
@@ -369,3 +371,49 @@ def test_repo_bitplane_sample_end_to_end(tmp_path: Path) -> None:
             lsb_only_red = True
 
     assert lsb_only_red is True
+
+
+def test_subsample_rgba_direct_indexing_avoids_full_width_buffer() -> None:
+    # Wide row (8192 px) -> direct rgba[ys[:, None], xs] allocates ~64x32x4 (~8 KiB),
+    # never a 32 x 8192 x 4 (~1 MiB) full-width intermediate row slice.
+    wide = np.zeros((4097, 8192, 4), dtype=np.uint8)
+    wide[0, 0] = (11, 22, 33, 255)
+    wide[-1, -1] = (44, 55, 66, 255)
+
+    tracemalloc.start()
+    sub, dims = _subsample_rgba(wide, max_side=64)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert dims == (64, 32)
+    assert sub.shape == (32, 64, 4)
+    assert tuple(sub[0, 0]) == (11, 22, 33, 255)
+    assert tuple(sub[-1, -1]) == (44, 55, 66, 255)
+    assert peak_bytes < 256 * 1024
+
+
+class _SimulatedTermError(BaseException):
+    """Test-only BaseException mirroring SIGTERM analyzer cancellation."""
+
+
+def test_atomic_staging_leaves_no_partial_files_on_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analyzers import bitplanes as bp_mod
+
+    img_path = tmp_path / "small.png"
+    Image.new("RGBA", (16, 16), (1, 2, 3, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    def abort_remap(*_args: object, **_kwargs: object) -> int:
+        raise _SimulatedTermError("simulated SIGTERM timeout")
+
+    monkeypatch.setattr(bp_mod, "_stream_remap_png", abort_remap)
+
+    with pytest.raises(_SimulatedTermError):
+        BitPlanesAnalyzer().run(ctx)
+
+    # Neither partial PNGs nor leftover staging folders may exist in result_dir.
+    assert not (ctx.result_dir / "bitplanes").exists()
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
