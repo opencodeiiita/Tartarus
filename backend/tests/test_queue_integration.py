@@ -24,7 +24,8 @@ from rq.job import Job
 from app.config import settings
 from app.db.repository import SUBMISSIONS, TOOL_RESULTS
 from app.models import Submission, ToolResult
-from app.workers.queue import FAILURE_CALLBACK, JOB_ENTRY_POINT, enqueue_submission
+from app.workers.analysis import handle_job_failure
+from app.workers.queue import JOB_ENTRY_POINT, enqueue_submission
 
 
 class _InMemoryAsyncCollection:
@@ -139,7 +140,7 @@ def test_real_redis_rq_enqueue_and_worker_execution(
         fetched = Job.fetch(expected_job_id, connection=conn)
         assert fetched.func_name == JOB_ENTRY_POINT
         assert list(fetched.args) == [sub_id]
-        assert fetched.failure_callback_name == FAILURE_CALLBACK
+        assert fetched.failure_callback is handle_job_failure
 
         worker = SimpleWorker([rq_queue], connection=conn)
         worker.work(burst=True)
