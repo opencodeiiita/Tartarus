@@ -53,6 +53,8 @@ TEXT_CHUNK_TYPES = frozenset({"tEXt", "zTXt", "iTXt"})
 _MAX_TEXT_DECOMPRESS_BYTES = 2 * 1024 * 1024
 _MAX_TEXT_CHUNK_BYTES = 2 * 1024 * 1024
 _MAX_TEXT_PREVIEW_CHARS = 500
+_MIN_KEYWORD_BYTES = 1
+_MAX_KEYWORD_BYTES = 79
 _MAX_TRAILER_PREVIEW_BYTES = 32
 _CRC_READ_BLOCK_BYTES = 64 * 1024
 _MAX_STORED_CHUNKS = 512
@@ -91,10 +93,13 @@ class ParsedPng:
     bad_crc_chunks: list[str]
     bad_crc_count: int
     ihdr_crc_mismatch: bool
+    ihdr_count: int
+    duplicate_ihdr: bool
     missing_ihdr: bool
     missing_idat: bool
     ihdr_not_first: bool
     invalid_ihdr_length: bool
+    invalid_iend_length: bool
     dimensions: dict[str, int] | None
     trailing_bytes: int
     trailing_offset: int | None
@@ -134,19 +139,30 @@ def _decompress_bounded(raw: bytes, *, encoding: str) -> DecompressedText:
     )
 
 
+def _parse_keyword(keyword_raw: bytes) -> tuple[str, bool, int]:
+    """Validate PNG 1-79 byte keyword length before decoding and cap stored text."""
+    kw_len = len(keyword_raw)
+    invalid_keyword = not (_MIN_KEYWORD_BYTES <= kw_len <= _MAX_KEYWORD_BYTES)
+    # Slice before decoding so a huge malformed keyword never allocates or enters metadata.
+    keyword = keyword_raw[:_MAX_KEYWORD_BYTES].decode("latin-1", errors="replace")
+    return keyword, invalid_keyword, kw_len
+
+
 def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[str, Any] | None:
     """Decode PNG tEXt/zTXt (Latin-1) and iTXt (UTF-8) payloads into keyword and text."""
     if chunk_type == "tEXt":
         keyword_raw, sep, value_raw = chunk_data.partition(b"\x00")
         if not sep:
             return None
-        keyword = keyword_raw.decode("latin-1", errors="replace")
-        text = value_raw.decode("latin-1", errors="replace")
+        keyword, invalid_keyword, kw_len = _parse_keyword(keyword_raw)
+        text = value_raw[:_MAX_TEXT_PREVIEW_CHARS].decode("latin-1", errors="replace")
         return {
             "index": index,
             "type": chunk_type,
             "keyword": keyword,
-            "text": text[:_MAX_TEXT_PREVIEW_CHARS],
+            "keyword_length": kw_len,
+            "invalid_keyword": invalid_keyword,
+            "text": text,
             "compressed": False,
             "truncated": False,
             "incomplete_stream": False,
@@ -156,7 +172,7 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
         keyword_raw, sep, rest = chunk_data.partition(b"\x00")
         if not sep or len(rest) < 1:
             return None
-        keyword = keyword_raw.decode("latin-1", errors="replace")
+        keyword, invalid_keyword, kw_len = _parse_keyword(keyword_raw)
         comp_method = rest[0]
         truncated_by_limit = False
         incomplete_stream = False
@@ -175,6 +191,8 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
             "index": index,
             "type": chunk_type,
             "keyword": keyword,
+            "keyword_length": kw_len,
+            "invalid_keyword": invalid_keyword,
             "text": text,
             "compressed": True,
             "truncated": truncated_by_limit,
@@ -185,7 +203,7 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
         keyword_raw, sep, rest = chunk_data.partition(b"\x00")
         if not sep or len(rest) < 2:
             return None
-        keyword = keyword_raw.decode("latin-1", errors="replace")
+        keyword, invalid_keyword, kw_len = _parse_keyword(keyword_raw)
         comp_flag = rest[0]
         comp_method = rest[1]
         after_flags = rest[2:]
@@ -210,11 +228,15 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
                     text = "[corrupt compressed iTXt payload]"
                     incomplete_stream = True
         else:
-            text = text_raw.decode("utf-8", errors="replace")[:_MAX_TEXT_PREVIEW_CHARS]
+            text = text_raw[:_MAX_TEXT_PREVIEW_CHARS * 4].decode("utf-8", errors="replace")[
+                :_MAX_TEXT_PREVIEW_CHARS
+            ]
         return {
             "index": index,
             "type": chunk_type,
             "keyword": keyword,
+            "keyword_length": kw_len,
+            "invalid_keyword": invalid_keyword,
             "text": text,
             "compressed": comp_flag == 1,
             "truncated": truncated_by_limit,
@@ -285,10 +307,11 @@ def _parse_png_stream(stream: BinaryIO, total_len: int) -> ParsedPng:
     bad_crc_chunks: list[str] = []
     bad_crc_count = 0
 
-    has_ihdr = False
+    ihdr_count = 0
     has_idat = False
     ihdr_not_first = False
     invalid_ihdr_length = False
+    invalid_iend_length = False
     ihdr_crc_mismatch = False
     dimensions: dict[str, int] | None = None
     trailing_bytes = 0
@@ -315,7 +338,7 @@ def _parse_png_stream(stream: BinaryIO, total_len: int) -> ParsedPng:
         capture_limit = 0
         if chunk_type == "IHDR":
             capture_limit = 64
-        elif chunk_type in TEXT_CHUNK_TYPES:
+        elif chunk_type in TEXT_CHUNK_TYPES and len(text_chunks) < _MAX_STORED_TEXT_CHUNKS:
             capture_limit = _MAX_TEXT_CHUNK_BYTES
 
         expected_crc, chunk_data, eof_in_payload = _crc_and_capture(
@@ -339,8 +362,8 @@ def _parse_png_stream(stream: BinaryIO, total_len: int) -> ParsedPng:
         chunk_count += 1
 
         if chunk_type == "IHDR":
-            if not has_ihdr:
-                has_ihdr = True
+            ihdr_count += 1
+            if ihdr_count == 1:
                 if index != 0:
                     ihdr_not_first = True
                 if length != 13:
@@ -352,6 +375,8 @@ def _parse_png_stream(stream: BinaryIO, total_len: int) -> ParsedPng:
                     ihdr_crc_mismatch = True
         elif chunk_type == "IDAT":
             has_idat = True
+        elif chunk_type == "IEND" and length != 0:
+            invalid_iend_length = True
 
         if not crc_valid:
             bad_crc_count += 1
@@ -419,10 +444,13 @@ def _parse_png_stream(stream: BinaryIO, total_len: int) -> ParsedPng:
         bad_crc_chunks=bad_crc_chunks,
         bad_crc_count=bad_crc_count,
         ihdr_crc_mismatch=ihdr_crc_mismatch,
-        missing_ihdr=not has_ihdr,
+        ihdr_count=ihdr_count,
+        duplicate_ihdr=ihdr_count > 1,
+        missing_ihdr=ihdr_count == 0,
         missing_idat=not has_idat,
         ihdr_not_first=ihdr_not_first,
         invalid_ihdr_length=invalid_ihdr_length,
+        invalid_iend_length=invalid_iend_length,
         dimensions=dimensions,
         trailing_bytes=trailing_bytes,
         trailing_offset=trailing_offset,
@@ -540,10 +568,19 @@ def _build_findings(parsed: ParsedPng, pngcheck_info: dict[str, Any]) -> list[st
 
     if parsed.missing_ihdr:
         findings.append("missing mandatory IHDR chunk")
-    elif parsed.ihdr_not_first:
-        findings.append("IHDR chunk must appear first")
+    else:
+        if parsed.duplicate_ihdr:
+            findings.append(f"duplicate IHDR chunk ({parsed.ihdr_count} occurrences)")
+        if parsed.ihdr_not_first:
+            findings.append("IHDR chunk must appear first")
     if parsed.invalid_ihdr_length:
         findings.append("invalid IHDR chunk length")
+    if parsed.dimensions is not None and (
+        parsed.dimensions["width"] == 0 or parsed.dimensions["height"] == 0
+    ):
+        findings.append("invalid zero dimension in IHDR")
+    if parsed.invalid_iend_length:
+        findings.append("non-empty IEND chunk")
     if parsed.missing_idat:
         findings.append("missing mandatory IDAT chunk")
 
@@ -578,6 +615,13 @@ def _build_findings(parsed: ParsedPng, pngcheck_info: dict[str, Any]) -> list[st
     if truncated_text:
         labels = [f"{item['type']}({item['keyword'] or 'empty'})" for item in truncated_text]
         findings.append(f"compressed text exceeded preview limit in {', '.join(labels[:4])}")
+
+    invalid_kw_text = [tc for tc in parsed.text_chunks if tc.get("invalid_keyword")]
+    if invalid_kw_text:
+        labels = [f"{item['type']}({item['keyword_length']}B)" for item in invalid_kw_text]
+        findings.append(
+            f"invalid text keyword length (1-79 bytes required) in {', '.join(labels[:4])}"
+        )
 
     if parsed.text_chunk_count > 0:
         labels = [f"{item['type']}({item['keyword'] or 'empty'})" for item in parsed.text_chunks]
@@ -744,10 +788,13 @@ class PngChunksAnalyzer(BaseAnalyzer):
             "chunks": parsed.chunks,
             "dimensions": parsed.dimensions,
             "ihdr_crc_mismatch": parsed.ihdr_crc_mismatch,
+            "ihdr_count": parsed.ihdr_count,
+            "duplicate_ihdr": parsed.duplicate_ihdr,
             "missing_ihdr": parsed.missing_ihdr,
             "missing_idat": parsed.missing_idat,
             "ihdr_not_first": parsed.ihdr_not_first,
             "invalid_ihdr_length": parsed.invalid_ihdr_length,
+            "invalid_iend_length": parsed.invalid_iend_length,
             "bad_crc_count": parsed.bad_crc_count,
             "bad_crc_chunks": parsed.bad_crc_chunks,
             "non_standard_count": parsed.non_standard_count,

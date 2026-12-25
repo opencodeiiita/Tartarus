@@ -381,3 +381,68 @@ def test_bounds_metadata_for_thousands_of_tiny_chunks(tmp_path: Path, monkeypatc
     assert res.meta["chunks_truncated_in_meta"] is True
     assert len(res.meta["chunks"]) == 512
     assert "showing first 512 of 1203 chunks" in res.output
+
+
+def test_text_keyword_length_1_to_79_bounds_and_flags_oversized_or_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "app.analyzers.png_chunks.run_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("pngcheck")),
+    )
+    huge_kw = b"K" * 102_400  # 100 KiB malformed keyword
+    empty_kw = b""
+    png_bytes = _build_minimal_png(
+        extra_chunks=[
+            (b"tEXt", huge_kw + b"\x00small_value", None),
+            (b"zTXt", huge_kw + b"\x00\x00" + zlib.compress(b"z_val"), None),
+            (b"iTXt", empty_kw + b"\x00\x00\x00\x00\x00i_val", None),
+        ]
+    )
+    img = tmp_path / "bad_keywords.png"
+    img.write_bytes(png_bytes)
+
+    res = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res_kw", mime="image/png")
+    )
+    assert res.status == "found"
+    assert "invalid text keyword length" in res.summary
+    for tc in res.meta["text_chunks"]:
+        assert tc["invalid_keyword"] is True
+        assert len(tc["keyword"]) <= 79
+    assert res.meta["text_chunks"][0]["keyword_length"] == 102_400
+    assert res.meta["text_chunks"][1]["keyword_length"] == 102_400
+    assert res.meta["text_chunks"][2]["keyword_length"] == 0
+
+
+def test_duplicate_valid_ihdr_flagged_when_pngcheck_unavailable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "app.analyzers.png_chunks.run_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("pngcheck")),
+    )
+    ihdr_data = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
+    idat_data = zlib.compress(b"\x00" + b"\x00" * 12)
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    dup_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr_data)
+        + _chunk(b"IHDR", ihdr_data)
+        + _chunk(b"IDAT", idat_data)
+        + _chunk(b"IEND", b"")
+    )
+    img = tmp_path / "dup_ihdr.png"
+    img.write_bytes(dup_png)
+
+    res = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res_dup", mime="image/png")
+    )
+    assert res.status == "found"
+    assert res.meta["ihdr_count"] == 2
+    assert res.meta["duplicate_ihdr"] is True
+    assert "duplicate IHDR chunk (2 occurrences)" in res.summary
