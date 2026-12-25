@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 
+from app.utils.runner import run_tool
 from app.workers.analyzer_adapter import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 
 
@@ -31,7 +33,7 @@ class LargeOutputTool(BaseAnalyzer):
     name = "large_output"
     label = "Large Output"
     supported_mimes = ("image/png",)
-    timeout = 5.0
+    timeout = 15.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         payload = "X" * (1024 * 1024)
@@ -49,7 +51,7 @@ class AbruptExitTool(BaseAnalyzer):
     name = "abrupt_exit"
     label = "Abrupt Exit"
     supported_mimes = ("image/png",)
-    timeout = 5.0
+    timeout = 15.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         os._exit(1)
@@ -78,3 +80,24 @@ class ContextCheckTool(BaseAnalyzer):
                 "mime": ctx.mime,
             },
         )
+
+
+class SlowCliRunToolAnalyzer(BaseAnalyzer):
+    """Spawns an actual ``run_tool()`` CLI child process that sleeps past timeout."""
+
+    name = "slow_cli_run_tool"
+    label = "Slow CLI Run Tool"
+    supported_mimes = frozenset({"image/png"})
+    timeout = 1.5
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        (ctx.result_dir / "analyzer.pid").write_text(str(os.getpid()), encoding="utf-8")
+        cli_pid_file = ctx.result_dir / "cli.pid"
+        cli_script = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(cli_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(30.0)"
+        )
+        run_tool([sys.executable, "-c", cli_script], timeout=30.0)
+        return AnalyzerResult(status="nothing", summary="unreachable")

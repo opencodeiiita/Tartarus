@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import os
+import signal
+import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -136,30 +140,82 @@ except ImportError:
         return (FileSizeAnalyzer(),)
 
 
-def _mime_matches(supported_mimes: Sequence[str], file_mime: str) -> bool:
-    cleaned = file_mime.split(";", 1)[0].strip().lower()
-    if "/" not in cleaned or any(ch.isspace() for ch in cleaned):
-        return False
-    file_type, file_sub = cleaned.split("/", 1)
-    if not file_type or not file_sub or file_type == "*" or file_sub == "*":
-        return False
-    for pat in supported_mimes:
-        p = pat.split(";", 1)[0].strip().lower()
-        if "/" not in p or any(ch.isspace() for ch in p):
-            continue
-        pt, ps = p.split("/", 1)
-        if (pt == "*" and ps == "*") or (
-            pt == file_type and (ps == "*" or ps == file_sub)
-        ):
-            return True
-    return False
-
-
 def _sanitize_exception_message(exc: BaseException, password: str | None) -> str:
     message = str(exc)
     if password:
         return message.replace(password, "[REDACTED]")
     return message
+
+
+class _AnalyzerTerminated(BaseException):
+    """Raised on SIGTERM in the child so ``run_tool()`` cleanup runs."""
+
+
+def _handle_sigterm(_signum: int, _frame: Any) -> None:
+    raise _AnalyzerTerminated()
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any process in the POSIX process group still exists."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_group_exit(
+    process: multiprocessing.process.BaseProcess, pgid: int, timeout: float
+) -> bool:
+    """Wait until both the child process and every descendant in its group exit."""
+    deadline = time.monotonic() + timeout
+    if process.is_alive():
+        process.join(timeout=max(0.0, deadline - time.monotonic()))
+    while True:
+        if not process.is_alive() and not _process_group_alive(pgid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        step = min(0.05, max(0.0, deadline - time.monotonic()))
+        if process.is_alive():
+            process.join(timeout=step)
+        else:
+            time.sleep(step)
+
+
+def _terminate_process_group(process: multiprocessing.process.BaseProcess) -> None:
+    """Terminate and reap the child process and any POSIX process-group descendants."""
+    pid = process.pid
+    if pid is None:
+        return
+
+    if os.name == "posix":
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            if process.is_alive():
+                process.terminate()
+
+        if _wait_for_group_exit(process, pid, 1.0):
+            return
+
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if process.is_alive():
+            process.kill()
+        _wait_for_group_exit(process, pid, 1.0)
+        return
+
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=1.0)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=1.0)
 
 
 def _child_run_analyzer(
@@ -168,6 +224,10 @@ def _child_run_analyzer(
     conn: Any,
 ) -> None:
     """Top-level picklable entrypoint executed inside an isolated child process."""
+    if os.name == "posix":
+        os.setsid()
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
     password: str | None = ctx_payload["password"]
     try:
         child_ctx = AnalyzerContext(
@@ -184,6 +244,8 @@ def _child_run_analyzer(
             conn.send(("invalid_return", type(result).__name__))
             return
         conn.send(("ok", result.model_dump()))
+    except _AnalyzerTerminated:
+        sys.exit(128 + signal.SIGTERM)
     except Exception as exc:  # noqa: BLE001 - isolate plugin failures without leaking secrets
         sanitized = _sanitize_exception_message(exc, password)
         conn.send(("error", type(exc).__name__, sanitized))
@@ -196,21 +258,19 @@ def execute_analyzer(
     ctx: AnalyzerContext,
 ) -> AnalyzerResult:
     """Execute one analyzer in an isolated child process with hard timeout termination."""
-    if analyzer.deep_only and not ctx.deep:
+    instance = analyzer() if isinstance(analyzer, type) else analyzer
+    try:
+        reason = instance.skip_reason(ctx)
+    except Exception as exc:  # noqa: BLE001 - isolate broken custom skip_reason rules
+        sanitized = _sanitize_exception_message(exc, ctx.password)
+        logger.error("Analyzer %r skip_reason raised %s", instance.name, type(exc).__name__)
         return AnalyzerResult(
-            status="skipped",
-            summary="Skipped: deep-only analyzer requires deep=True",
+            status="error",
+            summary=f"Analyzer eligibility check failed: {sanitized}",
+            meta={"exception_type": type(exc).__name__},
         )
-    if analyzer.needs_password and not ctx.password:
-        return AnalyzerResult(
-            status="skipped",
-            summary="Skipped: analyzer requires a password",
-        )
-    if not _mime_matches(analyzer.supported_mimes, ctx.mime):
-        return AnalyzerResult(
-            status="skipped",
-            summary=f"Skipped: MIME type {ctx.mime!r} is not supported",
-        )
+    if reason is not None:
+        return AnalyzerResult(status="skipped", summary=reason)
 
     mp_ctx = multiprocessing.get_context("spawn")
     parent_conn, child_conn = mp_ctx.Pipe(duplex=False)
@@ -224,7 +284,7 @@ def execute_analyzer(
     }
     proc = mp_ctx.Process(
         target=_child_run_analyzer,
-        args=(analyzer, ctx_payload, child_conn),
+        args=(instance, ctx_payload, child_conn),
         daemon=True,
     )
     proc.start()
@@ -233,21 +293,17 @@ def execute_analyzer(
     try:
         # Wait on the pipe rather than proc.join() so large payloads that exceed
         # the OS pipe buffer can be drained immediately without deadlocking.
-        if not parent_conn.poll(timeout=analyzer.timeout):
-            proc.terminate()
-            proc.join(timeout=1.0)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=1.0)
+        if not parent_conn.poll(timeout=instance.timeout):
+            _terminate_process_group(proc)
             logger.warning(
                 "Analyzer %r timed out after %.2fs; child process terminated",
-                analyzer.name,
-                analyzer.timeout,
+                instance.name,
+                instance.timeout,
             )
             return AnalyzerResult(
                 status="timeout",
-                summary=f"Analyzer timed out after {analyzer.timeout:g}s",
-                meta={"timeout_seconds": analyzer.timeout, "terminated": True},
+                summary=f"Analyzer timed out after {instance.timeout:g}s",
+                meta={"timeout_seconds": instance.timeout, "terminated": True},
             )
 
         try:

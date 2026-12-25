@@ -223,6 +223,24 @@ def _png_bytes() -> bytes:
 
 
 def _is_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+        import ctypes.wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -942,3 +960,86 @@ def test_merged_registry_discovery_and_context_roundtrip(
     assert meta["submission_id"] == sub.id
     assert meta["deep"] is True
     assert (expected_result_dir / "context_ok.txt").read_text(encoding="utf-8") == f"{sub.id}:True"
+
+
+class _CustomSkipAnalyzer(BaseAnalyzer):
+    name = "custom_skip"
+    label = "Custom Skip"
+    supported_mimes = frozenset({"image/png"})
+    needs_password = False
+    deep_only = False
+
+    def skip_reason(self, ctx: AnalyzerContext) -> str | None:
+        if ctx.submission_id == "blocked":
+            return "Skipped by custom plugin rule"
+        return super().skip_reason(ctx)
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="found", summary="executed custom plugin")
+
+
+def test_execute_analyzer_respects_custom_skip_reason_override(
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(_png_bytes())
+    res_dir = tmp_path / "res"
+    res_dir.mkdir()
+
+    blocked_ctx = AnalyzerContext(
+        file_path=sample,
+        result_dir=res_dir,
+        mime="image/png",
+        submission_id="blocked",
+    )
+    skipped = execute_analyzer(_CustomSkipAnalyzer(), blocked_ctx)
+    assert skipped.status == "skipped"
+    assert skipped.summary == "Skipped by custom plugin rule"
+
+    allowed_ctx = AnalyzerContext(
+        file_path=sample,
+        result_dir=res_dir,
+        mime="image/png",
+        submission_id="allowed",
+    )
+    ran = execute_analyzer(_CustomSkipAnalyzer(), allowed_ctx)
+    assert ran.status == "found"
+    assert ran.summary == "executed custom plugin"
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="run_tool() uses POSIX selectors and process groups",
+)
+def test_timed_out_analyzer_terminates_run_tool_cli_descendants(
+    tmp_path: Path,
+) -> None:
+    from tests.process_timeout_helper import SlowCliRunToolAnalyzer
+
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(_png_bytes())
+    res_dir = tmp_path / "cli_timeout"
+    res_dir.mkdir()
+
+    ctx = AnalyzerContext(
+        file_path=sample,
+        result_dir=res_dir,
+        mime="image/png",
+        submission_id="cli-timeout",
+    )
+    res = execute_analyzer(SlowCliRunToolAnalyzer(), ctx)
+
+    assert res.status == "timeout"
+    assert res.meta["terminated"] is True
+    analyzer_pid = int((res_dir / "analyzer.pid").read_text(encoding="utf-8"))
+    cli_pid = int((res_dir / "cli.pid").read_text(encoding="utf-8"))
+    assert analyzer_pid != cli_pid
+
+    deadline = time.monotonic() + 2.0
+    while (_is_pid_alive(analyzer_pid) or _is_pid_alive(cli_pid)) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.05)
+
+    assert not _is_pid_alive(analyzer_pid)
+    assert not _is_pid_alive(cli_pid)
