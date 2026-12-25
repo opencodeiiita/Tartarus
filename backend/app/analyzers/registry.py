@@ -486,15 +486,27 @@ def _preload_plugin_module(module_name: str, sys_path: list[str]) -> None:
             import_module(module_name)
 
 
+def _read_ack_byte(fd: int) -> bool:
+    """Block until the parent writes a 1-byte ack or closes *fd*."""
+    while True:
+        try:
+            data = os.read(fd, 1)
+        except OSError:
+            return False
+        return data == b"\x01"
+
+
 def _run_forked_in_zygote(
     payload_bytes: bytes,
     timeout: float,
     fds_to_close_in_child: tuple[int, ...],
-    on_child_started: Callable[[int], None] | None = None,
+    on_child_started: Callable[[int], bool] | None = None,
+    on_timeout_started: Callable[[], None] | None = None,
 ) -> tuple[str, int | None, bytes]:
     """Fork a single-use isolated child process from the warm zygote."""
     read_fd, write_fd = os.pipe()
     ready_read, ready_write = os.pipe()
+    ack_read, ack_write = os.pipe()
     child_pid = os.fork()
     if child_pid == 0:
         try:
@@ -506,11 +518,18 @@ def _run_forked_in_zygote(
             with suppress(OSError):
                 os.close(ready_read)
             with suppress(OSError):
+                os.close(ack_write)
+            with suppress(OSError):
                 os.setsid()
             signal.signal(signal.SIGTERM, _handle_sigterm)
-            # Signal session/SIGTERM readiness before executing untrusted plugin code.
+            # Signal session/SIGTERM readiness, then wait for parent PID-record ACK.
             with suppress(OSError):
                 os.close(ready_write)
+            acked = _read_ack_byte(ack_read)
+            with suppress(OSError):
+                os.close(ack_read)
+            if not acked:
+                return
             try:
                 encoded = _execute_serialized_analyzer(payload_bytes)
                 with suppress(OSError):
@@ -522,16 +541,40 @@ def _run_forked_in_zygote(
                     sys.stdout.flush()
                     sys.stderr.flush()
         finally:
+            with suppress(OSError):
+                os.close(write_fd)
+            with suppress(OSError):
+                os.close(ack_read)
             os._exit(0)
 
     os.close(write_fd)
     os.close(ready_write)
+    os.close(ack_read)
     with suppress(OSError):
         os.read(ready_read, 1)
     with suppress(OSError):
         os.close(ready_read)
-    if on_child_started is not None:
-        on_child_started(child_pid)
+
+    acknowledged = True if on_child_started is None else on_child_started(child_pid)
+    if not acknowledged:
+        with suppress(OSError):
+            os.close(ack_write)
+        with suppress(OSError):
+            os.close(read_fd)
+        _terminate_posix_pid_group(child_pid)
+        return ("aborted", None, b"")
+
+    try:
+        _write_all(ack_write, b"\x01")
+    except OSError:
+        with suppress(OSError):
+            os.close(ack_write)
+        with suppress(OSError):
+            os.close(read_fd)
+        _terminate_posix_pid_group(child_pid)
+        return ("aborted", None, b"")
+    with suppress(OSError):
+        os.close(ack_write)
 
     os.set_blocking(read_fd, False)
     selector = selectors.DefaultSelector()
@@ -582,6 +625,8 @@ def _run_forked_in_zygote(
             os.close(read_fd)
 
     if timed_out:
+        if on_timeout_started is not None:
+            on_timeout_started()
         _terminate_posix_pid_group(child_pid)
         return ("timeout", None, b"")
 
@@ -591,6 +636,8 @@ def _run_forked_in_zygote(
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if on_timeout_started is not None:
+                on_timeout_started()
             _terminate_posix_pid_group(child_pid)
             return ("timeout", None, b"")
         time.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
@@ -602,9 +649,17 @@ def _zygote_worker_loop(req_conn: Connection, res_conn: Connection) -> None:
     with suppress(OSError, ValueError):
         res_conn.send(b"ready")
 
-    def _notify_started(child_pid: int) -> None:
-        with suppress(OSError, ValueError):
+    def _notify_started(child_pid: int) -> bool:
+        try:
             res_conn.send(("started", child_pid))
+            ack = req_conn.recv()
+        except (EOFError, OSError, ValueError):
+            return False
+        return ack == ("ack", child_pid)
+
+    def _notify_timeout_started() -> None:
+        with suppress(OSError, ValueError):
+            res_conn.send(("timeout_started",))
 
     try:
         while True:
@@ -621,6 +676,7 @@ def _zygote_worker_loop(req_conn: Connection, res_conn: Connection) -> None:
                 timeout,
                 (req_conn.fileno(), res_conn.fileno()),
                 on_child_started=_notify_started,
+                on_timeout_started=_notify_timeout_started,
             )
             with suppress(OSError, ValueError):
                 res_conn.send(("result", status, exitcode, raw_payload))
@@ -721,24 +777,27 @@ def _release_zygote_worker(worker: _ZygoteWorker) -> None:
 def _poll_zygote_messages(
     res_conn: Connection,
     active_child_pid: int | None,
-) -> tuple[int | None, tuple[str, int | None, bytes] | None, bool]:
+    timeout_cleanup_started: bool = False,
+) -> tuple[int | None, tuple[str, int | None, bytes] | None, bool, bool]:
     """Drain queued zygote worker messages without blocking."""
     while res_conn.poll(0):
         try:
             message = res_conn.recv()
         except (EOFError, OSError):
-            return active_child_pid, None, True
+            return active_child_pid, None, timeout_cleanup_started, True
         if not isinstance(message, tuple) or not message:
             raise RuntimeError("Unexpected zygote worker message")
         tag = message[0]
         if tag == "started":
             active_child_pid = int(message[1])
+        elif tag == "timeout_started":
+            timeout_cleanup_started = True
         elif tag == "result":
             _, status, exitcode, raw_bytes = message
-            return active_child_pid, (status, exitcode, raw_bytes), False
+            return active_child_pid, (status, exitcode, raw_bytes), timeout_cleanup_started, False
         else:
             raise RuntimeError(f"Unexpected zygote worker message: {tag!r}")
-    return active_child_pid, None, False
+    return active_child_pid, None, timeout_cleanup_started, False
 
 
 def _cleanup_failed_zygote_run(
@@ -746,7 +805,7 @@ def _cleanup_failed_zygote_run(
 ) -> None:
     """Terminate any active child process group before disposing *worker*."""
     with suppress(OSError, ValueError, RuntimeError):
-        active_child_pid, _, _ = _poll_zygote_messages(
+        active_child_pid, _, _, _ = _poll_zygote_messages(
             worker.res_conn, active_child_pid
         )
     if active_child_pid is not None:
@@ -764,7 +823,7 @@ def _cleanup_failed_zygote_run(
         if worker.process.is_alive():
             _terminate_process_group(worker.process)
     with suppress(OSError, ValueError, RuntimeError):
-        active_child_pid, _, _ = _poll_zygote_messages(
+        active_child_pid, _, _, _ = _poll_zygote_messages(
             worker.res_conn, active_child_pid
         )
     with suppress(OSError, ValueError):
@@ -829,13 +888,13 @@ def _run_via_spawn(
         )
         payload: dict[str, object] | None = None
         while True:
-            if cancel_event is not None and cancel_event.is_set():
-                _terminate_process_group(process)
-                return ("cancelled", None, None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _terminate_process_group(process)
                 return ("timeout", None, None)
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_group(process)
+                return ("cancelled", None, None)
             if recv_conn.poll(min(remaining, poll_cap)):
                 payload = _recv_json_payload(recv_conn)
                 break
@@ -893,7 +952,10 @@ def run_analyzer(
             worker = _acquire_zygote_worker()
             reusable = False
             active_child_pid: int | None = None
+            acked_child_pid: int | None = None
+            timeout_cleanup_started = False
             cancelled = False
+            worker_error: Exception | None = None
             result_message: tuple[str, int | None, bytes] | None = None
             try:
                 worker.req_conn.send(
@@ -916,31 +978,77 @@ def run_analyzer(
                     else _POLL_INTERVAL_SECONDS
                 )
                 while result_message is None:
-                    if cancel_event is not None and cancel_event.is_set():
+                    (
+                        active_child_pid,
+                        result_message,
+                        timeout_cleanup_started,
+                        pipe_eof,
+                    ) = _poll_zygote_messages(
+                        worker.res_conn,
+                        active_child_pid,
+                        timeout_cleanup_started,
+                    )
+                    if (
+                        active_child_pid is not None
+                        and acked_child_pid != active_child_pid
+                        and not timeout_cleanup_started
+                        and (cancel_event is None or not cancel_event.is_set())
+                    ):
+                        worker.req_conn.send(("ack", active_child_pid))
+                        acked_child_pid = active_child_pid
+                    if result_message is not None:
+                        break
+                    if pipe_eof:
+                        raise EOFError("Analyzer worker pipe closed unexpectedly")
+                    if (
+                        not timeout_cleanup_started
+                        and cancel_event is not None
+                        and cancel_event.is_set()
+                    ):
                         cancelled = True
                         break
                     remaining = outer_deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Analyzer worker watchdog timed out")
                     if worker.res_conn.poll(min(remaining, poll_cap)):
-                        active_child_pid, result_message, pipe_eof = (
-                            _poll_zygote_messages(worker.res_conn, active_child_pid)
-                        )
-                        if pipe_eof and result_message is None:
-                            raise EOFError("Analyzer worker pipe closed unexpectedly")
-                    elif not worker.process.is_alive():
-                        active_child_pid, result_message, _ = _poll_zygote_messages(
-                            worker.res_conn, active_child_pid
+                        continue
+                    if not worker.process.is_alive():
+                        (
+                            active_child_pid,
+                            result_message,
+                            timeout_cleanup_started,
+                            _,
+                        ) = _poll_zygote_messages(
+                            worker.res_conn,
+                            active_child_pid,
+                            timeout_cleanup_started,
                         )
                         if result_message is None:
                             raise EOFError("Analyzer worker exited unexpectedly")
                 if not cancelled and result_message is not None:
                     reusable = True
+            except Exception as exc:  # noqa: BLE001 - inspect timeout flag after cleanup
+                worker_error = exc
             finally:
                 if reusable:
                     _release_zygote_worker(worker)
                 else:
                     _cleanup_failed_zygote_run(worker, active_child_pid)
+
+            if worker_error is not None:
+                if timeout_cleanup_started:
+                    logger.warning(
+                        "Analyzer %s timed out after %.1fs",
+                        analyzer.name,
+                        analyzer.timeout,
+                    )
+                    return AnalyzerResult(
+                        status="timeout",
+                        summary=_bounded_summary(
+                            analyzer.label, f" timed out after {analyzer.timeout:g}s"
+                        ),
+                    )
+                raise worker_error
 
             if cancelled:
                 logger.info("Analyzer %s cancelled during execution", analyzer.name)

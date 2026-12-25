@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+from multiprocessing.connection import Connection
 from pathlib import Path
 
 import pytest
@@ -930,4 +932,118 @@ def test_run_analyzer_cancels_mid_execution_and_stops_child_group(
     assert results[0].status == "skipped"
     assert "cancelled" in results[0].summary.lower()
     assert not (ctx.result_dir / "delayed.txt").exists()
+    assert not _pid_alive(child_pid)
+
+
+def _worker_drop_before_started_loop(
+    req_conn: Connection,
+    res_conn: Connection,
+    child_pid_file: str,
+) -> None:
+    import app.analyzers.registry as registry_mod
+
+    res_conn.send(b"ready")
+    request = req_conn.recv()
+    if request is None:
+        return
+    _module_name, payload_bytes, _sys_path, timeout = request
+
+    def _kill_self_before_started(child_pid: int) -> bool:
+        Path(child_pid_file).write_text(str(child_pid), encoding="utf-8")
+        os.kill(os.getpid(), signal.SIGKILL)
+        return True
+
+    registry_mod._run_forked_in_zygote(
+        payload_bytes,
+        timeout,
+        (req_conn.fileno(), res_conn.fileno()),
+        on_child_started=_kill_self_before_started,
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork zygote")
+def test_run_analyzer_exits_child_without_running_plugin_when_worker_lost_before_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.registry as registry_mod
+
+    ctx = _make_ctx(tmp_path)
+    child_pid_file = ctx.result_dir / "child.pid"
+
+    mp_ctx = multiprocessing.get_context("spawn")
+    req_recv, req_send = mp_ctx.Pipe(duplex=False)
+    res_recv, res_send = mp_ctx.Pipe(duplex=False)
+    proc = mp_ctx.Process(
+        target=_worker_drop_before_started_loop,
+        args=(req_recv, res_send, str(child_pid_file)),
+        daemon=True,
+    )
+    proc.start()
+    req_recv.close()
+    res_send.close()
+    assert res_recv.poll(10.0) and res_recv.recv() == b"ready"
+
+    custom_worker = registry_mod._ZygoteWorker(
+        process=proc, req_conn=req_send, res_conn=res_recv
+    )
+    monkeypatch.setattr(registry_mod, "_acquire_zygote_worker", lambda: custom_worker)
+
+    res = run_analyzer(_WorkerLossMarkerAnalyzer(), ctx)
+    time.sleep(0.7)
+
+    assert res.status == "error"
+    assert child_pid_file.is_file()
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    assert not (ctx.result_dir / "start.marker").exists()
+    assert not (ctx.result_dir / "delayed.txt").exists()
+    assert not _pid_alive(child_pid)
+
+
+class _SigtermSlowCleanupAnalyzer(BaseAnalyzer):
+    name = "sigterm_slow_cleanup"
+    label = "SIGTERM Slow Cleanup"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.25
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        def _on_term(_signum: int, _frame: object) -> None:
+            (ctx.result_dir / "sigterm.marker").write_text(
+                str(os.getpid()), encoding="utf-8"
+            )
+            time.sleep(0.5)
+            os._exit(128 + signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _on_term)
+        time.sleep(5.0)
+        return AnalyzerResult(status="nothing", summary="Should not finish")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork zygote")
+def test_run_analyzer_preserves_timeout_when_cancelled_during_sigterm_cleanup(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    # Warm a zygote before running the short timeout + cancellation test.
+    assert run_analyzer(_PngOnlyAnalyzer(), ctx).status == "found"
+
+    cancel_event = threading.Event()
+    results: list[AnalyzerResult] = []
+    runner = threading.Thread(
+        target=lambda: results.append(
+            run_analyzer(
+                _SigtermSlowCleanupAnalyzer(), ctx, cancel_event=cancel_event
+            )
+        )
+    )
+    runner.start()
+
+    child_pid = _wait_for_marker_pid(ctx.result_dir / "sigterm.marker", timeout=5.0)
+    # Cancel after SIGTERM was received during timeout cleanup.
+    cancel_event.set()
+
+    runner.join(timeout=5.0)
+    assert not runner.is_alive()
+    assert len(results) == 1
+    assert results[0].status == "timeout"
+    assert "0.25s" in results[0].summary
     assert not _pid_alive(child_pid)
