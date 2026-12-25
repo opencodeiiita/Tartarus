@@ -1,0 +1,371 @@
+"""Tests for Bit-Plane Decomposition Engine (#161)."""
+
+from __future__ import annotations
+
+import struct
+import threading
+import time
+import zlib
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from app.analyzers import (
+    AnalyzerContext,
+    get_default_registry,
+    run_analyzer,
+)
+from app.analyzers.bitplanes import (
+    MAX_IMAGE_PIXELS,
+    PREVIEW_MAX_SIDE,
+    BitPlanesAnalyzer,
+    ImagePixelLimitError,
+    decompose,
+    normalize_to_rgba,
+    validate_image_dimensions,
+)
+
+
+def _make_ctx(file_path: Path, tmp_path: Path, mime: str = "image/png") -> AnalyzerContext:
+    res_dir = tmp_path / "results"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    return AnalyzerContext(
+        file_path=file_path,
+        result_dir=res_dir,
+        mime=mime,
+        submission_id="sub-161",
+    )
+
+
+def _build_raw_png(
+    width: int,
+    height: int,
+    bit_depth: int,
+    color_type: int,
+    rows: list[bytes],
+    *,
+    trns: bytes | None = None,
+) -> bytes:
+    """Build a valid raw PNG byte stream with optional tRNS chunk."""
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
+    raw = b"".join(b"\x00" + row for row in rows)
+    parts = [b"\x89PNG\r\n\x1a\n", _chunk(b"IHDR", ihdr)]
+    if trns is not None:
+        parts.append(_chunk(b"tRNS", trns))
+    parts.append(_chunk(b"IDAT", zlib.compress(raw)))
+    parts.append(_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def test_bitplanes_registered_and_mime_support() -> None:
+    registry = get_default_registry()
+    assert "bitplanes" in registry
+    analyzer = registry.get("bitplanes")
+    assert isinstance(analyzer, BitPlanesAnalyzer)
+    assert analyzer.supports_mime("image/png")
+    assert analyzer.supports_mime("image/bmp")
+    assert analyzer.supports_mime("image/gif")
+    assert analyzer.supports_mime("image/tiff")
+    assert analyzer.supports_mime("image/webp")
+    assert not analyzer.supports_mime("application/pdf")
+
+
+def test_synthetic_bit_planes_and_rgb_lsb_exact_match(tmp_path: Path) -> None:
+    # Deterministic 16x16 RGBA image with distinct patterns across all 4 channels and 8 bits.
+    height, width = 16, 16
+    ys, xs = np.indices((height, width))
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    rgba[:, :, 0] = ((xs * 17 + ys * 3) & 0xFF).astype(np.uint8)
+    rgba[:, :, 1] = ((ys * 19 + xs * 5) ^ 0xA5).astype(np.uint8)
+    rgba[:, :, 2] = (((xs ^ ys) * 13) & 0xFF).astype(np.uint8)
+    rgba[:, :, 3] = np.where((xs + ys) % 2 == 0, 0xFE, 0x7F).astype(np.uint8)
+
+    src_path = tmp_path / "synthetic.png"
+    Image.fromarray(rgba, mode="RGBA").save(src_path)
+
+    # Verify plain core decompose() matches expected bits pixel-for-pixel.
+    with Image.open(src_path) as img:
+        decomp = decompose(img)
+    assert len(decomp.all_views()) == 37
+
+    ctx = _make_ctx(src_path, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)
+    assert result.status == "nothing"
+    assert len(result.files) == 37
+    assert len(result.meta["full_res_files"]) == 37
+    assert result.meta["preview_files"] == []
+    assert result.meta["previews_downscaled"] is False
+
+    for ch_idx, ch_name in enumerate(("r", "g", "b", "a")):
+        expected_channel = rgba[:, :, ch_idx]
+        for bit in range(8):
+            expected_bits = ((expected_channel >> bit) & 1) * 255
+            # Check in-memory decompose() output
+            mem_plane = np.asarray(decomp.planes[f"{ch_name}_bit_{bit}"].convert("L"))
+            np.testing.assert_array_equal(mem_plane, expected_bits)
+
+            # Check saved PNG output
+            disk_path = ctx.result_dir / "bitplanes" / f"{ch_name}_bit_{bit}.png"
+            assert disk_path.is_file()
+            with Image.open(disk_path) as plane_img:
+                assert plane_img.mode == "1"
+                disk_arr = np.asarray(plane_img.convert("L"))
+            np.testing.assert_array_equal(disk_arr, expected_bits)
+
+    expected_lsb = np.stack(
+        [((rgba[:, :, c] & 1) * 255).astype(np.uint8) for c in range(3)],
+        axis=-1,
+    )
+    with Image.open(ctx.result_dir / "bitplanes" / "rgb_lsb.png") as lsb_img:
+        assert lsb_img.mode == "RGB"
+        np.testing.assert_array_equal(np.asarray(lsb_img), expected_lsb)
+
+    tool_res = result.to_tool_result(submission_id="sub-161", tool="bitplanes", duration_ms=12)
+    assert tool_res.status == "ok"
+    assert len(tool_res.files) == 37
+
+
+def test_all_four_remaps_preserve_24bit_rgb_distinctness(tmp_path: Path) -> None:
+    # Colours that all collide under naive 8-bit `(R&7)<<5 | (G&7)<<2 | (B&3)` indexing,
+    # plus single-LSB variations.
+    colours = [
+        (0, 0, 0),
+        (8, 0, 0),
+        (0, 8, 0),
+        (0, 0, 4),
+        (248, 0, 0),
+        (0, 248, 0),
+        (0, 0, 252),
+        (248, 248, 252),
+        (100, 100, 100),
+        (101, 100, 100),
+    ]
+    arr = np.zeros((1, len(colours), 4), dtype=np.uint8)
+    for idx, (r, g, b) in enumerate(colours):
+        arr[0, idx] = (r, g, b, 255)
+
+    img_path = tmp_path / "collisions.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)
+    assert result.status == "nothing"
+
+    for remap_idx in range(4):
+        with Image.open(ctx.result_dir / "bitplanes" / f"remap_{remap_idx}.png") as remap_img:
+            pixels = [tuple(int(v) for v in px) for px in np.asarray(remap_img)[0]]
+        assert len(set(pixels)) == len(colours), (
+            f"remap_{remap_idx} collided distinct 24-bit RGB colours"
+        )
+
+    # Verify determinism across repeated runs.
+    ctx2 = _make_ctx(img_path, tmp_path / "second")
+    BitPlanesAnalyzer().run(ctx2)
+    for remap_idx in range(4):
+        with (
+            Image.open(ctx.result_dir / "bitplanes" / f"remap_{remap_idx}.png") as im1,
+            Image.open(ctx2.result_dir / "bitplanes" / f"remap_{remap_idx}.png") as im2,
+        ):
+            np.testing.assert_array_equal(np.asarray(im1), np.asarray(im2))
+
+
+def test_16bit_grayscale_png_trns_compared_before_downshift(tmp_path: Path) -> None:
+    # 0x0100 == 256 (matches tRNS -> transparent), 0x0101 == 257 (same high byte 0x01 -> opaque!)
+    samples = [0x0100, 0x0101, 0x8000, 0xFF00]
+    row = struct.pack(">4H", *samples)
+    png_bytes = _build_raw_png(4, 1, 16, 0, [row], trns=struct.pack(">H", 0x0100))
+
+    p16 = tmp_path / "gray16_trns.png"
+    p16.write_bytes(png_bytes)
+
+    ctx = _make_ctx(p16, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)
+    assert result.status == "nothing"
+    assert result.meta["sixteen_bit"]["has_trns"] is True
+    assert 0 in result.meta["sixteen_bit"]["low_byte_active_bits"]
+
+    # Pixel 0 must be transparent (alpha=0), pixel 1..3 must be opaque (alpha=255).
+    with Image.open(ctx.result_dir / "bitplanes" / "a_bit_7.png") as alpha_msb:
+        a_vals = list(np.asarray(alpha_msb.convert("L"))[0])
+    assert a_vals == [0, 255, 255, 255]
+
+    # High-byte intensity must be downshifted properly (>> 8), not clamped at 255.
+    with Image.open(ctx.result_dir / "bitplanes" / "r_bit_7.png") as r_msb:
+        r_msb_vals = list(np.asarray(r_msb.convert("L"))[0])
+    # High bytes: 0x01 (b7=0), 0x01 (b7=0), 0x80 (b7=1), 0xFF (b7=1)
+    assert r_msb_vals == [0, 0, 255, 255]
+
+
+def test_palette_and_trns_modes_preserve_transparency(tmp_path: Path) -> None:
+    # Palette (P) mode PNG with tRNS index 0 transparent, index 1 opaque red.
+    pal_img = Image.new("P", (2, 1))
+    pal_img.putpalette([10, 20, 30, 200, 40, 80] + [0] * 762)
+    pal_img.putdata([0, 1])
+    pal_path = tmp_path / "palette.png"
+    pal_img.save(pal_path, format="PNG", transparency=0)
+
+    res_p = BitPlanesAnalyzer().run(_make_ctx(pal_path, tmp_path / "p_out"))
+    assert res_p.meta["source_mode"] == "P"
+    with Image.open(tmp_path / "p_out" / "results" / "bitplanes" / "a_bit_0.png") as a0:
+        assert list(np.asarray(a0.convert("L"))[0]) == [0, 255]
+
+    # 8-bit Grayscale (L) with tRNS=42
+    l_bytes = _build_raw_png(2, 1, 8, 0, [bytes([42, 43])], trns=struct.pack(">H", 42))
+    l_path = tmp_path / "gray8_trns.png"
+    l_path.write_bytes(l_bytes)
+    res_l = BitPlanesAnalyzer().run(_make_ctx(l_path, tmp_path / "l_out"))
+    assert res_l.meta["source_mode"] == "L"
+    with Image.open(tmp_path / "l_out" / "results" / "bitplanes" / "a_bit_0.png") as a0_l:
+        assert list(np.asarray(a0_l.convert("L"))[0]) == [0, 255]
+
+    # RGB with tRNS=(10, 20, 30) transparent, (10, 20, 31) opaque
+    rgb_bytes = _build_raw_png(
+        2, 1, 8, 2, [bytes([10, 20, 30, 10, 20, 31])], trns=struct.pack(">HHH", 10, 20, 30)
+    )
+    rgb_path = tmp_path / "rgb_trns.png"
+    rgb_path.write_bytes(rgb_bytes)
+    res_rgb = BitPlanesAnalyzer().run(_make_ctx(rgb_path, tmp_path / "rgb_out"))
+    assert res_rgb.meta["source_mode"] == "RGB"
+    with Image.open(tmp_path / "rgb_out" / "results" / "bitplanes" / "a_bit_0.png") as a0_rgb:
+        assert list(np.asarray(a0_rgb.convert("L"))[0]) == [0, 255]
+
+    # 1-bit monochrome & CMYK TIFF/JPEG modes convert cleanly to 37 PNGs
+    mono = Image.new("1", (4, 2), 1)
+    mono_path = tmp_path / "mono.png"
+    mono.save(mono_path)
+    assert len(BitPlanesAnalyzer().run(_make_ctx(mono_path, tmp_path / "mono_out")).files) == 37
+
+    cmyk = Image.new("CMYK", (4, 2), (0, 255, 255, 0))
+    cmyk_path = tmp_path / "cmyk.tiff"
+    cmyk.save(cmyk_path)
+    assert len(BitPlanesAnalyzer().run(_make_ctx(cmyk_path, tmp_path / "cmyk_out"), ).files) == 37
+
+
+def test_oversized_image_rejected_before_load_is_called(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Valid 1x1 PNG file on disk, wrapped so header reports > MAX_IMAGE_PIXELS before load().
+    small_path = tmp_path / "small.png"
+    Image.new("RGB", (1, 1), (12, 34, 56)).save(small_path)
+
+    load_called = False
+    orig_load = Image.Image.load
+
+    def spy_load(self: Image.Image) -> object:
+        nonlocal load_called
+        load_called = True
+        return orig_load(self)
+
+    monkeypatch.setattr(Image.Image, "load", spy_load)
+
+    with Image.open(small_path) as img:
+        img._size = (12000, 10000)  # 120 MP > MAX_IMAGE_PIXELS
+        with pytest.raises(ImagePixelLimitError):
+            normalize_to_rgba(img, max_pixels=MAX_IMAGE_PIXELS)
+
+    assert load_called is False
+
+    # Also test validate_image_dimensions rejects empty dimensions cleanly.
+    with Image.open(small_path) as img:
+        img._size = (0, 10)
+        with pytest.raises(ValueError):
+            validate_image_dimensions(img)
+
+
+def test_large_image_generates_downscaled_previews_and_full_res_via_registry(
+    tmp_path: Path,
+) -> None:
+    # Width > 4096 triggers preview generation while preserving full-res 4100x32 outputs.
+    arr = np.zeros((32, 4100, 3), dtype=np.uint8)
+    arr[:, :2050, 0] = 0x01  # Red LSB set on left half
+    large_path = tmp_path / "wide_4100x32.png"
+    Image.fromarray(arr, mode="RGB").save(large_path, compress_level=1)
+
+    analyzer = get_default_registry().get("bitplanes")
+    ctx = _make_ctx(large_path, tmp_path)
+    result = run_analyzer(analyzer, ctx)
+
+    assert result.status == "nothing"
+    assert result.meta["previews_downscaled"] is True
+    assert result.meta["preview_dimensions"] == {"width": PREVIEW_MAX_SIDE, "height": 8}
+    assert len(result.meta["full_res_files"]) == 37
+    assert len(result.meta["preview_files"]) == 37
+    assert len(result.files) == 74
+
+    # Full resolution PNG remains 4100x32; preview PNG is downscaled to 1024x8.
+    with Image.open(ctx.result_dir / "bitplanes" / "r_bit_0.png") as full_im:
+        assert full_im.size == (4100, 32)
+    with Image.open(ctx.result_dir / "bitplanes" / "previews" / "r_bit_0.png") as prev_im:
+        assert prev_im.size == (PREVIEW_MAX_SIDE, 8)
+
+    tool_res = result.to_tool_result(submission_id="sub-161", tool="bitplanes", duration_ms=100)
+    assert tool_res.status == "ok"
+    assert len(tool_res.files) == 74
+    for rel in tool_res.files:
+        assert (ctx.result_dir / rel).is_file()
+
+
+def test_bounded_worker_concurrency_and_error_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analyzers import bitplanes as bp_mod
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    orig_stream = bp_mod._stream_bitplane_png
+
+    def wrapped_stream(*args: object, **kwargs: object) -> tuple[int, float]:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.01)
+            return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(bp_mod, "_stream_bitplane_png", wrapped_stream)
+    rgba = np.zeros((16, 16, 4), dtype=np.uint8)
+    bp_mod._write_view_set(rgba, tmp_path / "bp", "bitplanes", max_workers=3)
+    assert peak <= 3
+
+    # Non-image input returns status="error" cleanly.
+    bad = tmp_path / "not_an_image.png"
+    bad.write_bytes(b"definitely-not-a-png")
+    err_res = BitPlanesAnalyzer().run(_make_ctx(bad, tmp_path / "bad_out"))
+    assert err_res.status == "error"
+
+
+def test_repo_bitplane_sample_end_to_end(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    sample_dir = repo_root / "samples" / "bit-plane"
+    samples = sorted(sample_dir.glob("*.png"))
+    if not samples:
+        pytest.skip("Repository bit-plane samples not found")
+
+    lsb_only_red = False
+    for idx, sample_path in enumerate(samples):
+        ctx = _make_ctx(sample_path, tmp_path / f"s_{idx}")
+        result = BitPlanesAnalyzer().run(ctx)
+        assert result.status == "nothing"
+        assert len(result.files) == 37
+        if (
+            result.meta["plane_ones_ratio"]["r_bit_0"] > 0.1
+            and result.meta["plane_ones_ratio"]["g_bit_0"] == 0.0
+            and result.meta["plane_ones_ratio"]["b_bit_0"] == 0.0
+        ):
+            lsb_only_red = True
+
+    assert lsb_only_red is True
