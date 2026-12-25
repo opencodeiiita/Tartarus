@@ -25,6 +25,7 @@ from app.config import Settings
 from tests.concurrency_test_helpers import (
     BrokenSkipReasonAnalyzer,
     BrokenSupportsMimeAnalyzer,
+    CleanupSignalAnalyzer,
     CrashingAnalyzer,
     DelayedWriteAnalyzer,
     IsoFileSizeAnalyzer,
@@ -253,43 +254,64 @@ def test_case_b_cancellation_during_execution_terminates_child_process(
 def test_case_c_cancellation_during_timeout_cleanup_waits_for_reap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.analyzers import registry as reg_mod
-
-    orig_terminate = reg_mod._terminate_process_group
-    cleanup_entered = threading.Event()
-    allow_cleanup_finish = threading.Event()
-
-    def slow_terminate(process) -> None:
-        cleanup_entered.set()
-        allow_cleanup_finish.wait(timeout=5.0)
-        orig_terminate(process)
-
-    monkeypatch.setattr(reg_mod, "_terminate_process_group", slow_terminate)
-
     runner = BoundedAnalyzerRunner(max_concurrent=1)
     ctx = _make_ctx(tmp_path, "cancel_cleanup")
     cancel_event = threading.Event()
     pid_file = ctx.result_dir / "pid_cancel_cleanup.txt"
+    cleanup_file = ctx.result_dir / "cleanup_entered_cancel_cleanup.txt"
+    release_file = ctx.result_dir / "release_cleanup_cancel_cleanup.txt"
+
+    cleanup_entered = threading.Event()
+    allow_cleanup_finish = threading.Event()
+
+    if os.name != "posix":
+        # Windows TerminateProcess() does not deliver SIGTERM to Python handlers.
+        from app.analyzers import registry as reg_mod
+
+        orig_terminate = reg_mod._terminate_process_group
+
+        def slow_terminate(process) -> None:
+            cleanup_entered.set()
+            allow_cleanup_finish.wait(timeout=5.0)
+            orig_terminate(process)
+
+        monkeypatch.setattr(reg_mod, "_terminate_process_group", slow_terminate)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         fut = pool.submit(
-            runner.run, DelayedWriteAnalyzer(), ctx, cancel_event=cancel_event
+            runner.run, CleanupSignalAnalyzer(), ctx, cancel_event=cancel_event
         )
-        assert cleanup_entered.wait(timeout=20.0)
-        # Slot MUST remain occupied while timeout cleanup is still in progress.
-        assert runner.active_count == 1
-        cancel_event.set()
-        time.sleep(0.1)
-        assert runner.active_count == 1
+        try:
+            if os.name == "posix":
+                deadline = time.monotonic() + 15.0
+                while not cleanup_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert cleanup_file.exists()
+            else:
+                assert cleanup_entered.wait(timeout=20.0)
 
-        allow_cleanup_finish.set()
-        res = fut.result(timeout=10.0)
+            assert pid_file.exists()
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Slot MUST remain occupied while child cleanup is still in progress.
+            assert runner.active_count == 1
+            cancel_event.set()
+            time.sleep(0.05)
+            assert runner.active_count == 1
+        finally:
+            release_file.write_text("release", encoding="utf-8")
+            allow_cleanup_finish.set()
+
+        res = fut.result(timeout=15.0)
 
     assert res.status == "timeout"
     assert runner.active_count == 0
-    assert pid_file.exists()
-    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
     assert _wait_pid_dead(child_pid)
+
+    # Slot is available again only after child exit and cleanup completion.
+    ok_res = runner.run(IsoFileSizeAnalyzer(), _make_ctx(tmp_path, "post_case_c", b"ok"))
+    assert ok_res.status == "nothing"
+    assert ok_res.meta["size_bytes"] == 2
+    assert runner.active_count == 0
 
 
 def test_capacity_recovers_only_after_timed_out_process_exits(tmp_path: Path) -> None:

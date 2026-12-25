@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import time
 from typing import ClassVar
 
@@ -95,3 +96,31 @@ class BrokenSupportsMimeAnalyzer(BaseAnalyzer):
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         return AnalyzerResult(status="found", summary="should never run")
+
+
+class CleanupSignalAnalyzer(BaseAnalyzer):
+    """Signals when timeout cleanup starts (SIGTERM on POSIX) and waits to exit."""
+
+    name: ClassVar[str] = "cleanup_signal"
+    label: ClassVar[str] = "Cleanup Signal"
+    supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
+    timeout: ClassVar[float] = 5.0
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        pid_file = ctx.result_dir / f"pid_{ctx.submission_id}.txt"
+        cleanup_file = ctx.result_dir / f"cleanup_entered_{ctx.submission_id}.txt"
+        release_file = ctx.result_dir / f"release_cleanup_{ctx.submission_id}.txt"
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+        def _on_sigterm(_signum: int, _frame: object) -> None:
+            cleanup_file.write_text("cleanup-started", encoding="utf-8")
+            deadline = time.monotonic() + 2.0
+            while not release_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise SystemExit(143)
+
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _on_sigterm)
+
+        time.sleep(20.0)
+        return AnalyzerResult(status="found", summary="unreachable")
