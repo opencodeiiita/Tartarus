@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,6 +30,13 @@ from tests.concurrency_test_helpers import (
     IsoFileSizeAnalyzer,
     MarkerSleepAnalyzer,
 )
+
+
+@pytest.fixture(autouse=True)
+def _restore_default_concurrency_limit() -> Iterator[None]:
+    """Restore global concurrency limit after each test, including on failure."""
+    yield
+    configure_max_concurrent_analyzers(None)
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -384,6 +392,34 @@ def test_broken_supports_mime_isolated_and_healthy_plugin_still_runs(
     assert runner.active_count == 0
 
 
+def test_cancellation_before_slot_acquisition_never_acquires_or_spawns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = BoundedAnalyzerRunner(max_concurrent=1)
+    called = False
+
+    def fail_if_called(
+        analyzer, ctx: AnalyzerContext, *, cancel_event=None
+    ) -> AnalyzerResult:
+        nonlocal called
+        called = True
+        return AnalyzerResult(status="nothing", summary="unexpected")
+
+    monkeypatch.setattr("app.analyzers.concurrency.run_analyzer", fail_if_called)
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    res = runner.run(
+        IsoFileSizeAnalyzer(), _make_ctx(tmp_path, "pre_cancel"), cancel_event=cancel_event
+    )
+    assert res.status == "skipped"
+    assert res.summary == "Cancelled before execution"
+    assert not called
+    assert runner.active_count == 0
+    assert runner.waiting_count == 0
+    assert runner.peak_active == 0
+
+
 def test_reconfigure_while_busy_preserves_active_slots_and_blocks_waiting_caller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -391,16 +427,27 @@ def test_reconfigure_while_busy_preserves_active_slots_and_blocks_waiting_caller
     started_a = threading.Event()
     release_a = threading.Event()
     started_b = threading.Event()
+    obs_lock = threading.Lock()
+    obs_active = 0
+    obs_peak = 0
 
     def gated_run(
         analyzer, ctx: AnalyzerContext, *, cancel_event=None
     ) -> AnalyzerResult:
-        if ctx.submission_id == "slot_a":
-            started_a.set()
-            assert release_a.wait(timeout=5.0)
-        elif ctx.submission_id == "slot_b":
-            started_b.set()
-        return AnalyzerResult(status="found", summary=f"ok {ctx.submission_id}")
+        nonlocal obs_active, obs_peak
+        with obs_lock:
+            obs_active += 1
+            obs_peak = max(obs_peak, obs_active)
+        try:
+            if ctx.submission_id == "slot_a":
+                started_a.set()
+                assert release_a.wait(timeout=5.0)
+            elif ctx.submission_id == "slot_b":
+                started_b.set()
+            return AnalyzerResult(status="found", summary=f"ok {ctx.submission_id}")
+        finally:
+            with obs_lock:
+                obs_active -= 1
 
     monkeypatch.setattr("app.analyzers.concurrency.run_analyzer", gated_run)
 
@@ -434,6 +481,7 @@ def test_reconfigure_while_busy_preserves_active_slots_and_blocks_waiting_caller
         assert fut_b.result(timeout=2.0).status == "found"
 
     assert started_b.is_set()
+    assert obs_peak == 1
     assert runner.active_count == 0
     assert runner.waiting_count == 0
     assert runner.peak_active == 1
