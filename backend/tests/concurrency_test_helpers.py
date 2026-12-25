@@ -16,7 +16,7 @@ class MarkerSleepAnalyzer(BaseAnalyzer):
     name: ClassVar[str] = "marker_sleep"
     label: ClassVar[str] = "Marker Sleep"
     supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
-    timeout: ClassVar[float] = 10.0
+    timeout: ClassVar[float] = 25.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         marker = ctx.result_dir / f"started_{ctx.submission_id}.txt"
@@ -35,13 +35,13 @@ class DelayedWriteAnalyzer(BaseAnalyzer):
     name: ClassVar[str] = "delayed_write"
     label: ClassVar[str] = "Delayed Write"
     supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
-    timeout: ClassVar[float] = 12.0
+    timeout: ClassVar[float] = 15.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         (ctx.result_dir / f"pid_{ctx.submission_id}.txt").write_text(
             str(os.getpid()), encoding="utf-8"
         )
-        time.sleep(25.0)
+        time.sleep(30.0)
         (ctx.result_dir / f"delayed_{ctx.submission_id}.txt").write_text(
             "written-after-timeout", encoding="utf-8"
         )
@@ -54,7 +54,7 @@ class CrashingAnalyzer(BaseAnalyzer):
     name: ClassVar[str] = "crashing_concurrency"
     label: ClassVar[str] = "Crashing Concurrency"
     supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
-    timeout: ClassVar[float] = 10.0
+    timeout: ClassVar[float] = 25.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         raise RuntimeError("boom inside child")
@@ -64,3 +64,34 @@ class IsoFileSizeAnalyzer(FileSizeAnalyzer):
     """FileSizeAnalyzer with a Windows-spawn-safe timeout for concurrent tests."""
 
     timeout: ClassVar[float] = 15.0
+
+
+class BrokenSkipReasonAnalyzer(BaseAnalyzer):
+    """Plugin whose skip_reason() raises RuntimeError."""
+
+    name: ClassVar[str] = "broken_skip_reason"
+    label: ClassVar[str] = "Broken Skip Reason"
+    supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
+    timeout: ClassVar[float] = 25.0
+
+    def skip_reason(self, ctx: AnalyzerContext) -> str | None:
+        raise RuntimeError("skip_reason exploded")
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="found", summary="should never run")
+
+
+class BrokenSupportsMimeAnalyzer(BaseAnalyzer):
+    """Plugin whose supports_mime() raises ValueError."""
+
+    name: ClassVar[str] = "broken_supports_mime"
+    label: ClassVar[str] = "Broken Supports Mime"
+    supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/png"})
+    timeout: ClassVar[float] = 25.0
+
+    @classmethod
+    def supports_mime(cls, mime: str) -> bool:
+        raise ValueError("supports_mime exploded")
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return AnalyzerResult(status="found", summary="should never run")

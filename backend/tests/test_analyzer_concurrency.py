@@ -22,6 +22,8 @@ from app.analyzers import (
 )
 from app.config import Settings
 from tests.concurrency_test_helpers import (
+    BrokenSkipReasonAnalyzer,
+    BrokenSupportsMimeAnalyzer,
     CrashingAnalyzer,
     DelayedWriteAnalyzer,
     IsoFileSizeAnalyzer,
@@ -345,3 +347,136 @@ def test_run_analyzer_original_two_arg_signature_backward_compatible(
     res = run_analyzer(IsoFileSizeAnalyzer(), ctx)
     assert res.status == "nothing"
     assert res.meta["size_bytes"] == 5
+
+
+def test_broken_skip_reason_isolated_and_healthy_plugin_still_runs(
+    tmp_path: Path,
+) -> None:
+    runner = BoundedAnalyzerRunner(max_concurrent=1)
+    ctx = _make_ctx(tmp_path, "broken_skip", b"payload")
+
+    results = runner.run_all((BrokenSkipReasonAnalyzer(), IsoFileSizeAnalyzer()), ctx)
+
+    assert set(results) == {"broken_skip_reason", "file_size"}
+    assert results["broken_skip_reason"].status == "error"
+    assert "eligibility" in results["broken_skip_reason"].summary.lower()
+    assert results["file_size"].status == "nothing"
+    assert results["file_size"].meta["size_bytes"] == 7
+    assert runner.active_count == 0
+    assert runner.waiting_count == 0
+
+
+def test_broken_supports_mime_isolated_and_healthy_plugin_still_runs(
+    tmp_path: Path,
+) -> None:
+    runner = BoundedAnalyzerRunner(max_concurrent=1)
+    ctx = _make_ctx(tmp_path, "broken_mime", b"abc123")
+
+    results = runner.run_all(
+        (BrokenSupportsMimeAnalyzer(), IsoFileSizeAnalyzer()), ctx
+    )
+
+    assert set(results) == {"broken_supports_mime", "file_size"}
+    assert results["broken_supports_mime"].status == "error"
+    assert "eligibility" in results["broken_supports_mime"].summary.lower()
+    assert results["file_size"].status == "nothing"
+    assert results["file_size"].meta["size_bytes"] == 6
+    assert runner.active_count == 0
+
+
+def test_reconfigure_while_busy_preserves_active_slots_and_blocks_waiting_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = configure_max_concurrent_analyzers(1)
+    started_a = threading.Event()
+    release_a = threading.Event()
+    started_b = threading.Event()
+
+    def gated_run(
+        analyzer, ctx: AnalyzerContext, *, cancel_event=None
+    ) -> AnalyzerResult:
+        if ctx.submission_id == "slot_a":
+            started_a.set()
+            assert release_a.wait(timeout=5.0)
+        elif ctx.submission_id == "slot_b":
+            started_b.set()
+        return AnalyzerResult(status="found", summary=f"ok {ctx.submission_id}")
+
+    monkeypatch.setattr("app.analyzers.concurrency.run_analyzer", gated_run)
+
+    ctx_a = _make_ctx(tmp_path, "slot_a")
+    ctx_b = _make_ctx(tmp_path, "slot_b")
+    ctx_c = _make_ctx(tmp_path, "slot_c")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(run_analyzer_bounded, IsoFileSizeAnalyzer(), ctx_a)
+        assert started_a.wait(timeout=2.0)
+        assert runner.active_count == 1
+
+        fut_b = pool.submit(run_analyzer_bounded, IsoFileSizeAnalyzer(), ctx_b)
+        deadline = time.monotonic() + 2.0
+        while runner.waiting_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert runner.waiting_count == 1
+
+        # Reconfiguring while busy must preserve occupied slots and keep B blocked.
+        reconfigured = configure_max_concurrent_analyzers(1)
+        assert reconfigured is runner
+        with pytest.raises(ValueError, match="positive integer"):
+            configure_max_concurrent_analyzers(0)
+
+        assert not started_b.wait(timeout=0.15)
+        assert runner.active_count == 1
+        assert runner.peak_active == 1
+
+        release_a.set()
+        assert fut_a.result(timeout=2.0).status == "found"
+        assert fut_b.result(timeout=2.0).status == "found"
+
+    assert started_b.is_set()
+    assert runner.active_count == 0
+    assert runner.waiting_count == 0
+    assert runner.peak_active == 1
+
+    # Subsequent execution works normally after reconfiguration.
+    res_c = run_analyzer_bounded(IsoFileSizeAnalyzer(), ctx_c)
+    assert res_c.status == "found"
+    assert runner.active_count == 0
+
+
+def test_concurrent_run_all_calls_respect_shared_global_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = configure_max_concurrent_analyzers(1)
+    active_lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def tracking_run(
+        analyzer, ctx: AnalyzerContext, *, cancel_event=None
+    ) -> AnalyzerResult:
+        nonlocal active, peak
+        with active_lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with active_lock:
+            active -= 1
+        return AnalyzerResult(status="found", summary=ctx.submission_id)
+
+    monkeypatch.setattr("app.analyzers.concurrency.run_analyzer", tracking_run)
+
+    ctx_1 = _make_ctx(tmp_path, "batch_1")
+    ctx_2 = _make_ctx(tmp_path, "batch_2")
+    analyzers = (IsoFileSizeAnalyzer(), BrokenSkipReasonAnalyzer())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_analyzers_bounded, analyzers, ctx_1)
+        f2 = pool.submit(run_analyzers_bounded, analyzers, ctx_2)
+        r1 = f1.result(timeout=5.0)
+        r2 = f2.result(timeout=5.0)
+
+    assert len(r1) == 2 and len(r2) == 2
+    assert peak == 1
+    assert runner.peak_active == 1
+    assert runner.active_count == 0

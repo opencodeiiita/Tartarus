@@ -347,7 +347,21 @@ def run_analyzer(
     without leaving background execution running. Only exception types are
     logged so secrets such as ``ctx.password`` never leak into logs.
     """
-    reason = analyzer.skip_reason(ctx)
+    try:
+        reason = analyzer.skip_reason(ctx)
+    except Exception as exc:  # noqa: BLE001 - isolate broken supports_mime/skip_reason
+        error_type = type(exc).__name__
+        logger.error(
+            "Analyzer %s failed eligibility check with %s",
+            analyzer.name,
+            error_type,
+        )
+        return AnalyzerResult(
+            status="error",
+            summary=_bounded_summary(
+                analyzer.label, f" failed eligibility check ({error_type})"
+            ),
+        )
     if reason is not None:
         return AnalyzerResult(status="skipped", summary=reason)
 
