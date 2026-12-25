@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import struct
+import threading
+import time
+import zlib
 from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
+from app.analyzers import bitplanes as bitplanes_mod
 from app.analyzers.base import AnalyzerContext
 from app.analyzers.bitplanes import (
     CHANNELS,
@@ -118,9 +123,9 @@ class TestMathematicalBitExtraction:
             rel = f"bitplanes/remap_{idx}.png"
             assert rel in result["mandatory_files"]
             with Image.open(tmp_path / rel) as rimg:
-                assert rimg.mode == "P"
+                assert rimg.mode == "RGB"
                 assert rimg.size == (24, 24)
-                remap_arrays.append(np.asarray(rimg.convert("RGB"), dtype=np.uint8))
+                remap_arrays.append(np.asarray(rimg, dtype=np.uint8))
 
         for i in range(REMAP_COUNT):
             for j in range(i + 1, REMAP_COUNT):
@@ -422,3 +427,146 @@ class TestAnalyzerPluginIntegration:
         )
         assert manifest["mandatory_png_count"] == 37
         assert manifest["source_filename"] == "sample.png"
+
+
+def _build_16bit_gray_png_with_trns(rows: np.ndarray, trns_val: int) -> bytes:
+    """Build a valid 16-bit grayscale PNG (color type 0, bit depth 16) with tRNS."""
+    height, width = rows.shape
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 16, 0, 0, 0, 0)
+    trns = struct.pack(">H", trns_val)
+    raw_scanlines = b"".join(b"\x00" + rows[y].astype(">u2").tobytes() for y in range(height))
+    idat = zlib.compress(raw_scanlines)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"tRNS", trns)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+class TestMaintainerReviewRegressions:
+    """Focused regressions for all four PR #187 maintainer findings."""
+
+    def test_16bit_grayscale_png_trns_compared_before_downshift(
+        self, tmp_path: Path
+    ) -> None:
+        # tRNS is 0x0100 (256). Value 0x0101 (257) downshifts to 1 just like 256,
+        # so comparing after >> 8 would wrongly mark (0, 1) transparent.
+        pixels = np.array([[0x0100, 0x0101], [0x0000, 0xFFFF]], dtype=np.uint16)
+        png_path = tmp_path / "gray16_trns.png"
+        png_path.write_bytes(_build_16bit_gray_png_with_trns(pixels, trns_val=0x0100))
+
+        with Image.open(png_path) as loaded:
+            assert loaded.mode == "I;16"
+            assert loaded.info.get("transparency") == 0x0100
+            res = decompose(loaded, tmp_path / "out")
+
+        assert "tRNS" in res["manifest"]["alpha_policy"]
+        with Image.open(tmp_path / "out/bitplanes/a_bit_0.png") as a0:
+            a0_arr = np.asarray(a0.convert("L"))
+        with Image.open(tmp_path / "out/bitplanes/a_bit_7.png") as a7:
+            a7_arr = np.asarray(a7.convert("L"))
+
+        # (0, 0) == 0x0100 -> transparent (0); (0, 1), (1, 0), (1, 1) -> opaque (255)
+        expected_alpha = np.array([[0, 255], [255, 255]], dtype=np.uint8)
+        np.testing.assert_array_equal(a0_arr, expected_alpha)
+        np.testing.assert_array_equal(a7_arr, expected_alpha)
+
+    def test_oversized_image_rejected_before_load_is_called(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        img_path = tmp_path / "too_big.png"
+        Image.new("RGB", (20, 20), (10, 20, 30)).save(img_path)
+        result_dir = tmp_path / "out"
+        result_dir.mkdir()
+
+        load_called = False
+        orig_load = Image.Image.load
+
+        def spy_load(self: Image.Image):  # type: ignore[no-untyped-def]
+            nonlocal load_called
+            load_called = True
+            return orig_load(self)
+
+        monkeypatch.setattr(Image.Image, "load", spy_load)
+        monkeypatch.setattr(bitplanes_mod, "MAX_IMAGE_PIXELS", 100)
+
+        res = BitPlanesAnalyzer().run(
+            AnalyzerContext(
+                file_path=img_path,
+                result_dir=result_dir,
+                mime="image/png",
+                submission_id="sub-oversized",
+            )
+        )
+        assert res.status == "error"
+        assert "exceeds limit" in res.summary
+        assert load_called is False
+
+    def test_all_four_remaps_distinguish_high_bit_rgb_differences(
+        self, tmp_path: Path
+    ) -> None:
+        # All 6 distinct colours share the old 8-bit index ((R&7)<<5 | (G&7)<<2 | (B&3)) == 0.
+        # Pixel (0, 6) duplicates (0, 1) to verify deterministic consistency.
+        row = np.array(
+            [
+                [0, 0, 0],
+                [8, 0, 0],
+                [16, 0, 0],
+                [0, 8, 0],
+                [0, 0, 4],
+                [248, 248, 252],
+                [8, 0, 0],
+            ],
+            dtype=np.uint8,
+        )
+        img = Image.fromarray(row.reshape(1, 7, 3), mode="RGB")
+        decompose(img, tmp_path, seed=DEFAULT_SEED)
+
+        for idx in range(REMAP_COUNT):
+            with Image.open(tmp_path / f"bitplanes/remap_{idx}.png") as rimg:
+                assert rimg.mode == "RGB"
+                pixels = np.asarray(rimg, dtype=np.uint8).reshape(7, 3)
+
+            first_six = [tuple(int(c) for c in pixels[i]) for i in range(6)]
+            assert len(set(first_six)) == 6, f"Collision in remap_{idx}"
+            assert tuple(int(c) for c in pixels[6]) == first_six[1]
+
+    def test_bounded_outstanding_jobs_never_exceeds_limit_and_propagates_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        img = _make_synthetic_rgba(16, 16)
+        lock = threading.Lock()
+        in_flight = 0
+        peak_in_flight = 0
+        orig_encode = bitplanes_mod._encode_bit_plane_job
+
+        def tracked_encode(*args, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal in_flight, peak_in_flight
+            with lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                time.sleep(0.01)
+                return orig_encode(*args, **kwargs)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        monkeypatch.setattr(bitplanes_mod, "_encode_bit_plane_job", tracked_encode)
+        res = decompose(img, tmp_path / "bounded", max_outstanding_jobs=2)
+        assert res["manifest"]["mandatory_png_count"] == 37
+        assert 1 <= peak_in_flight <= 2
+
+        def failing_encode(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise OSError("simulated disk write failure")
+
+        monkeypatch.setattr(bitplanes_mod, "_encode_bit_plane_job", failing_encode)
+        with pytest.raises(OSError, match="simulated disk write failure"):
+            decompose(img, tmp_path / "failing", max_outstanding_jobs=2)

@@ -53,9 +53,9 @@ All outputs are written inside `ctx.result_dir` under `bitplanes/` using safe re
 
 Each pixel takes `(R & 1) * 255`, `(G & 1) * 255`, `(B & 1) * 255` as an `RGB` PNG. Alpha is explicitly excluded so transparency cannot contaminate RGB LSB patterns.
 
-### Deterministic Random-Palette Colour Remaps (`remap_0..3.png`)
+### Deterministic Full-RGB Colour Remaps (`remap_0..3.png`)
 
-Each pixel is quantized to an 8-bit palette index `(R & 7) << 5 | (G & 7) << 2 | (B & 3)` and assigned a 256-colour RGB palette generated with an isolated `numpy.random.default_rng(seed + idx)` instance (`DEFAULT_SEED = 20261226`, `idx in 0..3`). Global `random` / `np.random` state is never touched, guaranteeing identical outputs across runs and platforms.
+Each remap uses an isolated `numpy.random.default_rng(seed + idx)` (`DEFAULT_SEED = 20261226`, `idx in 0..3`) to generate three independent 256-entry permutation LUTs (one per R, G, B channel) and a random RGB channel-axis permutation. Because every channel LUT is bijective on `0..255`, distinct 24-bit `(R, G, B)` triples never collide, regardless of whether they differ in lower or higher bits. Outputs are written as `RGB` PNGs.
 
 ## 4. Image Modes, Transparency, and 16-Bit Policy
 
@@ -64,18 +64,18 @@ Each pixel is quantized to an 8-bit palette index `(R & 7) << 5 | (G & 7) << 2 |
 - **`RGBA`, `LA`, `RGBa`**: Alpha channel is preserved verbatim.
 - **`P`, `PA`**: Palette entries are expanded to RGBA; palette transparency (`image.info["transparency"]` or `PA`) is preserved in the Alpha channel.
 - **`RGB`, `L`, `1`**: Missing alpha is initialized to `255` (fully opaque).
-- **`I;16`, `I;16L`, `I;16B`, `I;16N`**: Quantized to 8-bit grayscale via `(np.clip(raw, 0, 65535).astype(np.uint16) >> 8)`, expanded to RGBA with opaque alpha, and flagged with `lossless_vs_source=False` and a warning noting that the lower 8 bits were omitted.
+- **`I;16`, `I;16L`, `I;16B`, `I;16N`**: Original 16-bit samples are compared against PNG `tRNS` (`image.info["transparency"]`) **before** downshifting so 16-bit grayscale transparency is preserved accurately without colliding values that share the same upper 8 bits. Samples are then quantized to 8-bit via `(np.clip(raw, 0, 65535).astype(np.uint16) >> 8)`, expanded to RGBA, and flagged with `lossless_vs_source=False` and a warning noting that the lower 8 bits were omitted.
 - **`I` (32-bit signed int)**: Values within `[0, 255]` map losslessly; values within `[0, 65535]` quantize via `>> 8`; values outside `[0, 65535]` are rejected with `ValueError`.
 - **`CMYK`, `YCbCr`, `HSV`, `LAB`**: Converted to RGBA with `lossless_vs_source=False` and a warning.
 - **Unsupported modes** (such as unbounded floating-point `F`): Rejected explicitly with `ValueError`.
 
 ## 5. Large Images, Memory Bounds, and Preview Generation
 
-- **Pixel limit**: `MAX_IMAGE_PIXELS = 100_000_000` (100 megapixels). Images exceeding this limit raise `ValueError` before allocating full RGBA buffers.
+- **Pixel limit**: `MAX_IMAGE_PIXELS = 100_000_000` (100 megapixels). `validate_image_dimensions()` validates header dimensions **before** calling `image.load()`, rejecting oversized images prior to allocating decoded pixel buffers.
 - **Large-image previews**: When `max(width, height) > 4096` (`PREVIEW_THRESHOLD_SIDE`), all 37 full-resolution PNGs are preserved at their exact original dimensions, and downscaled previews (`<= 1024 px` on the longest side) are generated in `bitplanes/previews/`.
-- **Performance design**:
+- **Performance & bounded memory design**:
   - Binary planes are packed directly via `np.packbits` into 1-bit Pillow images without intermediate 8-bit `L` copies.
-  - PNGs are encoded and written concurrently across a bounded `ThreadPoolExecutor` (`_PNG_COMPRESS_LEVEL = 1`) while computing SHA-256 digests in the same pass.
+  - PNG encoding uses a bounded `ThreadPoolExecutor` (`max_outstanding_jobs = max(1, min(max_workers, 4))`) with `wait(..., return_when=FIRST_COMPLETED)` so pending image buffers never accumulate unboundedly across all 37 jobs.
   - `contact_sheet.png` thumbnails are strided directly from in-memory arrays rather than re-opening 37 PNG files from disk.
 
 ## 6. Reconstruction Verification and Plane Statistics
@@ -92,4 +92,7 @@ uv run --locked pytest tests/test_bitplanes.py -v
 
 # Run the reproducible performance benchmark
 uv run --locked python scripts/benchmark_bitplanes.py --runs 3
+
+# Run the 100 MP high-entropy RGBA memory (RSS) benchmark
+uv run --locked python scripts/benchmark_100mp_rss.py
 ```

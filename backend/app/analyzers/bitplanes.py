@@ -8,7 +8,8 @@ import json
 import math
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -74,17 +75,12 @@ def _shannon_entropy_bits(zero_count: int, one_count: int, total: int) -> float:
     return -(p0 * math.log2(p0) + p1 * math.log2(p1))
 
 
-def normalize_to_rgba(
+def validate_image_dimensions(
     image: Image.Image,
     *,
     max_pixels: int = MAX_IMAGE_PIXELS,
-) -> tuple[np.ndarray, NormalizationInfo]:
-    """Normalize a Pillow image into an ``(H, W, 4)`` uint8 RGBA array.
-
-    Explicitly preserves palette transparency and applies documented ``>> 8``
-    quantization for 16-bit grayscale modes. Rejects unbounded float modes or
-    inputs exceeding ``max_pixels``.
-    """
+) -> tuple[int, int]:
+    """Validate image dimensions from header metadata before decoding pixels."""
     width, height = image.size
     if width <= 0 or height <= 0:
         raise ValueError("Image dimensions must be positive")
@@ -92,6 +88,21 @@ def normalize_to_rgba(
         raise ValueError(
             f"Image pixel count ({width * height:,}) exceeds limit ({max_pixels:,})"
         )
+    return width, height
+
+
+def normalize_to_rgba(
+    image: Image.Image,
+    *,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+) -> tuple[np.ndarray, NormalizationInfo]:
+    """Normalize a Pillow image into an ``(H, W, 4)`` uint8 RGBA array.
+
+    Explicitly preserves palette and 16-bit grayscale ``tRNS`` transparency
+    before downshifting, and rejects unbounded float modes or inputs exceeding
+    ``max_pixels``.
+    """
+    width, height = validate_image_dimensions(image, max_pixels=max_pixels)
 
     mode = image.mode
     if mode not in _SUPPORTED_MODES:
@@ -100,13 +111,25 @@ def normalize_to_rgba(
     warnings: list[str] = []
 
     if mode in {"I;16", "I;16L", "I;16B", "I;16N"}:
-        raw = np.asarray(image)
-        scaled = (np.clip(raw, 0, 65535).astype(np.uint16) >> 8).astype(np.uint8)
+        raw_u16 = np.clip(np.asarray(image), 0, 65535).astype(np.uint16)
+        trns = image.info.get("transparency")
+        if isinstance(trns, int) and 0 <= trns <= 65535:
+            alpha: np.ndarray | None = np.where(
+                raw_u16 == trns, np.uint8(0), np.uint8(255)
+            )
+            alpha_policy = (
+                "preserved 16-bit grayscale tRNS transparency before downshift"
+            )
+        else:
+            alpha = None
+            alpha_policy = "opaque (255) added for missing alpha channel"
+
+        scaled = (raw_u16 >> 8).astype(np.uint8)
         rgba = np.empty((height, width, 4), dtype=np.uint8)
         rgba[:, :, 0] = scaled
         rgba[:, :, 1] = scaled
         rgba[:, :, 2] = scaled
-        rgba[:, :, 3] = 255
+        rgba[:, :, 3] = 255 if alpha is None else alpha
         warnings.append(
             f"16-bit grayscale ({mode}) quantized to 8-bit via (value >> 8); lower 8 bits omitted."
         )
@@ -116,7 +139,7 @@ def normalize_to_rgba(
             original_height=height,
             effective_bit_depth=16,
             conversion_policy="16-bit grayscale shifted right by 8 bits (value >> 8) to 8-bit L, expanded to RGBA",
-            alpha_policy="opaque (255) added for missing alpha channel",
+            alpha_policy=alpha_policy,
             lossless_vs_source=False,
             warnings=tuple(warnings),
         )
@@ -358,6 +381,7 @@ def decompose(
     filename: str = "image",
     seed: int = DEFAULT_SEED,
     max_pixels: int = MAX_IMAGE_PIXELS,
+    max_outstanding_jobs: int | None = None,
     include_extras: bool = True,
     verify_from_disk: bool = False,
 ) -> dict[str, Any]:
@@ -389,50 +413,72 @@ def decompose(
         thumbs["ORIG"] = _make_thumb_from_array(rgba, "RGBA")
 
     max_workers = min(6, os.cpu_count() or 4)
-    futures: list[Any] = []
+    outstanding_limit = (
+        max(1, min(max_workers, 4))
+        if max_outstanding_jobs is None
+        else max_outstanding_jobs
+    )
+    if isinstance(outstanding_limit, bool) or outstanding_limit <= 0:
+        raise ValueError("max_outstanding_jobs must be a positive integer")
+
+    file_meta_map: dict[str, tuple[int, str]] = {}
+    pending: set[Future[list[tuple[Path, int, str]]]] = set()
     reconstructed_mismatch = 0
     reconstructed_max_diff = 0
     reconstructed_per_channel: dict[str, dict[str, Any]] = {}
 
+    def _drain_one() -> None:
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for fut in done:
+            pending.remove(fut)
+            for written_path, size_bytes, sha256_hex in fut.result():
+                rel_key = written_path.relative_to(output_dir).as_posix()
+                file_meta_map[rel_key] = (size_bytes, sha256_hex)
+
+    def _submit_bounded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        while len(pending) >= outstanding_limit:
+            _drain_one()
+        pending.add(pool.submit(fn, *args, **kwargs))
+
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        # 1. 32 binary bit-plane PNGs (4 channels x bits 0..7)
-        for ch_idx, ch_name in enumerate(CHANNELS):
-            channel = rgba[:, :, ch_idx]
-            reconstructed = np.zeros((height, width), dtype=np.uint8)
-            entropies: list[float] = []
+        try:
+            # 1. 32 binary bit-plane PNGs (4 channels x bits 0..7)
+            for ch_idx, ch_name in enumerate(CHANNELS):
+                channel = rgba[:, :, ch_idx]
+                reconstructed = np.zeros((height, width), dtype=np.uint8)
+                entropies: list[float] = []
 
-            for bit in range(8):
-                np.bitwise_and(channel, 1 << bit, out=plane_buf)
-                mask = plane_buf != 0
-                one_count = int(np.count_nonzero(mask))
-                zero_count = total_pixels - one_count
-                entropy = _shannon_entropy_bits(zero_count, one_count, total_pixels)
-                entropies.append(entropy)
+                for bit in range(8):
+                    np.bitwise_and(channel, 1 << bit, out=plane_buf)
+                    mask = plane_buf != 0
+                    one_count = int(np.count_nonzero(mask))
+                    zero_count = total_pixels - one_count
+                    entropy = _shannon_entropy_bits(zero_count, one_count, total_pixels)
+                    entropies.append(entropy)
 
-                reconstructed |= mask.astype(np.uint8) << bit
+                    reconstructed |= mask.astype(np.uint8) << bit
 
-                if include_extras:
-                    sampled_mask = (mask[::step, ::step].astype(np.uint8)) * 255
-                    thumbs[f"{ch_name}{bit}"] = ImageOps.contain(
-                        Image.fromarray(sampled_mask, mode="L").convert("RGB"),
-                        (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-                        method=Image.Resampling.NEAREST,
-                    )
+                    if include_extras:
+                        sampled_mask = (mask[::step, ::step].astype(np.uint8)) * 255
+                        thumbs[f"{ch_name}{bit}"] = ImageOps.contain(
+                            Image.fromarray(sampled_mask, mode="L").convert("RGB"),
+                            (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
+                            method=Image.Resampling.NEAREST,
+                        )
 
-                packed_bytes = np.packbits(mask, axis=1).tobytes()
-                rel = f"bitplanes/{ch_name}_bit_{bit}.png"
-                dest = output_dir / rel
-                plane_paths[(ch_name, bit)] = dest
-                mandatory_files.append(rel)
+                    packed_bytes = np.packbits(mask, axis=1).tobytes()
+                    rel = f"bitplanes/{ch_name}_bit_{bit}.png"
+                    dest = output_dir / rel
+                    plane_paths[(ch_name, bit)] = dest
+                    mandatory_files.append(rel)
 
-                prev_dest: Path | None = None
-                if preview_size is not None:
-                    prev_rel = f"bitplanes/previews/{ch_name}_bit_{bit}.png"
-                    prev_dest = output_dir / prev_rel
-                    preview_map[rel] = prev_rel
+                    prev_dest: Path | None = None
+                    if preview_size is not None:
+                        prev_rel = f"bitplanes/previews/{ch_name}_bit_{bit}.png"
+                        prev_dest = output_dir / prev_rel
+                        preview_map[rel] = prev_rel
 
-                futures.append(
-                    pool.submit(
+                    _submit_bounded(
                         _encode_bit_plane_job,
                         packed_bytes,
                         width,
@@ -441,111 +487,104 @@ def decompose(
                         prev_dest,
                         preview_size,
                     )
-                )
 
-                plane_stats[f"{ch_name}{bit}"] = {
-                    "channel": ch_name,
-                    "bit": bit,
-                    "zero_count": zero_count,
-                    "one_count": one_count,
-                    "zero_pct": round((zero_count / total_pixels) * 100.0, 4),
-                    "one_pct": round((one_count / total_pixels) * 100.0, 4),
-                    "entropy_bits": round(entropy, 6),
+                    plane_stats[f"{ch_name}{bit}"] = {
+                        "channel": ch_name,
+                        "bit": bit,
+                        "zero_count": zero_count,
+                        "one_count": one_count,
+                        "zero_pct": round((zero_count / total_pixels) * 100.0, 4),
+                        "one_pct": round((one_count / total_pixels) * 100.0, 4),
+                        "entropy_bits": round(entropy, 6),
+                    }
+
+                diff = np.abs(reconstructed.astype(np.int16) - channel.astype(np.int16))
+                ch_mismatches = int(np.count_nonzero(diff))
+                ch_max_diff = int(diff.max()) if total_pixels > 0 else 0
+                reconstructed_mismatch += ch_mismatches
+                reconstructed_max_diff = max(reconstructed_max_diff, ch_max_diff)
+                reconstructed_per_channel[ch_name] = {
+                    "mismatch_count": ch_mismatches,
+                    "max_abs_diff": ch_max_diff,
+                    "exact": ch_mismatches == 0,
                 }
 
-            diff = np.abs(reconstructed.astype(np.int16) - channel.astype(np.int16))
-            ch_mismatches = int(np.count_nonzero(diff))
-            ch_max_diff = int(diff.max()) if total_pixels > 0 else 0
-            reconstructed_mismatch += ch_mismatches
-            reconstructed_max_diff = max(reconstructed_max_diff, ch_max_diff)
-            reconstructed_per_channel[ch_name] = {
-                "mismatch_count": ch_mismatches,
-                "max_abs_diff": ch_max_diff,
-                "exact": ch_mismatches == 0,
-            }
+                channel_summaries[ch_name] = {
+                    "min": int(channel.min()),
+                    "max": int(channel.max()),
+                    "mean": round(float(channel.mean()), 4),
+                    "lsb_one_pct": plane_stats[f"{ch_name}0"]["one_pct"],
+                    "mean_plane_entropy_bits": round(sum(entropies) / 8.0, 6),
+                }
 
-            channel_summaries[ch_name] = {
-                "min": int(channel.min()),
-                "max": int(channel.max()),
-                "mean": round(float(channel.mean()), 4),
-                "lsb_one_pct": plane_stats[f"{ch_name}0"]["one_pct"],
-                "mean_plane_entropy_bits": round(sum(entropies) / 8.0, 6),
-            }
+            del plane_buf
 
-        # 2. Combined RGB LSB visualization (alpha excluded)
-        rgb_lsb_arr = ((rgba[:, :, :3] & 1) * 255).astype(np.uint8)
-        rgb_lsb_rel = "bitplanes/rgb_lsb.png"
-        rgb_lsb_path = output_dir / rgb_lsb_rel
-        mandatory_files.append(rgb_lsb_rel)
-        if include_extras:
-            thumbs["RGB_LSB"] = _make_thumb_from_array(rgb_lsb_arr, "RGB")
+            # 2. Combined RGB LSB visualization (alpha excluded)
+            rgb_lsb_arr = ((rgba[:, :, :3] & 1) * 255).astype(np.uint8)
+            rgb_lsb_rel = "bitplanes/rgb_lsb.png"
+            rgb_lsb_path = output_dir / rgb_lsb_rel
+            mandatory_files.append(rgb_lsb_rel)
+            if include_extras:
+                thumbs["RGB_LSB"] = _make_thumb_from_array(rgb_lsb_arr, "RGB")
 
-        prev_lsb_dest: Path | None = None
-        if preview_size is not None:
-            prev_lsb_rel = "bitplanes/previews/rgb_lsb.png"
-            prev_lsb_dest = output_dir / prev_lsb_rel
-            preview_map[rgb_lsb_rel] = prev_lsb_rel
+            prev_lsb_dest: Path | None = None
+            if preview_size is not None:
+                prev_lsb_rel = "bitplanes/previews/rgb_lsb.png"
+                prev_lsb_dest = output_dir / prev_lsb_rel
+                preview_map[rgb_lsb_rel] = prev_lsb_rel
 
-        futures.append(
-            pool.submit(
+            _submit_bounded(
                 _encode_and_write_png,
                 Image.fromarray(rgb_lsb_arr, mode="RGB"),
                 rgb_lsb_path,
                 preview_dest=prev_lsb_dest,
                 preview_size=preview_size,
             )
-        )
-        del rgb_lsb_arr
+            del rgb_lsb_arr
 
-        # 3. Four deterministic seeded random-palette colour remaps
-        remap_idx = (
-            ((rgba[:, :, 0] & 0x07) << 5)
-            | ((rgba[:, :, 1] & 0x07) << 2)
-            | (rgba[:, :, 2] & 0x03)
-        ).astype(np.uint8)
-        remap_seeds: list[int] = []
-        for idx in range(REMAP_COUNT):
-            remap_seed = seed + idx
-            remap_seeds.append(remap_seed)
-            rng = np.random.default_rng(remap_seed)
-            palette = rng.integers(0, 256, size=256 * 3, dtype=np.uint8).tolist()
-            remap_img = Image.fromarray(remap_idx, mode="P")
-            remap_img.putpalette(palette)
+            # 3. Four deterministic seeded full-RGB colour remaps (zero 8-bit collisions)
+            remap_seeds: list[int] = []
+            for idx in range(REMAP_COUNT):
+                remap_seed = seed + idx
+                remap_seeds.append(remap_seed)
+                rng = np.random.default_rng(remap_seed)
+                luts = [rng.permutation(256).astype(np.uint8) for _ in range(3)]
+                ch_order = rng.permutation(3)
 
-            if include_extras:
-                sampled_p = Image.fromarray(remap_idx[::step, ::step], mode="P")
-                sampled_p.putpalette(palette)
-                thumbs[f"REMAP_{idx}"] = ImageOps.contain(
-                    sampled_p.convert("RGB"),
-                    (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-                    method=Image.Resampling.NEAREST,
-                )
+                remap_arr = np.empty((height, width, 3), dtype=np.uint8)
+                for src_ch in range(3):
+                    dst_ch = int(ch_order[src_ch])
+                    remap_arr[:, :, dst_ch] = luts[src_ch][rgba[:, :, src_ch]]
 
-            rel = f"bitplanes/remap_{idx}.png"
-            dest = output_dir / rel
-            mandatory_files.append(rel)
-            prev_dest = None
-            if preview_size is not None:
-                prev_rel = f"bitplanes/previews/remap_{idx}.png"
-                prev_dest = output_dir / prev_rel
-                preview_map[rel] = prev_rel
+                if include_extras:
+                    thumbs[f"REMAP_{idx}"] = _make_thumb_from_array(remap_arr, "RGB")
 
-            futures.append(
-                pool.submit(
+                remap_img = Image.fromarray(remap_arr, mode="RGB")
+                del remap_arr
+
+                rel = f"bitplanes/remap_{idx}.png"
+                dest = output_dir / rel
+                mandatory_files.append(rel)
+                prev_dest = None
+                if preview_size is not None:
+                    prev_rel = f"bitplanes/previews/remap_{idx}.png"
+                    prev_dest = output_dir / prev_rel
+                    preview_map[rel] = prev_rel
+
+                _submit_bounded(
                     _encode_and_write_png,
                     remap_img,
                     dest,
                     preview_dest=prev_dest,
                     preview_size=preview_size,
                 )
-            )
-        del remap_idx
 
-        file_meta_map: dict[str, tuple[int, str]] = {}
-        for fut in futures:
-            for written_path, size_bytes, sha256_hex in fut.result():
-                rel_key = written_path.relative_to(output_dir).as_posix()
-                file_meta_map[rel_key] = (size_bytes, sha256_hex)
+            while pending:
+                _drain_one()
+        except BaseException:
+            for fut in pending:
+                fut.cancel()
+            raise
 
     # 4. Reconstruction verification
     if verify_from_disk:
@@ -617,7 +656,7 @@ def decompose(
         "preview_map": preview_map,
         "random_seed": seed,
         "palette_configuration": {
-            "index_mapping": "((R & 0x07) << 5) | ((G & 0x07) << 2) | (B & 0x03)",
+            "index_mapping": "bijective 24-bit RGB per-channel permutation LUTs + channel-axis permutation",
             "remap_seeds": remap_seeds,
         },
         "warnings": list(norm_info.warnings),
@@ -691,6 +730,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
             with Image.open(ctx.file_path) as img:
+                validate_image_dimensions(img, max_pixels=MAX_IMAGE_PIXELS)
                 img.load()
                 result_data = decompose(
                     img,
