@@ -272,3 +272,112 @@ def test_detects_trailing_data_after_iend_in_repo_zip_samples(
         assert res.status == "found"
         assert res.meta["trailing_bytes"] > 0
         assert "trailing bytes after IEND" in res.summary
+
+
+def test_ztxt_latin1_and_itxt_utf8_decoding(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.analyzers.png_chunks.run_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("pngcheck")),
+    )
+    ztxt_latin1 = b"Label\x00\x00" + zlib.compress("café".encode("latin-1"))
+    itxt_utf8 = b"Title\x00\x01\x00en\x00\x00" + zlib.compress("café".encode())
+    img = tmp_path / "encodings.png"
+    img.write_bytes(
+        _build_minimal_png(
+            extra_chunks=[
+                (b"zTXt", ztxt_latin1, None),
+                (b"iTXt", itxt_utf8, None),
+            ]
+        )
+    )
+
+    res = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res", mime="image/png")
+    )
+    assert res.status == "found"
+    assert res.meta["text_chunks"][0]["text"] == "café"
+    assert res.meta["text_chunks"][0]["incomplete_stream"] is False
+    assert res.meta["text_chunks"][1]["text"] == "café"
+    assert res.meta["text_chunks"][1]["incomplete_stream"] is False
+
+
+def test_incomplete_compressed_stream_flagged_and_distinguished_from_size_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.analyzers import png_chunks as pc_mod
+
+    monkeypatch.setattr(
+        "app.analyzers.png_chunks.run_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("pngcheck")),
+    )
+
+    # Remove the last 4 bytes of a valid zlib stream so zlib outputs "hello" without eof=True.
+    incomplete_zlib = zlib.compress(b"hello")[:-4]
+    ztxt_incomplete = b"Trunc\x00\x00" + incomplete_zlib
+    img_inc = tmp_path / "incomplete_zlib.png"
+    img_inc.write_bytes(_build_minimal_png(extra_chunks=[(b"zTXt", ztxt_incomplete, None)]))
+
+    res_inc = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img_inc, result_dir=tmp_path / "res_inc", mime="image/png")
+    )
+    assert res_inc.status == "found"
+    assert res_inc.meta["text_chunks"][0]["incomplete_stream"] is True
+    assert res_inc.meta["text_chunks"][0]["truncated"] is False
+    assert "incomplete compressed stream" in res_inc.summary
+
+    # Complete zlib stream larger than preview limit -> flagged as size-truncated, not incomplete.
+    monkeypatch.setattr(pc_mod, "_MAX_TEXT_DECOMPRESS_BYTES", 32)
+    ztxt_big = b"Large\x00\x00" + zlib.compress(b"A" * 128)
+    img_big = tmp_path / "limit_zlib.png"
+    img_big.write_bytes(_build_minimal_png(extra_chunks=[(b"zTXt", ztxt_big, None)]))
+
+    res_big = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img_big, result_dir=tmp_path / "res_big", mime="image/png")
+    )
+    assert res_big.status == "found"
+    assert res_big.meta["text_chunks"][0]["truncated"] is True
+    assert res_big.meta["text_chunks"][0]["incomplete_stream"] is False
+    assert "exceeded preview limit" in res_big.summary
+
+
+def test_png_with_only_iend_reports_missing_mandatory_chunks_when_pngcheck_absent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "app.analyzers.png_chunks.run_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("pngcheck")),
+    )
+    iend_crc = zlib.crc32(b"IEND") & 0xFFFFFFFF
+    iend_only = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 0) + b"IEND" + struct.pack(">I", iend_crc)
+    img = tmp_path / "only_iend.png"
+    img.write_bytes(iend_only)
+
+    res = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res_iend", mime="image/png")
+    )
+    assert res.status == "found"
+    assert res.meta["missing_ihdr"] is True
+    assert res.meta["missing_idat"] is True
+    assert "missing mandatory IHDR chunk" in res.summary
+    assert "missing mandatory IDAT chunk" in res.summary
+
+
+def test_bounds_metadata_for_thousands_of_tiny_chunks(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.analyzers.png_chunks.run_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("pngcheck")),
+    )
+    # Build 1,200 tiny 0-byte IDAT chunks (> _MAX_STORED_CHUNKS=512).
+    empty_idat = (b"IDAT", b"", None)
+    png_bytes = _build_minimal_png(extra_chunks=[empty_idat] * 1200)
+    img = tmp_path / "many_chunks.png"
+    img.write_bytes(png_bytes)
+
+    res = PngChunksAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res_many", mime="image/png")
+    )
+    assert res.status == "nothing"
+    assert res.meta["chunk_count"] == 1203
+    assert res.meta["chunks_truncated_in_meta"] is True
+    assert len(res.meta["chunks"]) == 512
+    assert "showing first 512 of 1203 chunks" in res.output

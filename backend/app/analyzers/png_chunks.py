@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import os
 import re
 import struct
 import zlib
 from dataclasses import dataclass
+from pathlib import Path
 from stat import S_ISREG
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
@@ -48,8 +51,13 @@ STANDARD_PNG_CHUNKS = frozenset(
 
 TEXT_CHUNK_TYPES = frozenset({"tEXt", "zTXt", "iTXt"})
 _MAX_TEXT_DECOMPRESS_BYTES = 2 * 1024 * 1024
+_MAX_TEXT_CHUNK_BYTES = 2 * 1024 * 1024
 _MAX_TEXT_PREVIEW_CHARS = 500
 _MAX_TRAILER_PREVIEW_BYTES = 32
+_CRC_READ_BLOCK_BYTES = 64 * 1024
+_MAX_STORED_CHUNKS = 512
+_MAX_STORED_TEXT_CHUNKS = 200
+_MAX_STORED_ANOMALIES = 100
 
 _PNGCHECK_CHUNK_RE = re.compile(
     r"^\s*chunk\s+(?P<type>.{4})\s+at\s+offset\s+(?P<offset>0x[0-9a-fA-F]+),\s+length\s+(?P<length>\d+)",
@@ -61,14 +69,32 @@ _PNGCHECK_AFTER_IEND_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class DecompressedText:
+    """Outcome of bounded zlib decompression for zTXt/iTXt payloads."""
+
+    text: str
+    truncated_by_limit: bool
+    incomplete_stream: bool
+
+
+@dataclass(frozen=True)
 class ParsedPng:
-    """Structured result of pure-Python PNG chunk inspection."""
+    """Structured result of streaming Python PNG chunk inspection."""
 
     chunks: list[dict[str, Any]]
+    chunk_count: int
+    chunks_truncated_in_meta: bool
     text_chunks: list[dict[str, Any]]
+    text_chunk_count: int
     non_standard_chunks: list[str]
+    non_standard_count: int
     bad_crc_chunks: list[str]
+    bad_crc_count: int
     ihdr_crc_mismatch: bool
+    missing_ihdr: bool
+    missing_idat: bool
+    ihdr_not_first: bool
+    invalid_ihdr_length: bool
     dimensions: dict[str, int] | None
     trailing_bytes: int
     trailing_offset: int | None
@@ -77,20 +103,39 @@ class ParsedPng:
     truncated: bool
 
 
-def _decompress_bounded(raw: bytes) -> str:
-    """Decompress a zlib stream with an upper bound to avoid zip bombs."""
+def _decompress_bounded(raw: bytes, *, encoding: str) -> DecompressedText:
+    """Decompress a zlib stream with a size bound and explicit EOF verification."""
     if len(raw) == 0:
-        return ""
+        return DecompressedText(
+            text="",
+            truncated_by_limit=False,
+            incomplete_stream=True,
+        )
+
     decompressor = zlib.decompressobj()
     out = decompressor.decompress(raw, _MAX_TEXT_DECOMPRESS_BYTES)
-    if decompressor.unconsumed_tail:
-        text = out.decode("utf-8", errors="replace")
-        return f"{text[:_MAX_TEXT_PREVIEW_CHARS]}... [truncated]"
-    return out.decode("utf-8", errors="replace")
+    truncated_by_limit = bool(decompressor.unconsumed_tail)
+    if not truncated_by_limit:
+        out += decompressor.flush()
+    incomplete_stream = (not truncated_by_limit) and (not decompressor.eof)
+
+    text = out.decode(encoding, errors="replace")
+    if truncated_by_limit:
+        text = f"{text[:_MAX_TEXT_PREVIEW_CHARS]}... [truncated at preview limit]"
+    elif incomplete_stream:
+        text = f"{text[:_MAX_TEXT_PREVIEW_CHARS]} [incomplete compressed stream]"
+    else:
+        text = text[:_MAX_TEXT_PREVIEW_CHARS]
+
+    return DecompressedText(
+        text=text,
+        truncated_by_limit=truncated_by_limit,
+        incomplete_stream=incomplete_stream,
+    )
 
 
 def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[str, Any] | None:
-    """Decode a PNG tEXt, zTXt, or iTXt payload into keyword and text fields."""
+    """Decode PNG tEXt/zTXt (Latin-1) and iTXt (UTF-8) payloads into keyword and text."""
     if chunk_type == "tEXt":
         keyword_raw, sep, value_raw = chunk_data.partition(b"\x00")
         if not sep:
@@ -103,6 +148,8 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
             "keyword": keyword,
             "text": text[:_MAX_TEXT_PREVIEW_CHARS],
             "compressed": False,
+            "truncated": False,
+            "incomplete_stream": False,
         }
 
     if chunk_type == "zTXt":
@@ -111,26 +158,34 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
             return None
         keyword = keyword_raw.decode("latin-1", errors="replace")
         comp_method = rest[0]
+        truncated_by_limit = False
+        incomplete_stream = False
         if comp_method != 0:
             text = f"[unsupported compression method {comp_method}]"
         else:
             try:
-                text = _decompress_bounded(rest[1:])
+                decompressed = _decompress_bounded(rest[1:], encoding="latin-1")
+                text = decompressed.text
+                truncated_by_limit = decompressed.truncated_by_limit
+                incomplete_stream = decompressed.incomplete_stream
             except zlib.error:
                 text = "[corrupt compressed zTXt payload]"
+                incomplete_stream = True
         return {
             "index": index,
             "type": chunk_type,
             "keyword": keyword,
-            "text": text[:_MAX_TEXT_PREVIEW_CHARS],
+            "text": text,
             "compressed": True,
+            "truncated": truncated_by_limit,
+            "incomplete_stream": incomplete_stream,
         }
 
     if chunk_type == "iTXt":
         keyword_raw, sep, rest = chunk_data.partition(b"\x00")
         if not sep or len(rest) < 2:
             return None
-        keyword = keyword_raw.decode("utf-8", errors="replace")
+        keyword = keyword_raw.decode("latin-1", errors="replace")
         comp_flag = rest[0]
         comp_method = rest[1]
         after_flags = rest[2:]
@@ -140,22 +195,30 @@ def _decode_text_chunk(chunk_type: str, chunk_data: bytes, index: int) -> dict[s
         _, sep2, text_raw = after_lang.partition(b"\x00")
         if not sep2:
             return None
+        truncated_by_limit = False
+        incomplete_stream = False
         if comp_flag == 1:
             if comp_method != 0:
                 text = f"[unsupported compression method {comp_method}]"
             else:
                 try:
-                    text = _decompress_bounded(text_raw)
+                    decompressed = _decompress_bounded(text_raw, encoding="utf-8")
+                    text = decompressed.text
+                    truncated_by_limit = decompressed.truncated_by_limit
+                    incomplete_stream = decompressed.incomplete_stream
                 except zlib.error:
                     text = "[corrupt compressed iTXt payload]"
+                    incomplete_stream = True
         else:
-            text = text_raw.decode("utf-8", errors="replace")
+            text = text_raw.decode("utf-8", errors="replace")[:_MAX_TEXT_PREVIEW_CHARS]
         return {
             "index": index,
             "type": chunk_type,
             "keyword": keyword,
-            "text": text[:_MAX_TEXT_PREVIEW_CHARS],
+            "text": text,
             "compressed": comp_flag == 1,
+            "truncated": truncated_by_limit,
+            "incomplete_stream": incomplete_stream,
         }
 
     return None
@@ -169,15 +232,63 @@ def _format_trailer_preview(trailing: bytes) -> str:
     return f"{hex_part} | {ascii_part}"
 
 
-def parse_png_chunks(data: bytes) -> ParsedPng:
-    """Parse every PNG chunk in *data*, checking CRC-32 values and trailing bytes."""
-    if len(data) < len(PNG_SIGNATURE) or data[: len(PNG_SIGNATURE)] != PNG_SIGNATURE:
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
+    """Read *size* bytes or fewer if EOF is reached early."""
+    if size <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        part = stream.read(remaining)
+        if not part:
+            break
+        chunks.append(part)
+        remaining -= len(part)
+    return b"".join(chunks)
+
+
+def _crc_and_capture(
+    stream: BinaryIO,
+    raw_type: bytes,
+    length: int,
+    *,
+    capture_limit: int,
+) -> tuple[int, bytes | None, bool]:
+    """Stream chunk payload in 64 KiB blocks to compute CRC-32 with O(1) memory."""
+    crc = zlib.crc32(raw_type)
+    captured: bytearray | None = bytearray() if length <= capture_limit else None
+    remaining = length
+    while remaining > 0:
+        block = stream.read(min(_CRC_READ_BLOCK_BYTES, remaining))
+        if not block:
+            return 0, None, True
+        crc = zlib.crc32(block, crc)
+        if captured is not None:
+            captured.extend(block)
+        remaining -= len(block)
+    return crc & 0xFFFFFFFF, bytes(captured) if captured is not None else None, False
+
+
+def _parse_png_stream(stream: BinaryIO, total_len: int) -> ParsedPng:
+    """Stream every chunk in a PNG binary stream with bounded metadata storage."""
+    sig = _read_exact(stream, len(PNG_SIGNATURE))
+    if sig != PNG_SIGNATURE:
         raise ValueError("File does not have a valid PNG signature")
 
     chunks: list[dict[str, Any]] = []
+    chunk_count = 0
+    chunks_truncated_in_meta = False
     text_chunks: list[dict[str, Any]] = []
+    text_chunk_count = 0
     non_standard_chunks: list[str] = []
+    non_standard_count = 0
     bad_crc_chunks: list[str] = []
+    bad_crc_count = 0
+
+    has_ihdr = False
+    has_idat = False
+    ihdr_not_first = False
+    invalid_ihdr_length = False
     ihdr_crc_mismatch = False
     dimensions: dict[str, int] | None = None
     trailing_bytes = 0
@@ -187,58 +298,105 @@ def parse_png_chunks(data: bytes) -> ParsedPng:
     truncated = False
 
     offset = len(PNG_SIGNATURE)
-    total_len = len(data)
-
     while offset < total_len:
-        if offset + 12 > total_len:
+        header = _read_exact(stream, 8)
+        if len(header) < 8:
             truncated = True
             break
 
-        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        length = struct.unpack(">I", header[:4])[0]
         if offset + 12 + length > total_len:
             truncated = True
             break
 
-        raw_type = data[offset + 4 : offset + 8]
+        raw_type = header[4:8]
         chunk_type = raw_type.decode("latin-1", errors="replace")
-        chunk_data = data[offset + 8 : offset + 8 + length]
-        stored_crc = struct.unpack(
-            ">I", data[offset + 8 + length : offset + 12 + length]
-        )[0]
-        expected_crc = zlib.crc32(data[offset + 4 : offset + 8 + length]) & 0xFFFFFFFF
+
+        capture_limit = 0
+        if chunk_type == "IHDR":
+            capture_limit = 64
+        elif chunk_type in TEXT_CHUNK_TYPES:
+            capture_limit = _MAX_TEXT_CHUNK_BYTES
+
+        expected_crc, chunk_data, eof_in_payload = _crc_and_capture(
+            stream,
+            raw_type,
+            length,
+            capture_limit=capture_limit,
+        )
+        if eof_in_payload:
+            truncated = True
+            break
+
+        crc_bytes = _read_exact(stream, 4)
+        if len(crc_bytes) < 4:
+            truncated = True
+            break
+        stored_crc = struct.unpack(">I", crc_bytes)[0]
         crc_valid = stored_crc == expected_crc
         standard = chunk_type in STANDARD_PNG_CHUNKS
-        index = len(chunks)
+        index = chunk_count
+        chunk_count += 1
 
-        if chunk_type == "IHDR" and length >= 13 and dimensions is None:
-            width, height = struct.unpack(">II", chunk_data[:8])
-            dimensions = {"width": width, "height": height}
-            if not crc_valid:
-                ihdr_crc_mismatch = True
+        if chunk_type == "IHDR":
+            if not has_ihdr:
+                has_ihdr = True
+                if index != 0:
+                    ihdr_not_first = True
+                if length != 13:
+                    invalid_ihdr_length = True
+                elif chunk_data is not None and len(chunk_data) >= 8:
+                    width, height = struct.unpack(">II", chunk_data[:8])
+                    dimensions = {"width": width, "height": height}
+                if not crc_valid:
+                    ihdr_crc_mismatch = True
+        elif chunk_type == "IDAT":
+            has_idat = True
 
         if not crc_valid:
-            bad_crc_chunks.append(chunk_type)
+            bad_crc_count += 1
+            if len(bad_crc_chunks) < _MAX_STORED_ANOMALIES:
+                bad_crc_chunks.append(chunk_type)
         if not standard:
-            non_standard_chunks.append(chunk_type)
+            non_standard_count += 1
+            if len(non_standard_chunks) < _MAX_STORED_ANOMALIES:
+                non_standard_chunks.append(chunk_type)
 
-        chunks.append(
-            {
-                "index": index,
-                "offset": offset,
-                "offset_hex": f"0x{offset:08x}",
-                "type": chunk_type,
-                "length": length,
-                "stored_crc": f"0x{stored_crc:08x}",
-                "expected_crc": f"0x{expected_crc:08x}",
-                "crc_valid": crc_valid,
-                "standard": standard,
-            }
-        )
+        if len(chunks) < _MAX_STORED_CHUNKS:
+            chunks.append(
+                {
+                    "index": index,
+                    "offset": offset,
+                    "offset_hex": f"0x{offset:08x}",
+                    "type": chunk_type,
+                    "length": length,
+                    "stored_crc": f"0x{stored_crc:08x}",
+                    "expected_crc": f"0x{expected_crc:08x}",
+                    "crc_valid": crc_valid,
+                    "standard": standard,
+                }
+            )
+        else:
+            chunks_truncated_in_meta = True
 
         if chunk_type in TEXT_CHUNK_TYPES:
-            decoded = _decode_text_chunk(chunk_type, chunk_data, index)
-            if decoded is not None:
-                text_chunks.append(decoded)
+            text_chunk_count += 1
+            if chunk_data is not None and len(text_chunks) < _MAX_STORED_TEXT_CHUNKS:
+                decoded = _decode_text_chunk(chunk_type, chunk_data, index)
+                if decoded is not None:
+                    text_chunks.append(decoded)
+            elif chunk_data is None and len(text_chunks) < _MAX_STORED_TEXT_CHUNKS:
+                text_chunks.append(
+                    {
+                        "index": index,
+                        "type": chunk_type,
+                        "keyword": "",
+                        "text": f"[text chunk skipped: {length} bytes exceeds limit]",
+                        "compressed": chunk_type in {"zTXt", "iTXt"},
+                        "truncated": True,
+                        "incomplete_stream": False,
+                    }
+                )
 
         offset += 12 + length
         if chunk_type == "IEND":
@@ -246,15 +404,25 @@ def parse_png_chunks(data: bytes) -> ParsedPng:
             trailing_bytes = total_len - offset
             if trailing_bytes > 0:
                 trailing_offset = offset
-                trailing_preview = _format_trailer_preview(data[offset:])
+                sample = _read_exact(stream, _MAX_TRAILER_PREVIEW_BYTES)
+                trailing_preview = _format_trailer_preview(sample)
             break
 
     return ParsedPng(
         chunks=chunks,
+        chunk_count=chunk_count,
+        chunks_truncated_in_meta=chunks_truncated_in_meta,
         text_chunks=text_chunks,
+        text_chunk_count=text_chunk_count,
         non_standard_chunks=non_standard_chunks,
+        non_standard_count=non_standard_count,
         bad_crc_chunks=bad_crc_chunks,
+        bad_crc_count=bad_crc_count,
         ihdr_crc_mismatch=ihdr_crc_mismatch,
+        missing_ihdr=not has_ihdr,
+        missing_idat=not has_idat,
+        ihdr_not_first=ihdr_not_first,
+        invalid_ihdr_length=invalid_ihdr_length,
         dimensions=dimensions,
         trailing_bytes=trailing_bytes,
         trailing_offset=trailing_offset,
@@ -264,6 +432,20 @@ def parse_png_chunks(data: bytes) -> ParsedPng:
     )
 
 
+def parse_png_chunks(data: bytes) -> ParsedPng:
+    """Parse every PNG chunk in *data*, checking CRC-32 values and trailing bytes."""
+    return _parse_png_stream(io.BytesIO(data), total_len=len(data))
+
+
+def parse_png_file(path: Path) -> ParsedPng:
+    """Stream-parse a PNG file from disk without buffering large payloads in memory."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        total_len = fh.tell()
+        fh.seek(0, os.SEEK_SET)
+        return _parse_png_stream(fh, total_len=total_len)
+
+
 def parse_pngcheck_output(
     stdout: str,
     stderr: str,
@@ -271,9 +453,10 @@ def parse_pngcheck_output(
     *,
     timed_out: bool = False,
 ) -> dict[str, Any]:
-    """Extract chunks, error notices, and trailing-byte clues from ``pngcheck -v``."""
+    """Extract bounded chunk listings, error notices, and trailer clues from pngcheck -v."""
     combined = "\n".join(part for part in (stdout, stderr) if part).splitlines()
     chunks: list[dict[str, Any]] = []
+    chunk_count = 0
     errors: list[str] = []
     after_iend_bytes: int | None = None
     summary_line: str | None = None
@@ -285,13 +468,15 @@ def parse_pngcheck_output(
 
         chunk_match = _PNGCHECK_CHUNK_RE.match(raw_line)
         if chunk_match:
-            chunks.append(
-                {
-                    "type": chunk_match.group("type"),
-                    "offset": chunk_match.group("offset"),
-                    "length": int(chunk_match.group("length")),
-                }
-            )
+            chunk_count += 1
+            if len(chunks) < _MAX_STORED_CHUNKS:
+                chunks.append(
+                    {
+                        "type": chunk_match.group("type"),
+                        "offset": chunk_match.group("offset"),
+                        "length": int(chunk_match.group("length")),
+                    }
+                )
             continue
 
         trailer_match = _PNGCHECK_AFTER_IEND_RE.search(line)
@@ -299,7 +484,8 @@ def parse_pngcheck_output(
             byte_str = trailer_match.group("bytes")
             if byte_str is not None:
                 after_iend_bytes = int(byte_str)
-            errors.append(line)
+            if len(errors) < _MAX_STORED_ANOMALIES:
+                errors.append(line)
             continue
 
         if line.startswith("File: "):
@@ -324,13 +510,15 @@ def parse_pngcheck_output(
                 )
             )
         ):
-            errors.append(line)
+            if len(errors) < _MAX_STORED_ANOMALIES:
+                errors.append(line)
             continue
 
     return {
         "available": True,
         "returncode": returncode,
         "timed_out": timed_out,
+        "chunk_count": chunk_count,
         "chunks": chunks,
         "errors": errors,
         "after_iend_bytes": after_iend_bytes,
@@ -350,14 +538,23 @@ def _build_findings(parsed: ParsedPng, pngcheck_info: dict[str, Any]) -> list[st
         else:
             findings.append("IHDR CRC mismatch")
 
+    if parsed.missing_ihdr:
+        findings.append("missing mandatory IHDR chunk")
+    elif parsed.ihdr_not_first:
+        findings.append("IHDR chunk must appear first")
+    if parsed.invalid_ihdr_length:
+        findings.append("invalid IHDR chunk length")
+    if parsed.missing_idat:
+        findings.append("missing mandatory IDAT chunk")
+
     other_bad = [c for c in parsed.bad_crc_chunks if c != "IHDR"]
     if other_bad:
-        findings.append(f"CRC mismatch in {', '.join(other_bad)}")
+        findings.append(f"CRC mismatch in {', '.join(other_bad[:10])}")
 
-    if parsed.non_standard_chunks:
+    if parsed.non_standard_count > 0:
         unique_nonstd = list(dict.fromkeys(parsed.non_standard_chunks))
         findings.append(
-            f"{len(parsed.non_standard_chunks)} non-standard chunk(s): {', '.join(unique_nonstd)}"
+            f"{parsed.non_standard_count} non-standard chunk(s): {', '.join(unique_nonstd[:10])}"
         )
 
     if parsed.trailing_bytes > 0:
@@ -372,9 +569,19 @@ def _build_findings(parsed: ParsedPng, pngcheck_info: dict[str, Any]) -> list[st
     elif parsed.missing_iend:
         findings.append("missing IEND chunk")
 
-    if parsed.text_chunks:
+    incomplete_text = [tc for tc in parsed.text_chunks if tc.get("incomplete_stream")]
+    if incomplete_text:
+        labels = [f"{item['type']}({item['keyword'] or 'empty'})" for item in incomplete_text]
+        findings.append(f"incomplete compressed stream in {', '.join(labels[:4])}")
+
+    truncated_text = [tc for tc in parsed.text_chunks if tc.get("truncated")]
+    if truncated_text:
+        labels = [f"{item['type']}({item['keyword'] or 'empty'})" for item in truncated_text]
+        findings.append(f"compressed text exceeded preview limit in {', '.join(labels[:4])}")
+
+    if parsed.text_chunk_count > 0:
         labels = [f"{item['type']}({item['keyword'] or 'empty'})" for item in parsed.text_chunks]
-        findings.append(f"{len(parsed.text_chunks)} text chunk(s): {', '.join(labels[:4])}")
+        findings.append(f"{parsed.text_chunk_count} text chunk(s): {', '.join(labels[:4])}")
 
     if pngcheck_info.get("errors") and not findings:
         findings.append(f"pngcheck reported: {pngcheck_info['errors'][0]}")
@@ -388,13 +595,13 @@ def _format_output(
     findings: list[str],
     pngcheck_info: dict[str, Any],
 ) -> str:
-    """Format a readable inspection report with chunk table and findings."""
+    """Format a readable inspection report with bounded chunk table and findings."""
     lines: list[str] = [f"File: {filename}"]
     if parsed.dimensions is not None:
         lines.append(
             f"Dimensions (IHDR): {parsed.dimensions['width']} x {parsed.dimensions['height']}"
         )
-    lines.append(f"Chunks parsed: {len(parsed.chunks)}")
+    lines.append(f"Chunks parsed: {parsed.chunk_count}")
 
     if findings:
         lines.append("")
@@ -429,6 +636,10 @@ def _format_output(
         lines.append(
             f"  {c['index']:<3d} {c['offset_hex']}  {c['type']:<4s}  {c['length']:>6d}  "
             f"{c['stored_crc']}  {c['expected_crc']}  {crc_flag:<3s}   {std_flag}"
+        )
+    if parsed.chunks_truncated_in_meta:
+        lines.append(
+            f"  ... showing first {len(parsed.chunks)} of {parsed.chunk_count} chunks"
         )
 
     lines.append("")
@@ -477,15 +688,12 @@ class PngChunksAnalyzer(BaseAnalyzer):
             )
 
         try:
-            data = ctx.file_path.read_bytes()
+            parsed = parse_png_file(ctx.file_path)
         except OSError:
             return AnalyzerResult(
                 status="error",
                 summary="Unable to read uploaded PNG bytes",
             )
-
-        try:
-            parsed = parse_png_chunks(data)
         except ValueError as exc:
             return AnalyzerResult(
                 status="error",
@@ -509,6 +717,7 @@ class PngChunksAnalyzer(BaseAnalyzer):
                 "error": type(exc).__name__,
                 "returncode": None,
                 "timed_out": False,
+                "chunk_count": 0,
                 "chunks": [],
                 "errors": [],
                 "after_iend_bytes": None,
@@ -525,17 +734,25 @@ class PngChunksAnalyzer(BaseAnalyzer):
                 summary = summary[:497].rstrip() + "..."
         else:
             summary = (
-                f"Valid PNG: {len(parsed.chunks)} standard chunks, all CRCs valid"
+                f"Valid PNG: {parsed.chunk_count} standard chunks, all CRCs valid"
             )
 
         output = _format_output(ctx.file_path.name, parsed, findings, pngcheck_info)
         meta: dict[str, Any] = {
-            "chunk_count": len(parsed.chunks),
+            "chunk_count": parsed.chunk_count,
+            "chunks_truncated_in_meta": parsed.chunks_truncated_in_meta,
             "chunks": parsed.chunks,
             "dimensions": parsed.dimensions,
             "ihdr_crc_mismatch": parsed.ihdr_crc_mismatch,
+            "missing_ihdr": parsed.missing_ihdr,
+            "missing_idat": parsed.missing_idat,
+            "ihdr_not_first": parsed.ihdr_not_first,
+            "invalid_ihdr_length": parsed.invalid_ihdr_length,
+            "bad_crc_count": parsed.bad_crc_count,
             "bad_crc_chunks": parsed.bad_crc_chunks,
+            "non_standard_count": parsed.non_standard_count,
             "non_standard_chunks": parsed.non_standard_chunks,
+            "text_chunk_count": parsed.text_chunk_count,
             "text_chunks": parsed.text_chunks,
             "trailing_bytes": parsed.trailing_bytes,
             "trailing_offset": parsed.trailing_offset,
