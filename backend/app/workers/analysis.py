@@ -716,7 +716,6 @@ def handle_job_failure(
             current = None
         if current is not None and (
             current.is_queued
-            or current.is_started
             or (
                 current.enqueued_at is not None
                 and job.enqueued_at is not None
