@@ -102,11 +102,20 @@ uv run --locked python scripts/benchmark_100mp_rss.py
 Measured on Windows 11 (Python 3.12.10, Pillow 12.3.0, NumPy 2.5.5, 6 logical cores) with uninstrumented timing runs (`tracemalloc` disabled) and a separate `tracemalloc` memory pass:
 
 - **`2000x2000` (`scripts/benchmark_bitplanes.py --runs 3`)**:
-  - RGB smooth: **1.356s** median (`100.33 MiB` `tracemalloc`, `exact=True`)
-  - RGB high-entropy: **3.331s** median (`101.47 MiB` `tracemalloc`, `exact=True`)
-  - RGBA high-entropy: **2.613s** median (`101.80 MiB` `tracemalloc`, `exact=True`)
-  - `4200x3000` RGB (`>4096` preview): **2.840s** median (`314.89 MiB` `tracemalloc`, `exact=True`)
+  - RGB smooth: **1.795s** median (`100.34 MiB` `tracemalloc`, `exact=True`)
+  - RGB high-entropy: **4.139s** median (`101.61 MiB` `tracemalloc`, `exact=True`)
+  - RGBA high-entropy: **3.169s** median (`101.54 MiB` `tracemalloc`, `exact=True`)
+  - `4200x3000` RGB (`>4096` preview): **4.342s** median (`314.84 MiB` `tracemalloc`, `exact=True`)
+  - Transactional validation & swap overhead (`2000x2000`): **0.023s** (`0.021s` validate + `0.0019s` swap)
 - **Through `get_default_registry().get("bitplanes")` + `run_analyzer()` (`timeout = 30.0s`)**:
-  - `4200x3000` RGB smooth PNG: `status="nothing"` in **15.75s** wall time (76 outputs, including `spawn` startup and PNG decode)
+  - `4200x3000` RGB smooth PNG: `status="nothing"` in **15.75s** wall time (76 outputs)
   - `4200x3000` RGB high-entropy PNG: `status="nothing"` in **20.53s** wall time (76 outputs)
-  - `10000x10000` (`100 MP`) RGBA high-entropy PNG: `status="timeout"` at **30.47s** (`run_analyzer()` cleanly terminates the child at the 30s deadline).
+  - `10000x10000` (`100 MP`) smooth/high-entropy PNG: `status="timeout"` at **30.29s–30.47s** (`run_analyzer()` cleanly terminates the child at the 30s deadline; standalone 100 MP high-entropy RGBA completed in `171.14s` with `1,563.95 MiB` OS Peak RSS).
+
+## 9. Transactional Publication & Crash Recovery
+
+`decompose()` never writes directly into `output_dir/bitplanes/`:
+1. **Per-directory lock**: `_output_dir_lock(output_dir)` serializes concurrent threads (`threading.Lock` per resolved path) and processes (`msvcrt.locking` on Windows / `fcntl.flock` on POSIX via `.bitplanes.lock`) targeting the same `output_dir`, without blocking unrelated directories.
+2. **Recovery**: `_recover_incomplete_transactions(output_dir)` cleans any abandoned `.bitplanes.stage.*` directories and restores `.bitplanes.backup` if `bitplanes/` is missing (or removes `.bitplanes.backup` if `bitplanes/` is already published).
+3. **Stage & Validate**: All 37 mandatory PNGs, previews, `contact_sheet.png`, and `manifest.json` are generated inside `.bitplanes.stage.<pid>.<uuid>` and verified (`_validate_staged_outputs()`) before publication.
+4. **Atomic Swap & Rollback**: `_publish_staged_directory()` moves an existing `bitplanes/` to `.bitplanes.backup`, swaps `stage_dir` into `bitplanes/` via `os.replace()`, rolls back `.bitplanes.backup -> bitplanes/` on swap failure, and removes `.bitplanes.backup` after success.

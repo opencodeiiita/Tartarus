@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import struct
+import subprocess
+import sys
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -634,3 +639,167 @@ class TestMaintainerReviewRegressions:
         )
         assert manifest["mandatory_png_count"] == 37
         assert manifest["preview_generated"] is True
+
+
+class TestTransactionalPublicationAndRecovery:
+    """Verify crash-safe staging, validation, rollback, SIGKILL, and concurrency."""
+
+    @staticmethod
+    def _assert_all_37_dimensions(
+        out_root: Path, expected_size: tuple[int, int]
+    ) -> None:
+        names = [f"{ch}_bit_{b}.png" for ch in CHANNELS for b in range(8)] + [
+            "rgb_lsb.png",
+            *(f"remap_{i}.png" for i in range(REMAP_COUNT)),
+        ]
+        for name in names:
+            with Image.open(out_root / name) as im:
+                assert im.size == expected_size, f"{name} has {im.size}, expected {expected_size}"
+
+    def test_encoding_failure_midway_preserves_previous_16x16_generation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        small = _make_synthetic_rgba(16, 16)
+        decompose(small, tmp_path, filename="small.png")
+        out_root = tmp_path / "bitplanes"
+        self._assert_all_37_dimensions(out_root, (16, 16))
+
+        # 2000x2000 run fails during remap encoding (after 32 bit planes staged).
+        def fail_remap(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise OSError("simulated remap encoding failure")
+
+        monkeypatch.setattr(bitplanes_mod, "_encode_remap_job", fail_remap)
+        large = Image.new("RGB", (2000, 2000), (12, 34, 56))
+        with pytest.raises(OSError, match="simulated remap encoding failure"):
+            decompose(large, tmp_path, filename="large.png")
+
+        # Every published file must still belong to the 16x16 generation.
+        self._assert_all_37_dimensions(out_root, (16, 16))
+        assert not any(
+            p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
+        )
+
+    def test_subprocess_kill_during_2000x2000_preserves_16x16_and_recovers(
+        self, tmp_path: Path
+    ) -> None:
+        small = _make_synthetic_rgba(16, 16)
+        decompose(small, tmp_path, filename="small.png")
+        out_root = tmp_path / "bitplanes"
+        self._assert_all_37_dimensions(out_root, (16, 16))
+
+        child_code = (
+            "from pathlib import Path\n"
+            "from PIL import Image\n"
+            "from app.analyzers.bitplanes import decompose\n"
+            f"img = Image.new('RGB', (2000, 2000), (10, 20, 30))\n"
+            f"decompose(img, Path({str(tmp_path)!r}), filename='killed.png')\n"
+        )
+        backend_dir = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ)
+        env["PYTHONPATH"] = backend_dir
+        proc = subprocess.Popen([sys.executable, "-c", child_code], env=env)
+        try:
+            # Wait until staging directory has begun writing r_bit_0.png, then kill.
+            deadline = time.monotonic() + 15.0
+            staged_r0 = None
+            while time.monotonic() < deadline:
+                for entry in tmp_path.iterdir():
+                    if entry.is_dir() and entry.name.startswith(
+                        bitplanes_mod._STAGE_PREFIX
+                    ):
+                        cand = entry / "r_bit_0.png"
+                        if cand.exists():
+                            staged_r0 = cand
+                            break
+                if staged_r0 is not None or proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+
+            assert staged_r0 is not None, "Child did not enter staging before exiting"
+            if os.name == "posix":
+                os.kill(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait(timeout=5.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+        # Previous 16x16 generation must remain completely intact (zero mixed files).
+        self._assert_all_37_dimensions(out_root, (16, 16))
+
+        # Subsequent run recovers abandoned staging and publishes 24x24 cleanly.
+        next_img = _make_synthetic_rgba(24, 24)
+        decompose(next_img, tmp_path, filename="next.png")
+        self._assert_all_37_dimensions(out_root, (24, 24))
+        assert not any(
+            p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
+        )
+
+    def test_publication_rollback_and_idempotent_recovery(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decompose(_make_synthetic_rgba(16, 16), tmp_path, filename="v1.png")
+        out_root = tmp_path / "bitplanes"
+        self._assert_all_37_dimensions(out_root, (16, 16))
+
+        orig_replace = os.replace
+        calls = 0
+
+        def fail_second_replace(src, dst):  # type: ignore[no-untyped-def]
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated swap failure")
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(bitplanes_mod.os, "replace", fail_second_replace)
+        with pytest.raises(OSError, match="simulated swap failure"):
+            decompose(_make_synthetic_rgba(24, 24), tmp_path, filename="v2.png")
+
+        # Rollback restored 16x16 generation intact.
+        self._assert_all_37_dimensions(out_root, (16, 16))
+
+        # Simulate crash between backup move and stage swap, then recover twice.
+        monkeypatch.undo()
+        backup_dir = tmp_path / bitplanes_mod._BACKUP_DIRNAME
+        os.replace(out_root, backup_dir)
+        assert not out_root.exists()
+        bitplanes_mod._recover_incomplete_transactions(tmp_path)
+        bitplanes_mod._recover_incomplete_transactions(tmp_path)
+        self._assert_all_37_dimensions(out_root, (16, 16))
+        assert not backup_dir.exists()
+
+    def test_stale_previews_removed_when_replacing_large_with_small(
+        self, tmp_path: Path
+    ) -> None:
+        wide = Image.new("RGB", (PREVIEW_THRESHOLD_SIDE + 1, 4), (1, 2, 3))
+        decompose(wide, tmp_path, filename="wide.png")
+        assert (tmp_path / "bitplanes/previews/r_bit_0.png").is_file()
+
+        decompose(_make_synthetic_rgba(16, 16), tmp_path, filename="small.png")
+        assert not (tmp_path / "bitplanes/previews").exists()
+        self._assert_all_37_dimensions(tmp_path / "bitplanes", (16, 16))
+
+    def test_concurrent_executions_on_same_output_dir_stay_consistent(
+        self, tmp_path: Path
+    ) -> None:
+        img_a = _make_synthetic_rgba(16, 16)
+        img_b = _make_synthetic_rgba(32, 32)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(decompose, img_a, tmp_path, filename="a.png")
+            fb = pool.submit(decompose, img_b, tmp_path, filename="b.png")
+            fa.result(timeout=30.0)
+            fb.result(timeout=30.0)
+
+        out_root = tmp_path / "bitplanes"
+        with Image.open(out_root / "r_bit_0.png") as first_im:
+            winning_size = first_im.size
+        assert winning_size in {(16, 16), (32, 32)}
+        self._assert_all_37_dimensions(out_root, winning_size)
+        assert not any(
+            p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
+        )
+        assert not (tmp_path / bitplanes_mod._BACKUP_DIRNAME).exists()
