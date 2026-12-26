@@ -107,10 +107,10 @@ Measured on Windows 11 (Python 3.12.10, Pillow 12.3.0, NumPy 2.5.5, 6 logical co
   - RGBA high-entropy: **3.169s** median (`101.54 MiB` `tracemalloc`, `exact=True`)
   - `4200x3000` RGB (`>4096` preview): **4.342s** median (`314.84 MiB` `tracemalloc`, `exact=True`)
   - Transactional validation & swap overhead (`2000x2000`): **0.023s** (`0.021s` validate + `0.0019s` swap)
-- **Through `get_default_registry().get("bitplanes")` + `run_analyzer()` (`timeout = 30.0s`)**:
+- **Through `get_default_registry().get("bitplanes")` + `run_analyzer()` (`timeout = 240.0s`, within `job_timeout_seconds = 300s`)**:
   - `4200x3000` RGB smooth PNG: `status="nothing"` in **15.75s** wall time (76 outputs)
   - `4200x3000` RGB high-entropy PNG: `status="nothing"` in **20.53s** wall time (76 outputs)
-  - `10000x10000` (`100 MP`) smooth/high-entropy PNG: `status="timeout"` at **30.29s–30.47s** (`run_analyzer()` cleanly terminates the child at the 30s deadline; standalone 100 MP high-entropy RGBA completed in `171.14s` with `1,563.95 MiB` OS Peak RSS).
+  - `10000x10000` (`100 MP`) smooth RGB PNG: `status="nothing"` in **59.67s** wall time (`duration_ms=54562`, 76 outputs, `exact=True`, child peak OS RSS `1,955.71 MiB`). Standalone 100 MP high-entropy RGBA completed in `171.14s` with `1,563.95 MiB` OS Peak RSS, also within the `240.0s` analyzer timeout and `300s` overall job budget.
 
 ## 9. Transactional Publication & Crash Recovery
 

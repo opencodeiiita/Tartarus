@@ -803,3 +803,9 @@ class TestTransactionalPublicationAndRecovery:
             p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
         )
         assert not (tmp_path / bitplanes_mod._BACKUP_DIRNAME).exists()
+
+    def test_analyzer_timeout_sized_within_job_budget(self) -> None:
+        from app.config import settings
+
+        assert BitPlanesAnalyzer.timeout == 240.0
+        assert BitPlanesAnalyzer.timeout < settings.job_timeout_seconds

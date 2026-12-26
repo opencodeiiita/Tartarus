@@ -934,7 +934,8 @@ class BitPlanesAnalyzer(BaseAnalyzer):
     supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/*"})
     needs_password: ClassVar[bool] = False
     deep_only: ClassVar[bool] = False
-    timeout: ClassVar[float] = 30.0
+    # Sized for MAX_IMAGE_PIXELS (100 MP) within the 300s overall job_timeout_seconds budget.
+    timeout: ClassVar[float] = 240.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
