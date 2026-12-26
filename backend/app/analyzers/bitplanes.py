@@ -526,9 +526,15 @@ def decompose(
                         "entropy_bits": round(entropy, 6),
                     }
 
-                diff = np.abs(reconstructed.astype(np.int16) - channel.astype(np.int16))
-                ch_mismatches = int(np.count_nonzero(diff))
-                ch_max_diff = int(diff.max()) if total_pixels > 0 else 0
+                if np.array_equal(reconstructed, channel):
+                    ch_mismatches = 0
+                    ch_max_diff = 0
+                else:
+                    diff = np.abs(
+                        reconstructed.astype(np.int16) - channel.astype(np.int16)
+                    )
+                    ch_mismatches = int(np.count_nonzero(diff))
+                    ch_max_diff = int(diff.max()) if total_pixels > 0 else 0
                 reconstructed_mismatch += ch_mismatches
                 reconstructed_max_diff = max(reconstructed_max_diff, ch_max_diff)
                 reconstructed_per_channel[ch_name] = {

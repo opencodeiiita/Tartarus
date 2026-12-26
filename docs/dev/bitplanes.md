@@ -102,10 +102,10 @@ uv run --locked python scripts/benchmark_100mp_rss.py
 Measured on Windows 11 (Python 3.12.10, Pillow 12.3.0, NumPy 2.5.5, 6 logical cores) with uninstrumented timing runs (`tracemalloc` disabled) and a separate `tracemalloc` memory pass:
 
 - **`2000x2000` (`scripts/benchmark_bitplanes.py --runs 3`)**:
-  - RGB smooth: **4.397s** median (`107.96 MiB` `tracemalloc`, `exact=True`)
-  - RGB high-entropy: **6.556s** median (`109.31 MiB` `tracemalloc`, `exact=True`)
-  - RGBA high-entropy: **9.100s** median (`109.37 MiB` `tracemalloc`, `exact=True`)
-  - `4200x3000` RGB (`>4096` preview): **12.242s** median (`338.86 MiB` `tracemalloc`, `exact=True`)
+  - RGB smooth: **1.356s** median (`100.33 MiB` `tracemalloc`, `exact=True`)
+  - RGB high-entropy: **3.331s** median (`101.47 MiB` `tracemalloc`, `exact=True`)
+  - RGBA high-entropy: **2.613s** median (`101.80 MiB` `tracemalloc`, `exact=True`)
+  - `4200x3000` RGB (`>4096` preview): **2.840s** median (`314.89 MiB` `tracemalloc`, `exact=True`)
 - **Through `get_default_registry().get("bitplanes")` + `run_analyzer()` (`timeout = 30.0s`)**:
   - `4200x3000` RGB smooth PNG: `status="nothing"` in **15.75s** wall time (76 outputs, including `spawn` startup and PNG decode)
   - `4200x3000` RGB high-entropy PNG: `status="nothing"` in **20.53s** wall time (76 outputs)
