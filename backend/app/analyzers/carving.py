@@ -1,0 +1,762 @@
+"""Binwalk and Foremost carving analyzer with zip-slip and zip-bomb protections.
+
+Security model and resource-limit rationale
+-------------------------------------------
+1. **Path containment (zip-slip protection)**:
+   - Every candidate file from ``binwalk``, ``foremost``, or nested ZIP
+     inspection is checked with :func:`_is_safe_member_path` and
+     :func:`_is_contained_regular_file`.
+   - Symlinks (including symlinked parent directories), device nodes, FIFOs,
+     absolute paths, Windows drive paths, and ``..`` traversal segments are
+     rejected before any read or copy occurs.
+   - Containment is verified via ``Path.resolve().relative_to(root.resolve())``
+     after confirming no path component is a symlink via ``lstat``.
+
+2. **Resource exhaustion (zip-bomb protection)**:
+   - ``CarvingLimits`` enforces conservative defaults:
+     * ``max_total_bytes = 50 MiB``: prevents disk exhaustion across all tools
+       and nested archives.
+     * ``max_file_count = 100``: prevents inode/file-count exhaustion from
+       thousands of tiny files.
+     * ``max_recursion_depth = 3``: bounds recursive archive/matryoshka depth.
+     * ``max_individual_file_size = 20 MiB``: caps any single carved artifact.
+   - :func:`safe_extract_zip` streams decompressed ZIP members in 64 KiB chunks
+     and counts *actual* bytes read rather than trusting archive header sizes,
+     aborting and unlinking immediately if a limit is exceeded.
+   - External CLI tools (``binwalk`` and ``foremost``) do not natively enforce
+     a global byte budget during their own subprocess execution. They are
+     bounded by ``run_tool(..., timeout=...)`` inside an isolated staging
+     directory beneath ``ctx.result_dir``, and their outputs are incrementally
+     budget-checked and stream-copied into ``ctx.result_dir / "carving"``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
+from app.analyzers.registry import register_analyzer
+from app.utils.runner import RunResult, run_tool
+
+_STREAM_CHUNK_BYTES = 65_536
+_MAX_SIGNATURES_IN_OUTPUT = 200
+_MAX_SIGNATURES_IN_META = 200
+
+_BINWALK_ROW_RE = re.compile(
+    r"^\s*(?P<decimal>\d+)\s+(?P<hex>0x[0-9a-fA-F]+)\s+(?P<description>.+?)\s*$"
+)
+_FOREMOST_AUDIT_ROW_RE = re.compile(
+    r"^\s*(?P<num>\d+):\s+(?P<filename>\S+)\s+(?P<size>\d+)\s*(?:[bB])?\s+(?P<offset>\d+)(?:\s+(?P<comment>.*))?$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CarvingLimits:
+    """Configurable resource limits for safe carving and extraction."""
+
+    max_total_bytes: int = 50 * 1024 * 1024  # 50 MiB
+    max_file_count: int = 100
+    max_recursion_depth: int = 3
+    max_individual_file_size: int = 20 * 1024 * 1024  # 20 MiB
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "max_total_bytes": self.max_total_bytes,
+            "max_file_count": self.max_file_count,
+            "max_recursion_depth": self.max_recursion_depth,
+            "max_individual_file_size": self.max_individual_file_size,
+        }
+
+
+@dataclass
+class _ExtractionBudget:
+    """Shared mutable budget enforced across tools and recursive archives."""
+
+    limits: CarvingLimits
+    total_bytes: int = 0
+    file_count: int = 0
+    limit_exceeded: str | None = None
+    rejected_paths: list[str] = field(default_factory=list)
+
+    def can_start_file(self) -> bool:
+        if self.limit_exceeded is not None:
+            return False
+        if self.file_count >= self.limits.max_file_count:
+            self.limit_exceeded = (
+                f"Maximum extracted file count ({self.limits.max_file_count}) exceeded"
+            )
+            return False
+        return True
+
+    def reserve_bytes(self, count: int, file_bytes: int) -> bool:
+        if file_bytes > self.limits.max_individual_file_size:
+            self.limit_exceeded = (
+                f"Individual file size limit ({self.limits.max_individual_file_size} bytes) exceeded"
+            )
+            return False
+        if self.total_bytes + count > self.limits.max_total_bytes:
+            self.limit_exceeded = (
+                f"Maximum total extracted bytes ({self.limits.max_total_bytes}) exceeded"
+            )
+            return False
+        self.total_bytes += count
+        return True
+
+
+def parse_binwalk_output(stdout: str) -> list[dict[str, Any]]:
+    """Parse Binwalk's signature table into structured rows."""
+    signatures: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        match = _BINWALK_ROW_RE.match(line)
+        if not match:
+            continue
+        desc = match.group("description").strip()
+        sig_type = desc.split(",", 1)[0].strip() if desc else ""
+        signatures.append(
+            {
+                "offset": int(match.group("decimal")),
+                "offset_hex": match.group("hex"),
+                "signature": sig_type,
+                "description": desc,
+            }
+        )
+    return signatures
+
+
+def format_binwalk_table(signatures: list[dict[str, Any]]) -> str:
+    """Format parsed Binwalk signatures as a readable text table."""
+    if not signatures:
+        return "No Binwalk signatures detected."
+    lines = ["DECIMAL       HEXADECIMAL     DESCRIPTION", "-" * 72]
+    for sig in signatures[:_MAX_SIGNATURES_IN_OUTPUT]:
+        lines.append(
+            f"{sig['offset']:<14}{sig['offset_hex']:<16}{sig['description']}"
+        )
+    if len(signatures) > _MAX_SIGNATURES_IN_OUTPUT:
+        lines.append(
+            f"... ({len(signatures) - _MAX_SIGNATURES_IN_OUTPUT} more signatures truncated)"
+        )
+    return "\n".join(lines)
+
+
+def parse_foremost_audit(audit_text: str) -> list[dict[str, Any]]:
+    """Parse Foremost's ``audit.txt`` file table into structured entries."""
+    entries: list[dict[str, Any]] = []
+    for line in audit_text.splitlines():
+        match = _FOREMOST_AUDIT_ROW_RE.match(line)
+        if not match:
+            continue
+        comment = (match.group("comment") or "").strip()
+        entries.append(
+            {
+                "num": int(match.group("num")),
+                "filename": match.group("filename"),
+                "size": int(match.group("size")),
+                "offset": int(match.group("offset")),
+                "comment": comment,
+            }
+        )
+    return entries
+
+
+def _stream_sha256_and_size(path: Path) -> tuple[str, int]:
+    """Compute SHA-256 and byte size by streaming in 64 KiB chunks."""
+    digest = hashlib.sha256()
+    total = 0
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+    return digest.hexdigest(), total
+
+
+def _has_symlink_ancestor(path: Path, root: Path) -> bool:
+    """Return True if *path* or any ancestor up to (excluding) *root* is a symlink."""
+    cur = path
+    root_resolved = root.resolve()
+    while True:
+        try:
+            st = cur.lstat()
+        except OSError:
+            return True
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        if cur == root or cur.resolve() == root_resolved:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return True
+        cur = parent
+
+
+def _is_safe_member_path(raw_name: str, dest_root: Path) -> Path | None:
+    """Validate an archive member path against zip-slip and return its target Path."""
+    if not raw_name or "\x00" in raw_name:
+        return None
+    normalized_slashes = raw_name.replace("\\", "/")
+    if normalized_slashes.startswith("/"):
+        return None
+    if PureWindowsPath(raw_name).drive or PureWindowsPath(normalized_slashes).drive:
+        return None
+
+    posix = PurePosixPath(normalized_slashes)
+    if posix.is_absolute() or not posix.parts or ".." in posix.parts:
+        return None
+    clean_parts = [part for part in posix.parts if part not in ("", ".")]
+    if not clean_parts:
+        return None
+
+    dest_resolved = dest_root.resolve()
+    candidate = dest_root.joinpath(*clean_parts)
+
+    # Check existing ancestor directories for symlinks before resolving.
+    probe = dest_root
+    for part in clean_parts[:-1]:
+        probe = probe / part
+        if probe.is_symlink():
+            return None
+
+    try:
+        candidate_resolved = candidate.resolve()
+        candidate_resolved.relative_to(dest_resolved)
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _is_contained_regular_file(path: Path, root: Path) -> bool:
+    """Verify *path* is a non-symlink regular file strictly inside *root*."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if _has_symlink_ancestor(path, root):
+        return False
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _stream_copy_with_budget(
+    src: Path,
+    dst: Path,
+    budget: _ExtractionBudget,
+) -> tuple[str, int] | None:
+    """Stream-copy *src* to *dst* while enforcing individual and total byte budgets."""
+    if not budget.can_start_file():
+        return None
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    file_bytes = 0
+    in_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(src, in_flags)
+    try:
+        with os.fdopen(fd, "rb") as src_fh, open(dst, "wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                file_bytes += len(chunk)
+                if not budget.reserve_bytes(len(chunk), file_bytes):
+                    dst_fh.close()
+                    dst.unlink(missing_ok=True)
+                    return None
+                dst_fh.write(chunk)
+                digest.update(chunk)
+    except OSError:
+        dst.unlink(missing_ok=True)
+        raise
+
+    budget.file_count += 1
+    return digest.hexdigest(), file_bytes
+
+
+def safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    limits: CarvingLimits,
+    budget: _ExtractionBudget,
+    *,
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    """Safely extract a ZIP archive with streaming zip-bomb and zip-slip checks.
+
+    Returns metadata entries for every safely extracted regular file.
+    """
+    if depth > limits.max_recursion_depth:
+        budget.limit_exceeded = (
+            f"Maximum recursion depth ({limits.max_recursion_depth}) exceeded"
+        )
+        return []
+
+    extracted: list[dict[str, Any]] = []
+    nested_zips: list[Path] = []
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+
+            # Reject symlink entries encoded in Unix external attributes.
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(unix_mode):
+                budget.rejected_paths.append(info.filename)
+                continue
+
+            target = _is_safe_member_path(info.filename, dest_dir)
+            if target is None:
+                budget.rejected_paths.append(info.filename)
+                continue
+
+            if not budget.can_start_file():
+                break
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            file_bytes = 0
+            aborted = False
+
+            with zf.open(info, "r") as member_fh, open(target, "wb") as out_fh:
+                while True:
+                    chunk = member_fh.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    file_bytes += len(chunk)
+                    if not budget.reserve_bytes(len(chunk), file_bytes):
+                        aborted = True
+                        break
+                    out_fh.write(chunk)
+                    digest.update(chunk)
+
+            if aborted:
+                target.unlink(missing_ok=True)
+                break
+
+            budget.file_count += 1
+            extracted.append(
+                {
+                    "abs_path": target,
+                    "size": file_bytes,
+                    "sha256": digest.hexdigest(),
+                }
+            )
+            if target.suffix.lower() == ".zip":
+                nested_zips.append(target)
+
+    for nested in nested_zips:
+        if budget.limit_exceeded is not None:
+            break
+        nested_dir = nested.parent / f"{nested.stem}_extracted"
+        extracted.extend(
+            safe_extract_zip(nested, nested_dir, limits, budget, depth=depth + 1)
+        )
+
+    return extracted
+
+
+def _ingest_staged_files(
+    stage_root: Path,
+    dest_dir: Path,
+    *,
+    tool_name: str,
+    result_dir: Path,
+    limits: CarvingLimits,
+    budget: _ExtractionBudget,
+    orig_sha256: str,
+    orig_size: int,
+    skip_filenames: frozenset[str] = frozenset(),
+    audit_offsets: dict[str, int] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Validate staged files, copy safe ones into *dest_dir*, and enforce budgets."""
+    accepted: list[dict[str, Any]] = []
+    ignored_self_matches = 0
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    discovered_paths: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(stage_root, followlinks=False):
+        current = Path(dirpath)
+        # Prune symlinked directories without descending into them.
+        safe_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            dpath = current / dname
+            if dpath.is_symlink():
+                budget.rejected_paths.append(str(dpath))
+            else:
+                safe_dirs.append(dname)
+        dirnames[:] = safe_dirs
+
+        for fname in sorted(filenames):
+            if fname in skip_filenames:
+                continue
+            discovered_paths.append(current / fname)
+
+    for src_path in discovered_paths:
+        if budget.limit_exceeded is not None:
+            break
+        if not _is_contained_regular_file(src_path, stage_root):
+            budget.rejected_paths.append(str(src_path))
+            continue
+
+        rel_from_stage = src_path.relative_to(stage_root)
+        target = _is_safe_member_path(rel_from_stage.as_posix(), dest_dir)
+        if target is None:
+            budget.rejected_paths.append(str(src_path))
+            continue
+
+        try:
+            src_sha256, src_size = _stream_sha256_and_size(src_path)
+        except OSError:
+            budget.rejected_paths.append(str(src_path))
+            continue
+
+        # Ignore Foremost/Binwalk trivial self-match of the original uploaded file.
+        if src_sha256 == orig_sha256 and src_size == orig_size:
+            ignored_self_matches += 1
+            continue
+        if (
+            audit_offsets is not None
+            and audit_offsets.get(src_path.name) == 0
+            and src_size == orig_size
+            and src_sha256 == orig_sha256
+        ):
+            ignored_self_matches += 1
+            continue
+
+        copied = _stream_copy_with_budget(src_path, target, budget)
+        if copied is None:
+            break
+        copied_sha256, copied_size = copied
+        rel_result_path = target.relative_to(result_dir).as_posix()
+        accepted.append(
+            {
+                "tool": tool_name,
+                "path": rel_result_path,
+                "size": copied_size,
+                "sha256": copied_sha256,
+            }
+        )
+
+        # If a carved file is a ZIP archive, inspect/extract its contents safely too.
+        if target.suffix.lower() == ".zip" and budget.limit_exceeded is None:
+            zip_out_dir = target.parent / f"{target.stem}_contents"
+            try:
+                nested = safe_extract_zip(target, zip_out_dir, limits, budget, depth=1)
+            except (zipfile.BadZipFile, OSError):
+                nested = []
+            for item in nested:
+                item_rel = Path(item["abs_path"]).relative_to(result_dir).as_posix()
+                accepted.append(
+                    {
+                        "tool": tool_name,
+                        "path": item_rel,
+                        "size": item["size"],
+                        "sha256": item["sha256"],
+                    }
+                )
+
+    return accepted, ignored_self_matches
+
+
+def _merge_extracted_files(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deterministically deduplicate carved files by SHA-256 while retaining provenance."""
+    by_hash: dict[str, dict[str, Any]] = {}
+    for entry in sorted(entries, key=lambda item: (item["tool"], item["path"])):
+        sha = entry["sha256"]
+        if sha not in by_hash:
+            by_hash[sha] = {
+                "tool": entry["tool"],
+                "tools": [entry["tool"]],
+                "path": entry["path"],
+                "size": entry["size"],
+                "sha256": sha,
+            }
+        else:
+            existing = by_hash[sha]
+            if entry["tool"] not in existing["tools"]:
+                existing["tools"].append(entry["tool"])
+    return sorted(by_hash.values(), key=lambda item: (item["tool"], item["path"]))
+
+
+@register_analyzer
+class CarvingAnalyzer(BaseAnalyzer):
+    """Carve hidden files and embedded archives using Binwalk and Foremost."""
+
+    name = "carving"
+    label = "Binwalk + Foremost Carving"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 60.0
+
+    def __init__(self, limits: CarvingLimits | None = None) -> None:
+        self.limits = limits or CarvingLimits()
+
+    def _run_safe_tool(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        timeout: float,
+    ) -> tuple[RunResult | None, str | None]:
+        try:
+            proc = run_tool(argv, cwd=cwd, timeout=timeout)
+            return proc, None
+        except FileNotFoundError:
+            return None, f"{argv[0]} binary is not installed"
+        except OSError as exc:
+            return None, f"{argv[0]} failed to start: {type(exc).__name__}"
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        try:
+            orig_st = ctx.file_path.lstat()
+        except OSError:
+            return AnalyzerResult(status="error", summary="Unable to inspect uploaded file")
+        if not stat.S_ISREG(orig_st.st_mode):
+            return AnalyzerResult(status="error", summary="Uploaded path is not a regular file")
+
+        try:
+            orig_sha256, orig_size = _stream_sha256_and_size(ctx.file_path)
+        except OSError:
+            return AnalyzerResult(status="error", summary="Unable to read uploaded file")
+
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        out_root = ctx.result_dir / self.name
+        budget = _ExtractionBudget(limits=self.limits)
+
+        per_step_timeout = max(1.0, self.timeout / 3.0)
+        signatures: list[dict[str, Any]] = []
+        binwalk_meta: dict[str, Any] = {
+            "status": "error",
+            "signature_count": 0,
+            "signatures": [],
+            "returncode": None,
+            "timed_out": False,
+            "truncated": False,
+            "error": None,
+        }
+        foremost_meta: dict[str, Any] = {
+            "status": "error",
+            "audit_entries": [],
+            "carved_count": 0,
+            "ignored_self_matches": 0,
+            "returncode": None,
+            "timed_out": False,
+            "truncated": False,
+            "error": None,
+        }
+        raw_extracted: list[dict[str, Any]] = []
+
+        with tempfile.TemporaryDirectory(
+            prefix="carving-stage-", dir=ctx.result_dir
+        ) as stage_tmp:
+            stage_root = Path(stage_tmp)
+            bw_stage = stage_root / "binwalk"
+            fm_stage = stage_root / "foremost"
+            bw_stage.mkdir(parents=True, exist_ok=True)
+            fm_stage.mkdir(parents=True, exist_ok=True)
+
+            # 1. Binwalk signature scan + bounded extraction
+            bw_scan, bw_scan_err = self._run_safe_tool(
+                ["binwalk", str(ctx.file_path)],
+                cwd=bw_stage,
+                timeout=per_step_timeout,
+            )
+            if bw_scan_err is not None:
+                binwalk_meta["error"] = bw_scan_err
+            elif bw_scan is not None:
+                binwalk_meta["returncode"] = bw_scan.returncode
+                binwalk_meta["timed_out"] = bw_scan.timed_out
+                binwalk_meta["truncated"] = bw_scan.truncated
+                if bw_scan.timed_out:
+                    binwalk_meta["status"] = "timeout"
+                    binwalk_meta["error"] = "Binwalk signature scan timed out"
+                elif bw_scan.returncode != 0:
+                    binwalk_meta["status"] = "error"
+                    binwalk_meta["error"] = f"Binwalk exited with code {bw_scan.returncode}"
+                else:
+                    signatures = parse_binwalk_output(bw_scan.stdout)
+                    binwalk_meta["status"] = "ok"
+                    binwalk_meta["signature_count"] = len(signatures)
+                    binwalk_meta["signatures"] = signatures[:_MAX_SIGNATURES_IN_META]
+
+                    bw_ext, bw_ext_err = self._run_safe_tool(
+                        [
+                            "binwalk",
+                            "-e",
+                            "-M",
+                            f"--depth={self.limits.max_recursion_depth}",
+                            "-C",
+                            str(bw_stage),
+                            str(ctx.file_path),
+                        ],
+                        cwd=bw_stage,
+                        timeout=per_step_timeout,
+                    )
+                    if bw_ext_err is not None:
+                        binwalk_meta["status"] = "error"
+                        binwalk_meta["error"] = bw_ext_err
+                    elif bw_ext is not None and bw_ext.timed_out:
+                        binwalk_meta["status"] = "timeout"
+                        binwalk_meta["timed_out"] = True
+                        binwalk_meta["error"] = "Binwalk extraction timed out"
+                    elif bw_ext is not None and bw_ext.returncode != 0:
+                        binwalk_meta["status"] = "error"
+                        binwalk_meta["returncode"] = bw_ext.returncode
+                        binwalk_meta["error"] = f"Binwalk extraction exited with code {bw_ext.returncode}"
+
+                    bw_files, bw_ignored = _ingest_staged_files(
+                        bw_stage,
+                        out_root / "binwalk",
+                        tool_name="binwalk",
+                        result_dir=ctx.result_dir,
+                        limits=self.limits,
+                        budget=budget,
+                        orig_sha256=orig_sha256,
+                        orig_size=orig_size,
+                    )
+                    raw_extracted.extend(bw_files)
+                    binwalk_meta["ignored_self_matches"] = bw_ignored
+
+            # 2. Foremost carving
+            fm_proc, fm_err = self._run_safe_tool(
+                ["foremost", "-i", str(ctx.file_path), "-o", str(fm_stage), "-q"],
+                cwd=fm_stage,
+                timeout=per_step_timeout,
+            )
+            if fm_err is not None:
+                foremost_meta["error"] = fm_err
+            elif fm_proc is not None:
+                foremost_meta["returncode"] = fm_proc.returncode
+                foremost_meta["timed_out"] = fm_proc.timed_out
+                foremost_meta["truncated"] = fm_proc.truncated
+                if fm_proc.timed_out:
+                    foremost_meta["status"] = "timeout"
+                    foremost_meta["error"] = "Foremost timed out"
+                elif fm_proc.returncode != 0:
+                    foremost_meta["status"] = "error"
+                    foremost_meta["error"] = f"Foremost exited with code {fm_proc.returncode}"
+                else:
+                    audit_path = fm_stage / "audit.txt"
+                    audit_entries: list[dict[str, Any]] = []
+                    if _is_contained_regular_file(audit_path, fm_stage):
+                        try:
+                            audit_entries = parse_foremost_audit(
+                                audit_path.read_text(encoding="utf-8", errors="replace")
+                            )
+                        except OSError:
+                            audit_entries = []
+                    foremost_meta["audit_entries"] = audit_entries
+                    audit_offsets = {e["filename"]: e["offset"] for e in audit_entries}
+
+                    fm_files, fm_ignored = _ingest_staged_files(
+                        fm_stage,
+                        out_root / "foremost",
+                        tool_name="foremost",
+                        result_dir=ctx.result_dir,
+                        limits=self.limits,
+                        budget=budget,
+                        orig_sha256=orig_sha256,
+                        orig_size=orig_size,
+                        skip_filenames=frozenset({"audit.txt"}),
+                        audit_offsets=audit_offsets,
+                    )
+                    raw_extracted.extend(fm_files)
+                    foremost_meta["status"] = "ok"
+                    foremost_meta["carved_count"] = len(fm_files)
+                    foremost_meta["ignored_self_matches"] = fm_ignored
+
+        merged_files = _merge_extracted_files(raw_extracted)
+        rel_files = [item["path"] for item in merged_files]
+        output_text = format_binwalk_table(signatures)
+
+        meta: dict[str, Any] = {
+            "binwalk": binwalk_meta,
+            "foremost": foremost_meta,
+            "extracted_files": merged_files,
+            "limits": self.limits.to_dict(),
+            "resource_usage": {
+                "total_extracted_bytes": budget.total_bytes,
+                "extracted_file_count": budget.file_count,
+                "limit_exceeded": budget.limit_exceeded,
+                "rejected_paths_count": len(budget.rejected_paths),
+            },
+        }
+
+        if budget.limit_exceeded is not None:
+            return AnalyzerResult(
+                status="error",
+                summary=f"Carving aborted: {budget.limit_exceeded}"[:500],
+                output=output_text,
+                files=rel_files,
+                meta=meta,
+            )
+
+        if (
+            binwalk_meta["status"] == "timeout"
+            and foremost_meta["status"] in ("timeout", "error")
+        ) or (
+            foremost_meta["status"] == "timeout"
+            and binwalk_meta["status"] in ("timeout", "error")
+        ):
+            return AnalyzerResult(
+                status="timeout",
+                summary="Binwalk/Foremost carving timed out",
+                output=output_text,
+                files=rel_files,
+                meta=meta,
+            )
+
+        if binwalk_meta["status"] == "error" and foremost_meta["status"] == "error":
+            return AnalyzerResult(
+                status="error",
+                summary="Both Binwalk and Foremost failed to execute",
+                output=output_text,
+                files=rel_files,
+                meta=meta,
+            )
+
+        if merged_files or signatures:
+            return AnalyzerResult(
+                status="found",
+                summary=(
+                    f"Detected {len(signatures)} signature(s) and carved "
+                    f"{len(merged_files)} unique file(s)"
+                ),
+                output=output_text,
+                files=rel_files,
+                meta=meta,
+            )
+
+        if binwalk_meta["status"] == "timeout" or foremost_meta["status"] == "timeout":
+            return AnalyzerResult(
+                status="timeout",
+                summary="Carving tool timed out with no findings",
+                output=output_text,
+                files=rel_files,
+                meta=meta,
+            )
+
+        return AnalyzerResult(
+            status="nothing",
+            summary="No embedded signatures or carved files detected",
+            output=output_text,
+            files=[],
+            meta=meta,
+        )
