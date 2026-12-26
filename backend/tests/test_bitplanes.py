@@ -570,3 +570,67 @@ class TestMaintainerReviewRegressions:
         monkeypatch.setattr(bitplanes_mod, "_encode_bit_plane_job", failing_encode)
         with pytest.raises(OSError, match="simulated disk write failure"):
             decompose(img, tmp_path / "failing", max_outstanding_jobs=2)
+
+    def test_large_4200x3000_image_completes_through_real_registry(
+        self, tmp_path: Path
+    ) -> None:
+        """Mandatory acceptance test: 4200x3000 completes through real registry."""
+        width, height = 4200, 3000
+        x = np.linspace(0, 255, width, dtype=np.uint8)
+        y = np.linspace(0, 255, height, dtype=np.uint8)[:, None]
+        r = np.broadcast_to(x, (height, width))
+        g = np.broadcast_to(y, (height, width))
+        b = ((r.astype(np.uint16) + g.astype(np.uint16)) // 2).astype(np.uint8)
+        img = Image.fromarray(np.stack([r, g, b], axis=-1), mode="RGB")
+
+        src_path = tmp_path / "large_4200x3000.png"
+        img.save(src_path, format="PNG", compress_level=1)
+        result_dir = tmp_path / "registry_4200"
+        result_dir.mkdir()
+
+        registry = get_default_registry()
+        analyzer = registry.get("bitplanes")
+        ctx = AnalyzerContext(
+            file_path=src_path,
+            result_dir=result_dir,
+            mime="image/png",
+            deep=False,
+            submission_id="sub-4200x3000",
+        )
+        assert analyzer in registry.select(ctx)
+
+        res = run_analyzer(analyzer, ctx)
+        assert res.status == "nothing"
+        assert res.meta["mandatory_png_count"] == 37
+        assert res.meta["preview_generated"] is True
+        assert res.meta["reconstruction_exact"] is True
+        assert len(res.files) == 76
+
+        for ch in CHANNELS:
+            for bit in range(8):
+                rel = f"bitplanes/{ch}_bit_{bit}.png"
+                assert rel in res.files
+                with Image.open(result_dir / rel) as plane_im:
+                    assert plane_im.format == "PNG"
+                    assert plane_im.size == (width, height)
+                prev_rel = f"bitplanes/previews/{ch}_bit_{bit}.png"
+                assert prev_rel in res.files
+                with Image.open(result_dir / prev_rel) as prev_im:
+                    assert prev_im.format == "PNG"
+                    assert max(prev_im.size) <= PREVIEW_MAX_SIDE
+
+        for extra_rel in ("bitplanes/rgb_lsb.png", *(f"bitplanes/remap_{i}.png" for i in range(REMAP_COUNT))):
+            assert extra_rel in res.files
+            with Image.open(result_dir / extra_rel) as full_im:
+                assert full_im.format == "PNG"
+                assert full_im.size == (width, height)
+
+        with Image.open(result_dir / "bitplanes/contact_sheet.png") as sheet_im:
+            assert sheet_im.format == "PNG"
+            assert sheet_im.width > 0 and sheet_im.height > 0
+
+        manifest = json.loads(
+            (result_dir / "bitplanes/manifest.json").read_text(encoding="utf-8")
+        )
+        assert manifest["mandatory_png_count"] == 37
+        assert manifest["preview_generated"] is True

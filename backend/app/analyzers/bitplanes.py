@@ -264,6 +264,31 @@ def _encode_bit_plane_job(
     )
 
 
+def _encode_remap_job(
+    channels_rgb: tuple[np.ndarray, np.ndarray, np.ndarray],
+    width: int,
+    height: int,
+    remap_seed: int,
+    dest: Path,
+    preview_dest: Path | None,
+    preview_size: tuple[int, int] | None,
+) -> list[tuple[Path, int, str]]:
+    """Build one deterministic full-RGB remap in-worker and write PNG(s)."""
+    rng = np.random.default_rng(remap_seed)
+    luts = [rng.permutation(256).astype(np.uint8) for _ in range(3)]
+    ch_order = rng.permutation(3)
+
+    remap_arr = np.empty((height, width, 3), dtype=np.uint8)
+    for src_ch in range(3):
+        remap_arr[:, :, int(ch_order[src_ch])] = luts[src_ch][channels_rgb[src_ch]]
+
+    img = Image.fromarray(remap_arr, mode="RGB")
+    del remap_arr
+    return _encode_and_write_png(
+        img, dest, preview_dest=preview_dest, preview_size=preview_size
+    )
+
+
 def _preview_dimensions(width: int, height: int) -> tuple[int, int]:
     scale = PREVIEW_MAX_SIDE / max(width, height)
     return max(1, round(width * scale)), max(1, round(height * scale))
@@ -414,7 +439,7 @@ def decompose(
 
     max_workers = min(6, os.cpu_count() or 4)
     outstanding_limit = (
-        max(1, min(max_workers, 4))
+        max(1, min(max_workers, 6))
         if max_outstanding_jobs is None
         else max_outstanding_jobs
     )
@@ -443,8 +468,11 @@ def decompose(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         try:
             # 1. 32 binary bit-plane PNGs (4 channels x bits 0..7)
+            contiguous_channels: list[np.ndarray] = []
             for ch_idx, ch_name in enumerate(CHANNELS):
-                channel = rgba[:, :, ch_idx]
+                channel = np.ascontiguousarray(rgba[:, :, ch_idx])
+                if ch_idx < 3:
+                    contiguous_channels.append(channel)
                 reconstructed = np.zeros((height, width), dtype=np.uint8)
                 entropies: list[float] = []
 
@@ -456,7 +484,7 @@ def decompose(
                     entropy = _shannon_entropy_bits(zero_count, one_count, total_pixels)
                     entropies.append(entropy)
 
-                    reconstructed |= mask.astype(np.uint8) << bit
+                    reconstructed |= mask.view(np.uint8) << bit
 
                     if include_extras:
                         sampled_mask = (mask[::step, ::step].astype(np.uint8)) * 255
@@ -543,24 +571,33 @@ def decompose(
             del rgb_lsb_arr
 
             # 3. Four deterministic seeded full-RGB colour remaps (zero 8-bit collisions)
+            channels_rgb = (
+                contiguous_channels[0],
+                contiguous_channels[1],
+                contiguous_channels[2],
+            )
             remap_seeds: list[int] = []
             for idx in range(REMAP_COUNT):
                 remap_seed = seed + idx
                 remap_seeds.append(remap_seed)
-                rng = np.random.default_rng(remap_seed)
-                luts = [rng.permutation(256).astype(np.uint8) for _ in range(3)]
-                ch_order = rng.permutation(3)
-
-                remap_arr = np.empty((height, width, 3), dtype=np.uint8)
-                for src_ch in range(3):
-                    dst_ch = int(ch_order[src_ch])
-                    remap_arr[:, :, dst_ch] = luts[src_ch][rgba[:, :, src_ch]]
 
                 if include_extras:
-                    thumbs[f"REMAP_{idx}"] = _make_thumb_from_array(remap_arr, "RGB")
-
-                remap_img = Image.fromarray(remap_arr, mode="RGB")
-                del remap_arr
+                    rng = np.random.default_rng(remap_seed)
+                    luts = [rng.permutation(256).astype(np.uint8) for _ in range(3)]
+                    ch_order = rng.permutation(3)
+                    sampled_remap = np.empty_like(
+                        rgba[::step, ::step, :3], dtype=np.uint8
+                    )
+                    for src_ch in range(3):
+                        sampled_remap[:, :, int(ch_order[src_ch])] = luts[src_ch][
+                            channels_rgb[src_ch][::step, ::step]
+                        ]
+                    thumbs[f"REMAP_{idx}"] = ImageOps.contain(
+                        Image.fromarray(sampled_remap, mode="RGB"),
+                        (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
+                        method=Image.Resampling.NEAREST,
+                    )
+                    del sampled_remap
 
                 rel = f"bitplanes/remap_{idx}.png"
                 dest = output_dir / rel
@@ -572,11 +609,14 @@ def decompose(
                     preview_map[rel] = prev_rel
 
                 _submit_bounded(
-                    _encode_and_write_png,
-                    remap_img,
+                    _encode_remap_job,
+                    channels_rgb,
+                    width,
+                    height,
+                    remap_seed,
                     dest,
-                    preview_dest=prev_dest,
-                    preview_size=preview_size,
+                    prev_dest,
+                    preview_size,
                 )
 
             while pending:
