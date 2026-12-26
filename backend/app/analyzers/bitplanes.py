@@ -34,6 +34,7 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _IDAT_CHUNK_LIMIT = 65536
 _STRIP_ROWS = 512
 _DEFAULT_COMPRESS_LEVEL = 1
+_STAGE_PREFIX = ".bitplanes-stage-"
 _REMAP_PERMS: tuple[tuple[int, int, int], ...] = (
     (0, 1, 2),
     (1, 2, 0),
@@ -653,6 +654,38 @@ def _format_output(
     return "\n".join(lines) + "\n"
 
 
+def _recover_and_prune_staging(result_dir: Path, final_bp_dir: Path) -> None:
+    """Restore any interrupted backup if target is absent and prune stale stage dirs."""
+    if not result_dir.exists():
+        return
+    for entry in result_dir.iterdir():
+        if not (entry.is_dir() and entry.name.startswith(_STAGE_PREFIX)):
+            continue
+        backup_dir = entry / "backup"
+        if backup_dir.is_dir() and not final_bp_dir.exists():
+            backup_dir.rename(final_bp_dir)
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def _publish_staged_results(
+    staged_bp_dir: Path,
+    final_bp_dir: Path,
+    stage_root: Path,
+) -> None:
+    """Atomically swap staged outputs into place, rolling back on rename failure."""
+    backup_dir: Path | None = None
+    if final_bp_dir.exists():
+        backup_dir = stage_root / "backup"
+        final_bp_dir.rename(backup_dir)
+
+    try:
+        staged_bp_dir.rename(final_bp_dir)
+    except BaseException:
+        if backup_dir is not None and backup_dir.exists() and not final_bp_dir.exists():
+            backup_dir.rename(final_bp_dir)
+        raise
+
+
 @register_analyzer
 class BitPlanesAnalyzer(BaseAnalyzer):
     """Decompose an uploaded image into 32 bit planes, RGB LSB, and 4 colour remaps."""
@@ -706,9 +739,10 @@ class BitPlanesAnalyzer(BaseAnalyzer):
         height, width, _ = rgba.shape
         pixels = width * height
         ctx.result_dir.mkdir(parents=True, exist_ok=True)
-        stage_root = Path(tempfile.mkdtemp(prefix=".bitplanes-stage-", dir=ctx.result_dir))
-        staged_bp_dir = stage_root / "bitplanes"
         final_bp_dir = ctx.result_dir / "bitplanes"
+        _recover_and_prune_staging(ctx.result_dir, final_bp_dir)
+        stage_root = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=ctx.result_dir))
+        staged_bp_dir = stage_root / "bitplanes"
         try:
             full_paths, ones_ratio, full_bytes = _write_view_set(
                 rgba,
@@ -734,9 +768,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                 finally:
                     del sub_rgba
 
-            if final_bp_dir.exists():
-                shutil.rmtree(final_bp_dir)
-            staged_bp_dir.rename(final_bp_dir)
+            _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
             del rgba

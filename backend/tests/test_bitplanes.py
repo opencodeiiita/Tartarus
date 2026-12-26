@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -15,6 +18,7 @@ from PIL import Image
 
 from app.analyzers import (
     AnalyzerContext,
+    AnalyzerResult,
     get_default_registry,
     run_analyzer,
 )
@@ -23,6 +27,7 @@ from app.analyzers.bitplanes import (
     PREVIEW_MAX_SIDE,
     BitPlanesAnalyzer,
     ImagePixelLimitError,
+    _recover_and_prune_staging,
     _subsample_rgba,
     decompose,
     normalize_to_rgba,
@@ -417,3 +422,170 @@ def test_atomic_staging_leaves_no_partial_files_on_interrupt(
     # Neither partial PNGs nor leftover staging folders may exist in result_dir.
     assert not (ctx.result_dir / "bitplanes").exists()
     assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_rollback_preserves_previous_results_when_rename_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    final_dir = tmp_path / "results" / "bitplanes"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    prev_marker = final_dir / "previous_marker.txt"
+    prev_marker.write_text("keep-existing-results", encoding="utf-8")
+    prev_plane = final_dir / "r_bit_0.png"
+    prev_plane.write_bytes(b"original-plane-bytes")
+
+    img_path = tmp_path / "new.png"
+    Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    orig_rename = Path.rename
+
+    def fail_staged_rename(self: Path, target: Path | str) -> Path:
+        target_path = Path(target)
+        # Allow moving existing -> backup AND rollback backup -> final, only fail staged -> final.
+        if (
+            self.name == "bitplanes"
+            and self.parent.name.startswith(".bitplanes-stage-")
+            and target_path == final_dir
+        ):
+            raise OSError("simulated rename failure")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_staged_rename)
+
+    with pytest.raises(OSError, match="simulated rename failure"):
+        BitPlanesAnalyzer().run(ctx)
+
+    assert final_dir.is_dir()
+    assert prev_marker.read_text(encoding="utf-8") == "keep-existing-results"
+    assert prev_plane.read_bytes() == b"original-plane-bytes"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+class _SlowTimeoutBitPlanesAnalyzer(BitPlanesAnalyzer):
+    """Module-level test analyzer whose PNG streaming exceeds its short timeout."""
+
+    name = "bitplanes_slow_test"
+    timeout = 0.25
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        # Hold work inside staged dir long enough for run_analyzer() to terminate.
+        from app.analyzers import bitplanes as bp_mod
+
+        orig_stream = bp_mod._stream_remap_png
+
+        def slow_stream(*args: object, **kwargs: object) -> int:
+            stop_event = kwargs.get("stop_event")
+            if isinstance(stop_event, threading.Event):
+                stop_event.wait(2.0)
+            else:
+                time.sleep(2.0)
+            return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+
+        bp_mod._stream_remap_png = slow_stream
+        try:
+            return super().run(ctx)
+        finally:
+            bp_mod._stream_remap_png = orig_stream
+
+
+def test_registry_timeout_preserves_previous_results_and_cleans_staging(
+    tmp_path: Path,
+) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGBA", (16, 16), (12, 34, 56, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    # First produce valid previous results.
+    first = BitPlanesAnalyzer().run(ctx)
+    assert first.status == "nothing"
+    sentinel = ctx.result_dir / "bitplanes" / "sentinel.txt"
+    sentinel.write_text("prior-good-output", encoding="utf-8")
+
+    # Actual registry timeout terminates child process mid-run.
+    timed_out = run_analyzer(_SlowTimeoutBitPlanesAnalyzer(), ctx)
+    assert timed_out.status == "timeout"
+    assert sentinel.read_text(encoding="utf-8") == "prior-good-output"
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+
+    # On POSIX SIGTERM runs finally so stage dir is already gone; on Windows
+    # TerminateProcess leaves stage dir behind, and the next run sweeps it cleanly.
+    if os.name == "posix":
+        assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+    recovered = BitPlanesAnalyzer().run(ctx)
+    assert recovered.status == "nothing"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_forcible_kill_preserves_previous_results_and_sweeps_on_next_run(
+    tmp_path: Path,
+) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGBA", (32, 32), (20, 40, 60, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    first = BitPlanesAnalyzer().run(ctx)
+    assert first.status == "nothing"
+    sentinel = ctx.result_dir / "bitplanes" / "sentinel.txt"
+    sentinel.write_text("survives-sigkill", encoding="utf-8")
+
+    ready_flag = tmp_path / "child_writing.flag"
+    child_code = "\n".join(
+        [
+            "import threading",
+            "from pathlib import Path",
+            "from app.analyzers import bitplanes as bp",
+            "from app.analyzers.base import AnalyzerContext",
+            "orig = bp._stream_remap_png",
+            f"flag = Path({str(ready_flag)!r})",
+            "def slow(*a, **kw):",
+            "    flag.write_text('1')",
+            "    threading.Event().wait(10)",
+            "    return orig(*a, **kw)",
+            "bp._stream_remap_png = slow",
+            f"bp.BitPlanesAnalyzer().run(AnalyzerContext(file_path=Path({str(img_path)!r}), result_dir=Path({str(ctx.result_dir)!r}), mime='image/png'))",
+        ]
+    )
+    proc = subprocess.Popen([sys.executable, "-c", child_code])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_flag.exists():
+            time.sleep(0.02)
+        assert ready_flag.exists(), "Child never entered staged PNG write"
+        proc.kill()  # SIGKILL on POSIX / TerminateProcess on Windows (bypasses finally!)
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # Previous results must stay untouched and no partial PNGs leak into bitplanes/.
+    assert sentinel.read_text(encoding="utf-8") == "survives-sigkill"
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    # Hard kill bypasses finally, leaving an orphaned hidden staging folder until next run.
+    assert len(list(ctx.result_dir.glob(".bitplanes-stage-*"))) == 1
+
+    # Next run cleans up the orphaned staging dir automatically.
+    next_run = BitPlanesAnalyzer().run(ctx)
+    assert next_run.status == "nothing"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_recovery_restores_backup_after_hard_kill(tmp_path: Path) -> None:
+    result_dir = tmp_path / "results"
+    result_dir.mkdir(parents=True, exist_ok=True)
+    final_dir = result_dir / "bitplanes"
+
+    # Simulate SIGKILL right after moving final -> backup, before staged -> final.
+    orphan_stage = result_dir / ".bitplanes-stage-killed"
+    (orphan_stage / "bitplanes").mkdir(parents=True)
+    (orphan_stage / "bitplanes" / "partial.png").write_bytes(b"incomplete")
+    (orphan_stage / "backup").mkdir(parents=True)
+    (orphan_stage / "backup" / "preserved.txt").write_text("restored-after-sigkill", encoding="utf-8")
+
+    _recover_and_prune_staging(result_dir, final_dir)
+
+    assert (final_dir / "preserved.txt").read_text(encoding="utf-8") == "restored-after-sigkill"
+    assert not (final_dir / "partial.png").exists()
+    assert list(result_dir.glob(".bitplanes-stage-*")) == []
