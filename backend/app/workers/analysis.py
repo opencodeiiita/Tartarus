@@ -441,6 +441,17 @@ def _resolve_results_root(upload_dir: Path) -> Path:
     return upload_dir / "results"
 
 
+async def _persist_result(
+    tools: ToolResultRepository, result: ToolResult
+) -> None:
+    """Save or replace a tool result without creating duplicate rows."""
+    upsert_fn = getattr(tools, "upsert", None)
+    if callable(upsert_fn):
+        await upsert_fn(result)
+    else:
+        await tools.add(result)
+
+
 async def process_submission(
     submission_id: str,
     submissions: SubmissionRepository,
@@ -540,8 +551,13 @@ async def process_submission(
             submission_id=submission.id,
         )
 
-        existing_tools = {
-            r.tool for r in await tools.list_for_submission(submission.id)
+        saved_by_tool = {
+            r.tool: r for r in await tools.list_for_submission(submission.id)
+        }
+        completed_tools = {
+            tool_name
+            for tool_name, saved in saved_by_tool.items()
+            if saved.status in {"ok", "skipped"}
         }
 
         soft_limit = (
@@ -552,7 +568,7 @@ async def process_submission(
         deadline = monotonic() + soft_limit
 
         for analyzer in valid_analyzers:
-            if analyzer.name in existing_tools:
+            if analyzer.name in completed_tools:
                 continue
             started = monotonic()
             skip_failed = False
@@ -635,7 +651,7 @@ async def process_submission(
                     duration_ms=max(0, duration_ms),
                 )
             try:
-                await tools.add(tool_result)
+                await _persist_result(tools, tool_result)
             except (InvalidDocument, OverflowError, UnicodeEncodeError) as exc:
                 logger.error(
                     "Could not serialize result for %s on submission %s (%s)",
@@ -652,7 +668,7 @@ async def process_submission(
                     files=[],
                     duration_ms=max(0, duration_ms),
                 )
-                await tools.add(fallback)
+                await _persist_result(tools, fallback)
 
         await submissions.set_status(submission.id, "completed")
     except Exception:
