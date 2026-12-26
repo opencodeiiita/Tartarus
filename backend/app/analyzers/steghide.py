@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import shutil
 import tempfile
 from pathlib import Path
@@ -36,12 +37,24 @@ def _is_hard_error(stderr: str) -> bool:
     return any(marker in lowered for marker in _HARD_ERROR_MARKERS)
 
 
-def _build_text_preview(raw_bytes: bytes, secret: str | None) -> tuple[str | None, bool]:
-    """Decode readable UTF-8 text, redact any passphrase, and cap preview length."""
+def _read_preview(path: Path, secret: str | None) -> tuple[str | None, bool]:
+    """Read a bounded UTF-8 prefix, redact any passphrase, and cap preview length."""
+    secret_bytes = secret.encode("utf-8") if secret else b""
+    max_read = (_MAX_PREVIEW_CHARS * 4) + len(secret_bytes)
+
+    with path.open("rb") as handle:
+        raw_bytes = handle.read(max_read + 1)
+
+    file_truncated = len(raw_bytes) > max_read
+    raw_bytes = raw_bytes[:max_read]
+
     if b"\x00" in raw_bytes:
         return None, False
+
+    decoder = codecs.getincrementaldecoder("utf-8")()
     try:
-        text = raw_bytes.decode("utf-8")
+        # Leave final=False when truncated so a split trailing UTF-8 char isn't treated as binary.
+        text = decoder.decode(raw_bytes, final=not file_truncated)
     except UnicodeDecodeError:
         return None, False
 
@@ -49,7 +62,7 @@ def _build_text_preview(raw_bytes: bytes, secret: str | None) -> tuple[str | Non
     if secret:
         text = text.replace(secret, "[REDACTED]")
 
-    if len(text) > _MAX_PREVIEW_CHARS:
+    if len(text) > _MAX_PREVIEW_CHARS or file_truncated:
         return f"{text[:_MAX_PREVIEW_CHARS]}\n... (truncated)", True
     return text, True
 
@@ -178,7 +191,10 @@ class SteghideAnalyzer(BaseAnalyzer):
                     continue
 
                 if not tmp_out.is_file():
-                    continue
+                    return AnalyzerResult(
+                        status="error",
+                        summary="Steghide reported success but produced no output file",
+                    )
 
                 out_dir = ctx.result_dir / self.name
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -186,7 +202,8 @@ class SteghideAnalyzer(BaseAnalyzer):
                 shutil.move(str(tmp_out), str(final_path))
 
             try:
-                raw_bytes = final_path.read_bytes()
+                size_bytes = final_path.stat().st_size
+                preview, preview_available = _read_preview(final_path, ctx.password)
             except OSError:
                 return AnalyzerResult(
                     status="error",
@@ -194,8 +211,6 @@ class SteghideAnalyzer(BaseAnalyzer):
                 )
 
             rel_path = f"{self.name}/payload"
-            size_bytes = len(raw_bytes)
-            preview, preview_available = _build_text_preview(raw_bytes, ctx.password)
             return AnalyzerResult(
                 status="found",
                 summary=f"Extracted steghide payload ({size_bytes} bytes)",

@@ -263,14 +263,69 @@ def test_timeout_returns_timeout_status(tmp_path: Path, monkeypatch: pytest.Monk
     assert result.status == "timeout"
 
 
-def test_missing_output_file_is_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_password_redaction_across_preview_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "BOUNDARY_SECRET_TOKEN_98765"
+    ctx = _make_ctx(tmp_path, password=secret)
+    prefix = "A" * (_MAX_PREVIEW_CHARS - 5)
+    payload = f"{prefix}{secret} trailing text"
+
+    def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[1] == "info":
+            return _ok_result()
+        out_path = Path(argv[argv.index("-xf") + 1])
+        out_path.write_text(payload, encoding="utf-8")
+        return _ok_result()
+
+    monkeypatch.setattr("app.analyzers.steghide.run_tool", fake_run_tool)
+
+    result = SteghideAnalyzer().run(ctx)
+
+    assert result.status == "found"
+    assert secret not in result.output
+    assert "BOUNDARY" not in result.output
+    assert "[REDA" in result.output
+    assert "(truncated)" in result.output
+    assert result.meta == {"size_bytes": len(payload.encode("utf-8")), "preview_available": True}
+
+
+def test_truncated_utf8_preview_is_still_readable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path, password="pw")
+    # '€' is 3 bytes in UTF-8, so an 8000-byte bounded read cuts mid-character.
+    payload = "€" * 3000
+
+    def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[1] == "info":
+            return _ok_result()
+        out_path = Path(argv[argv.index("-xf") + 1])
+        out_path.write_text(payload, encoding="utf-8")
+        return _ok_result()
+
+    monkeypatch.setattr("app.analyzers.steghide.run_tool", fake_run_tool)
+
+    result = SteghideAnalyzer().run(ctx)
+
+    assert result.status == "found"
+    assert result.meta == {"size_bytes": len(payload.encode("utf-8")), "preview_available": True}
+    assert "€" in result.output
+    assert "(truncated)" in result.output
+
+
+def test_missing_output_file_returns_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _make_ctx(tmp_path, password="pw")
     monkeypatch.setattr("app.analyzers.steghide.run_tool", lambda *args, **kwargs: _ok_result())
 
     result = SteghideAnalyzer().run(ctx)
 
-    assert result.status == "nothing"
+    assert result.status == "error"
+    assert result.summary == "Steghide reported success but produced no output file"
     assert result.files == []
+    assert not (ctx.result_dir / "steghide").exists()
 
 
 def test_missing_file_and_corrupt_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
