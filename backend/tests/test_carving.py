@@ -10,7 +10,9 @@ import os
 import shutil
 import stat
 import struct
+import sys
 import tarfile
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -28,7 +30,7 @@ from app.analyzers.carving import (
     parse_binwalk_output,
     parse_foremost_audit,
 )
-from app.utils.runner import RunResult
+from app.utils.runner import RunResult, run_tool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SAMPLES_DIR = REPO_ROOT / "samples"
@@ -582,13 +584,214 @@ def test_handles_missing_file_missing_binaries_and_timeouts(
     assert timeout_res.status == "timeout"
 
 
+def test_both_tools_nonzero_exit_returns_error_and_timeout_plus_missing_returns_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+
+    # 1. Both tools exit non-zero -> status == "error"
+    def both_nonzero(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        return RunResult(2, "", "tool failed", False, False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", both_nonzero)
+    res_both_err = CarvingAnalyzer().run(ctx)
+    assert res_both_err.status == "error"
+    assert res_both_err.meta["binwalk_failed"] is True
+    assert res_both_err.meta["foremost_failed"] is True
+
+    # 2. One times out and the other is missing -> status == "timeout"
+    def binwalk_timeout_foremost_missing(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            return RunResult(None, "", "", False, True)
+        raise FileNotFoundError("foremost not installed")
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", binwalk_timeout_foremost_missing)
+    res_bw_to = CarvingAnalyzer().run(ctx)
+    assert res_bw_to.status == "timeout"
+    assert res_bw_to.meta["binwalk_timed_out"] is True
+    assert res_bw_to.meta["foremost_available"] is False
+
+    def binwalk_missing_foremost_timeout(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            raise FileNotFoundError("binwalk not installed")
+        return RunResult(None, "", "", False, True)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", binwalk_missing_foremost_timeout)
+    res_fm_to = CarvingAnalyzer().run(ctx)
+    assert res_fm_to.status == "timeout"
+    assert res_fm_to.meta["binwalk_available"] is False
+    assert res_fm_to.meta["foremost_timed_out"] is True
+
+    # 3. One exits non-zero and the other is missing -> status == "error"
+    def binwalk_err_foremost_missing(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            return RunResult(1, "", "bad input", False, False)
+        raise FileNotFoundError("foremost not installed")
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", binwalk_err_foremost_missing)
+    res_one_err = CarvingAnalyzer().run(ctx)
+    assert res_one_err.status == "error"
+
+
+def test_collect_checks_count_and_size_before_hashing_oversized_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+    hashed_paths: list[str] = []
+    real_sha256_file = carving_mod._sha256_file
+
+    def tracking_sha256_file(path: Path) -> str:
+        hashed_paths.append(path.name)
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(carving_mod, "_sha256_file", tracking_sha256_file)
+
+    def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        if argv[0] == "binwalk" and "-e" in argv:
+            out_dir = Path(argv[argv.index("--directory") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            # Write two files (sorted): huge.bin exceeds max_single_file_bytes;
+            # small_1.bin & small_2.bin hit max_files=1 so small_2.bin is skipped before hashing.
+            (out_dir / "huge.bin").write_bytes(b"H" * (128 * 1024))
+            (out_dir / "small_1.bin").write_bytes(b"ok-1")
+            (out_dir / "small_2.bin").write_bytes(b"ok-2")
+            return RunResult(0, "", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", fake_run_tool)
+
+    analyzer = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=1024 * 1024,
+            max_single_file_bytes=32 * 1024,
+            max_files=1,
+        )
+    )
+    res = analyzer.run(ctx)
+
+    assert res.status == "found"
+    assert "huge.bin" not in hashed_paths
+    assert "small_2.bin" not in hashed_paths
+    assert hashed_paths == ["small_1.bin"]
+
+
+def test_enforces_byte_and_file_count_limits_during_tool_extraction_and_bounds_peak_temp_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+    real_run_tool = run_tool
+    total_attempted_bytes = 20 * 256 * 1024  # 5 MiB would be written if unguarded
+
+    def runaway_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        if argv[0] == "binwalk" and "-e" in argv:
+            out_dir = Path(argv[argv.index("--directory") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            writer_script = (
+                "import pathlib, time\n"
+                f"out = pathlib.Path({str(out_dir)!r})\n"
+                "chunk = b'X' * (256 * 1024)\n"
+                "for i in range(20):\n"
+                "    (out / f'blob_{i:02d}.bin').write_bytes(chunk)\n"
+                "    time.sleep(0.03)\n"
+            )
+            return real_run_tool([sys.executable, "-c", writer_script], cwd=cwd, timeout=timeout)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", runaway_run_tool)
+
+    max_total = 512 * 1024
+    analyzer = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=max_total,
+            max_single_file_bytes=256 * 1024,
+            max_files=10,
+        )
+    )
+    started = time.monotonic()
+    res = analyzer.run(ctx)
+    elapsed = time.monotonic() - started
+
+    assert res.status == "found"
+    assert "zip_bomb" in res.meta["limits_hit"]
+    assert res.meta["peak_temp_bytes"] < total_attempted_bytes // 2
+    assert res.meta["total_extracted_bytes"] <= max_total
+    assert elapsed < 5.0
+
+
+def test_enforces_file_count_limit_during_tool_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+    real_run_tool = run_tool
+
+    def many_files_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        if argv[0] == "binwalk" and "-e" in argv:
+            out_dir = Path(argv[argv.index("--directory") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            writer_script = (
+                "import pathlib, time\n"
+                f"out = pathlib.Path({str(out_dir)!r})\n"
+                "for i in range(60):\n"
+                "    (out / f'item_{i:02d}.txt').write_text('ok', encoding='utf-8')\n"
+                "    time.sleep(0.02)\n"
+            )
+            return real_run_tool([sys.executable, "-c", writer_script], cwd=cwd, timeout=timeout)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", many_files_run_tool)
+
+    analyzer = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=1024 * 1024,
+            max_single_file_bytes=64 * 1024,
+            max_files=5,
+        )
+    )
+    res = analyzer.run(ctx)
+
+    assert res.status == "found"
+    assert "file_count_limit" in res.meta["limits_hit"]
+    assert res.meta["extracted_file_count"] <= 5
+
+
 def test_runs_safely_inside_isolated_process_runner(
     tmp_path: Path,
 ) -> None:
-    # Verify CarvingAnalyzer is picklable and survives run_analyzer() subprocess boundary
-    ctx = _make_ctx(tmp_path, mime="application/pdf", content=b"%PDF-1.4")
+    sample_png = SAMPLES_DIR / "zip" / "sauravkrsingh19.png"
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    ctx = AnalyzerContext(
+        file_path=sample_png,
+        result_dir=res_dir,
+        mime="image/png",
+        submission_id="sub-proc-1",
+    )
+
     res = run_analyzer(CarvingAnalyzer(), ctx)
-    assert res.status == "skipped"
+
+    assert res.status != "skipped"
+    if shutil.which("binwalk") and shutil.which("foremost"):
+        assert res.status == "found"
+        assert any(
+            "TARTARUS{z1p_4pp3nd3d_4ft3r_th3_png}"
+            in (res_dir / rel).read_text(encoding="utf-8", errors="replace")
+            for rel in res.files
+        )
+    else:
+        assert res.status == "error"
+        assert "not installed" in res.summary
 
 
 @pytest.mark.skipif(
