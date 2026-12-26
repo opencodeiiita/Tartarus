@@ -46,6 +46,49 @@ class _InMemoryAsyncCollection:
         key = str(document.get("_id") or f"{document.get('submission_id')}::{document.get('tool')}::{len(self._store)}")
         self._store[key] = dict(document)
 
+    async def replace_one(
+        self,
+        query: dict[str, Any],
+        document: dict[str, Any],
+        upsert: bool = False,
+    ) -> Any:
+        for key, existing in self._store.items():
+            if all(existing.get(k) == v for k, v in query.items()):
+                replacement = dict(document)
+                if "_id" not in replacement and "_id" in existing:
+                    replacement["_id"] = existing["_id"]
+                self._store[key] = replacement
+
+                class _MatchedRes:
+                    matched_count = 1
+                    modified_count = 1
+                    upserted_id = None
+
+                return _MatchedRes()
+
+        if upsert:
+            replacement = dict(document)
+            new_id = replacement.get("_id")
+            if new_id is None:
+                new_id = f"upsert-{len(self._store)}"
+                replacement["_id"] = new_id
+            key = str(new_id)
+            self._store[key] = replacement
+
+            class _UpsertedRes:
+                matched_count = 0
+                modified_count = 0
+                upserted_id = new_id
+
+            return _UpsertedRes()
+
+        class _MissRes:
+            matched_count = 0
+            modified_count = 0
+            upserted_id = None
+
+        return _MissRes()
+
     async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> Any:
         doc = self._store.get(query.get("_id", ""))
         matched = doc is not None and all(doc.get(k) == v for k, v in query.items())
@@ -171,6 +214,7 @@ def test_real_redis_rq_forced_failure_triggers_callback_and_retains_results(
         mime="image/png",
         size=16,
         status="running",
+        attempt_id="attempt-forced-fail",
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
     existing_tool = ToolResult(
@@ -194,6 +238,12 @@ def test_real_redis_rq_forced_failure_triggers_callback_and_retains_results(
         return None
 
     def _boom(_submission_id: str) -> None:
+        from rq import get_current_job
+
+        job = get_current_job()
+        if job is not None:
+            job.meta["attempt_id"] = "attempt-forced-fail"
+            job.save_meta()
         raise RuntimeError("forced worker crash")
 
     monkeypatch.setattr("app.workers.analysis.connect", _noop)
@@ -219,3 +269,44 @@ def test_real_redis_rq_forced_failure_triggers_callback_and_retains_results(
         for key in (f"rq:job:{expected_job_id}", f"rq:queue:{queue_name}"):
             conn.delete(key)
         conn.close()
+
+
+def test_inmemory_collection_replace_one_and_upsert() -> None:
+    import asyncio
+
+    store: dict[str, dict[str, Any]] = {}
+    col = _InMemoryAsyncCollection(store)
+
+    miss = asyncio.run(
+        col.replace_one({"submission_id": "s1", "tool": "exif"}, {"v": 1}, upsert=False)
+    )
+    assert miss.matched_count == 0
+    assert miss.modified_count == 0
+    assert miss.upserted_id is None
+    assert store == {}
+
+    upserted = asyncio.run(
+        col.replace_one(
+            {"submission_id": "s1", "tool": "exif"},
+            {"submission_id": "s1", "tool": "exif", "status": "error"},
+            upsert=True,
+        )
+    )
+    assert upserted.matched_count == 0
+    assert upserted.modified_count == 0
+    assert upserted.upserted_id is not None
+    assert len(store) == 1
+
+    replaced = asyncio.run(
+        col.replace_one(
+            {"submission_id": "s1", "tool": "exif"},
+            {"submission_id": "s1", "tool": "exif", "status": "ok"},
+            upsert=True,
+        )
+    )
+    assert replaced.matched_count == 1
+    assert replaced.modified_count == 1
+    assert replaced.upserted_id is None
+    saved = next(iter(store.values()))
+    assert saved["_id"] == upserted.upserted_id
+    assert saved["status"] == "ok"

@@ -13,14 +13,15 @@ import re
 import signal
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 from bson.errors import InvalidDocument
 from pydantic import BaseModel
-from rq import Queue
+from rq import Queue, get_current_job
 from rq.job import Job
 
 from app.config import settings
@@ -464,6 +465,7 @@ async def process_submission(
     runner: Callable[[Any, Any, float], dict[str, Any]] = run_analyzer_isolated,
     global_time_limit: float | None = None,
     password_decryptor: Callable[[str], str] = _default_decrypt_password,
+    attempt_id: str | None = None,
 ) -> Submission | None:
     """Claim a queued submission, run all analyzers safely, and persist each result."""
     submission = await submissions.get(submission_id)
@@ -498,9 +500,14 @@ async def process_submission(
         and _TOOL_NAME_RE.fullmatch(a.name)
     ]
 
-    claimed = await submissions.claim_for_processing(
-        submission.id, len(valid_analyzers)
-    )
+    if attempt_id is not None:
+        claimed = await submissions.claim_for_processing(
+            submission.id, len(valid_analyzers), attempt_id=attempt_id
+        )
+    else:
+        claimed = await submissions.claim_for_processing(
+            submission.id, len(valid_analyzers)
+        )
     if not claimed:
         logger.info(
             "Submission %s already claimed or not queued (status=%s)",
@@ -679,7 +686,7 @@ async def process_submission(
     return await submissions.get(submission.id)
 
 
-async def _run_job_async(submission_id: str) -> None:
+async def _run_job_async(submission_id: str, attempt_id: str) -> None:
     await connect()
     try:
         db = get_database()
@@ -687,6 +694,7 @@ async def _run_job_async(submission_id: str) -> None:
             submission_id,
             SubmissionRepository(db),
             ToolResultRepository(db),
+            attempt_id=attempt_id,
         )
     finally:
         await disconnect()
@@ -694,15 +702,24 @@ async def _run_job_async(submission_id: str) -> None:
 
 def analyze_submission(submission_id: str) -> None:
     """RQ worker entrypoint invoked by ``rq worker default``."""
-    asyncio.run(_run_job_async(submission_id))
+    attempt_id = uuid4().hex
+    current_job = get_current_job()
+    if current_job is not None:
+        current_job.meta["attempt_id"] = attempt_id
+        current_job.save_meta()
+    asyncio.run(_run_job_async(submission_id, attempt_id))
 
 
-async def _mark_submission_failed_on_callback(submission_id: str) -> bool:
+async def _mark_submission_failed_on_callback(
+    submission_id: str, attempt_id: str | None = None
+) -> bool:
     """Mark a still-running submission as failed when its RQ job fails or times out."""
     await connect()
     try:
         db = get_database()
-        return await SubmissionRepository(db).mark_failed_if_running(submission_id)
+        return await SubmissionRepository(db).mark_failed_if_running(
+            submission_id, attempt_id=attempt_id
+        )
     finally:
         await disconnect()
 
@@ -717,11 +734,20 @@ def handle_job_failure(
     """RQ ``on_failure`` callback: mark running submission failed without losing results.
 
     Guards against late callbacks overwriting a submission that has already
-    completed, been requeued, or been superseded by a newer RQ job.
+    completed, been requeued, or been superseded by a newer retry attempt.
     """
     if not job.args:
         return
     submission_id = str(job.args[0])
+    meta = getattr(job, "meta", None)
+    attempt_id = meta.get("attempt_id") if isinstance(meta, Mapping) else None
+    if not isinstance(attempt_id, str) or not attempt_id:
+        logger.info(
+            "Ignoring failure callback for %s; job %s has no recorded attempt_id",
+            submission_id,
+            job.id,
+        )
+        return
 
     if connection is not None and job.id:
         try:
@@ -747,9 +773,10 @@ def handle_job_failure(
 
     exc_name = getattr(exc_type, "__name__", str(exc_type))
     logger.error(
-        "RQ job %s for submission %s failed (%s); marking running submission failed",
+        "RQ job %s for submission %s (attempt=%s) failed (%s); marking running submission failed",
         job.id,
         submission_id,
+        attempt_id,
         exc_name,
     )
-    asyncio.run(_mark_submission_failed_on_callback(submission_id))
+    asyncio.run(_mark_submission_failed_on_callback(submission_id, attempt_id=attempt_id))

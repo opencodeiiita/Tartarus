@@ -130,6 +130,7 @@ def test_callback_marks_running_failed_and_preserves_completed_results(
         mime="image/png",
         size=10,
         status="running",
+        attempt_id="attempt-1",
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
     tool_res = ToolResult(
@@ -156,6 +157,7 @@ def test_callback_marks_running_failed_and_preserves_completed_results(
         args=(sub.id,),
         origin="default",
         enqueued_at=datetime.now(UTC),
+        meta={"attempt_id": "attempt-1"},
     )
     handle_job_failure(fake_job, None, TimeoutError, TimeoutError("hard timeout"), None)
 
@@ -217,6 +219,7 @@ def test_late_callback_ignored_when_newer_rq_job_is_active(
         args=("sub-99",),
         origin="default",
         enqueued_at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
+        meta={"attempt_id": "attempt-old"},
     )
     newer_job = MagicMock(
         is_queued=False,
@@ -234,3 +237,106 @@ def test_late_callback_ignored_when_newer_rq_job_is_active(
     monkeypatch.setattr("app.workers.analysis.Queue", _FakeQueue)
     handle_job_failure(old_job, MagicMock(), RuntimeError, RuntimeError("old"), None)
     assert called is False
+
+
+def test_stale_callback_ignored_on_redis_lookup_failure_when_attempt_id_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test A: Redis lookup fails; stale attempt-A callback must not fail attempt-B."""
+    sub = Submission(
+        sha256="d" * 64,
+        filename="race_a.png",
+        mime="image/png",
+        size=10,
+        status="queued",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    sub_store = {sub.id: sub.to_document()}
+    fake_db = _FakeDb(sub_store, [])
+    repo = SubmissionRepository(fake_db)  # type: ignore[arg-type]
+
+    # Attempt A claims, fails/requeues, then Attempt B claims.
+    assert asyncio.run(repo.claim_for_processing(sub.id, 1, attempt_id="attempt-A"))
+    assert asyncio.run(repo.mark_failed_if_running(sub.id, attempt_id="attempt-A"))
+    assert asyncio.run(repo.requeue_failed(sub.id))
+    assert asyncio.run(repo.claim_for_processing(sub.id, 1, attempt_id="attempt-B"))
+
+    async def _noop() -> None:
+        return None
+
+    class _FailingQueue:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def fetch_job(self, _job_id: str) -> Any:
+            raise ConnectionError("Redis unavailable during lookup")
+
+    monkeypatch.setattr("app.workers.analysis.connect", _noop)
+    monkeypatch.setattr("app.workers.analysis.disconnect", _noop)
+    monkeypatch.setattr("app.workers.analysis.get_database", lambda: fake_db)
+    monkeypatch.setattr("app.workers.analysis.Queue", _FailingQueue)
+
+    stale_job_a = MagicMock(
+        id=f"analyze-{sub.id}",
+        args=(sub.id,),
+        origin="default",
+        enqueued_at=datetime.now(UTC),
+        meta={"attempt_id": "attempt-A"},
+    )
+    handle_job_failure(
+        stale_job_a, MagicMock(), RuntimeError, RuntimeError("stale A"), None
+    )
+
+    assert sub_store[sub.id]["status"] == "running"
+    assert sub_store[sub.id]["attempt_id"] == "attempt-B"
+
+
+def test_stale_callback_ignored_when_retry_starts_between_lookup_and_db_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test B: Retry B claims between callback's Redis lookup and atomic DB update."""
+    sub = Submission(
+        sha256="e" * 64,
+        filename="race_b.png",
+        mime="image/png",
+        size=10,
+        status="queued",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    sub_store = {sub.id: sub.to_document()}
+    fake_db = _FakeDb(sub_store, [])
+    repo = SubmissionRepository(fake_db)  # type: ignore[arg-type]
+
+    assert asyncio.run(repo.claim_for_processing(sub.id, 1, attempt_id="attempt-A"))
+
+    class _RaceQueue:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def fetch_job(self, _job_id: str) -> Any:
+            # Lookup sees no newer job yet; then Retry B starts before DB update.
+            sub_store[sub.id]["status"] = "running"
+            sub_store[sub.id]["attempt_id"] = "attempt-B"
+            return None
+
+    async def _noop() -> None:
+        return None
+
+    monkeypatch.setattr("app.workers.analysis.connect", _noop)
+    monkeypatch.setattr("app.workers.analysis.disconnect", _noop)
+    monkeypatch.setattr("app.workers.analysis.get_database", lambda: fake_db)
+    monkeypatch.setattr("app.workers.analysis.Queue", _RaceQueue)
+
+    stale_job_a = MagicMock(
+        id=f"analyze-{sub.id}",
+        args=(sub.id,),
+        origin="default",
+        enqueued_at=datetime.now(UTC),
+        meta={"attempt_id": "attempt-A"},
+    )
+    handle_job_failure(
+        stale_job_a, MagicMock(), TimeoutError, TimeoutError("stale timeout A"), None
+    )
+
+    assert sub_store[sub.id]["status"] == "running"
+    assert sub_store[sub.id]["attempt_id"] == "attempt-B"

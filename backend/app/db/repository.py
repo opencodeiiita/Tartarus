@@ -6,6 +6,7 @@ these classes, which keeps the storage details (collection names, the
 """
 
 from collections.abc import AsyncIterator
+from uuid import uuid4
 
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
@@ -72,15 +73,19 @@ class SubmissionRepository:
         return result.modified_count == 1
 
     async def claim_for_processing(
-        self, submission_id: str, planned_analyzers: int
+        self,
+        submission_id: str,
+        planned_analyzers: int,
+        attempt_id: str | None = None,
     ) -> bool:
-        """Atomically transition a queued submission to running."""
+        """Atomically transition a queued submission to running and record ``attempt_id``."""
         result = await self._collection.update_one(
             {"_id": submission_id, "status": "queued"},
             {
                 "$set": {
                     "status": "running",
                     "planned_analyzers": planned_analyzers,
+                    "attempt_id": attempt_id or uuid4().hex,
                 }
             },
         )
@@ -94,14 +99,23 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
-    async def mark_failed_if_running(self, submission_id: str) -> bool:
-        """Atomically transition a running submission to failed.
+    async def mark_failed_if_running(
+        self,
+        submission_id: str,
+        attempt_id: str | None = None,
+    ) -> bool:
+        """Atomically transition a running submission to failed for the owning attempt.
 
-        Guards against a late RQ failure callback overwriting a submission that
-        has already completed or been requeued.
+        Checks ``status == "running"`` and ``attempt_id`` together in a single
+        atomic database update so a stale callback can never overwrite a
+        completed, requeued, or newer retry attempt.
         """
         result = await self._collection.update_one(
-            {"_id": submission_id, "status": "running"},
+            {
+                "_id": submission_id,
+                "status": "running",
+                "attempt_id": attempt_id,
+            },
             {"$set": {"status": "failed"}},
         )
         return result.modified_count == 1
