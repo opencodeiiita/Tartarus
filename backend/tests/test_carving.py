@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import time
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -657,3 +658,110 @@ def test_carving_limits_rejects_invalid_values() -> None:
         CarvingLimits(max_file_count=0)
     with pytest.raises(ValueError, match="CarvingLimits"):
         CarvingLimits(max_recursion_depth=-1)
+    with pytest.raises(ValueError, match="CarvingLimits"):
+        CarvingLimits(max_traversal_entries=0)
+
+
+def test_live_staging_guard_enforces_limits_while_tool_writes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    img = tmp_path / "flood.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"F" * 32)
+    res_dir = tmp_path / "res"
+    limits = CarvingLimits(max_total_bytes=4096, max_file_count=5)
+    invocations: list[list[str]] = []
+    purged_mid_run = False
+
+    def _fake_run_tool(argv: list[str], **_kwargs) -> RunResult:
+        nonlocal purged_mid_run
+        invocations.append(argv)
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(
+                returncode=0,
+                stdout="32 0x20 Zip archive data\n",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        if argv[0] == "binwalk" and "-e" in argv:
+            stage = Path(argv[argv.index("-C") + 1])
+            first = stage / "blob_0.bin"
+            first.write_bytes(b"\x00" * 16_384)
+            # Wait briefly so the live staging watcher detects and purges mid-run.
+            for _ in range(25):
+                if not first.exists():
+                    purged_mid_run = True
+                    break
+                time.sleep(0.02)
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
+    res = CarvingAnalyzer(limits=limits).run(
+        AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
+    )
+    assert purged_mid_run is True
+    assert res.status == "error"
+    assert "exceeded" in res.summary.lower()
+    assert res.meta["resource_usage"]["total_extracted_bytes"] == 0
+    # Foremost is skipped once the live staging guard trips during Binwalk.
+    assert [argv[0] for argv in invocations] == ["binwalk", "binwalk"]
+
+
+def test_incremental_walk_enforces_traversal_entry_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    img = tmp_path / "many_entries.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"E" * 32)
+    limits = CarvingLimits(max_traversal_entries=4, max_file_count=50)
+
+    def _fake_run_tool(argv: list[str], **_kwargs) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(
+                returncode=0,
+                stdout="32 0x20 Zip archive data\n",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        if argv[0] == "binwalk" and "-e" in argv:
+            stage = Path(argv[argv.index("-C") + 1])
+            for i in range(10):
+                (stage / f"f{i}.txt").write_bytes(b"x")
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
+    res = CarvingAnalyzer(limits=limits).run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res", mime="image/png")
+    )
+    assert res.status == "error"
+    assert "traversal entries" in (res.meta["resource_usage"]["limit_exceeded"] or "").lower()
+
+
+def test_clean_image_with_offset_zero_container_signature_returns_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    img = tmp_path / "clean_container.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"P" * 32)
+
+    def _fake_run_tool(argv: list[str], **_kwargs) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(
+                returncode=0,
+                stdout="0             0x0             PNG image, 100 x 100, 8-bit/color RGBA, non-interlaced\n",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
+    res = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res", mime="image/png")
+    )
+    assert res.status == "nothing"
+    assert res.files == []
+    assert "PNG image" in res.output
+    assert res.meta["binwalk"]["signature_count"] == 1
+    assert res.meta["binwalk"]["signatures"][0]["offset"] == 0

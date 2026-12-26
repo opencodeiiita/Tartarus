@@ -37,6 +37,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -51,6 +52,19 @@ _MAX_SIGNATURES_IN_OUTPUT = 200
 _MAX_SIGNATURES_IN_META = 200
 _MAX_AUDIT_READ_BYTES = 1_048_576
 _MAX_REJECTED_PATHS_IN_META = 50
+_STAGING_POLL_INTERVAL_SECONDS = 0.02
+_CONTAINER_SIGNATURE_PREFIXES = (
+    "png image",
+    "jpeg image",
+    "jpg image",
+    "gif image",
+    "tiff image",
+    "pc bitmap",
+    "bmp",
+    "webp",
+    "riff (little-endian) data",
+    "microsoft icon",
+)
 
 _BINWALK_ROW_RE = re.compile(
     r"^\s*(?P<decimal>\d+)\s+(?P<hex>0x[0-9a-fA-F]+)\s+(?P<description>.+?)\s*$"
@@ -68,6 +82,7 @@ class CarvingLimits:
     max_file_count: int = 100
     max_recursion_depth: int = 3
     max_individual_file_size: int = 20 * 1024 * 1024  # 20 MiB
+    max_traversal_entries: int = 1000
 
     def __post_init__(self) -> None:
         if (
@@ -75,6 +90,7 @@ class CarvingLimits:
             or self.max_file_count < 1
             or self.max_recursion_depth < 0
             or self.max_individual_file_size < 1
+            or self.max_traversal_entries < 1
         ):
             raise ValueError("CarvingLimits values must be positive (depth >= 0)")
 
@@ -84,6 +100,7 @@ class CarvingLimits:
             "max_file_count": self.max_file_count,
             "max_recursion_depth": self.max_recursion_depth,
             "max_individual_file_size": self.max_individual_file_size,
+            "max_traversal_entries": self.max_traversal_entries,
         }
 
 
@@ -414,6 +431,97 @@ def _read_bounded_text(path: Path, max_bytes: int) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _is_container_signature_at_zero(sig: dict[str, Any]) -> bool:
+    """Return True if *sig* is the uploaded image's own container header at offset 0."""
+    if sig.get("offset") != 0:
+        return False
+    sig_lower = str(sig.get("signature", "")).strip().lower()
+    return any(sig_lower.startswith(prefix) for prefix in _CONTAINER_SIGNATURE_PREFIXES)
+
+
+def _purge_staging_files(stage_dir: Path) -> None:
+    """Best-effort unlink of regular files in *stage_dir* when a live limit trips."""
+    for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not (current / d).is_symlink()]
+        for fname in filenames:
+            fpath = current / fname
+            try:
+                if not fpath.is_symlink():
+                    fpath.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _watch_staging_budget(
+    stage_dir: Path,
+    budget: _ExtractionBudget,
+    stop_event: threading.Event,
+    *,
+    max_staging_bytes: int,
+    max_staging_files: int,
+) -> None:
+    """Monitor *stage_dir* while an external tool writes and enforce limits live."""
+    max_entries = budget.limits.max_traversal_entries
+    while not stop_event.is_set():
+        staged_bytes = 0
+        staged_files = 0
+        entries = 0
+        breach_reason: str | None = None
+
+        for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
+            current = Path(dirpath)
+            safe_dirs: list[str] = []
+            for dname in dirnames:
+                entries += 1
+                if entries > max_entries:
+                    breach_reason = (
+                        f"Maximum staging traversal entries ({max_entries}) exceeded"
+                    )
+                    break
+                if not (current / dname).is_symlink():
+                    safe_dirs.append(dname)
+            dirnames[:] = safe_dirs
+            if breach_reason is not None:
+                break
+
+            for fname in filenames:
+                entries += 1
+                if entries > max_entries:
+                    breach_reason = (
+                        f"Maximum staging traversal entries ({max_entries}) exceeded"
+                    )
+                    break
+                fpath = current / fname
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    staged_files += 1
+                    staged_bytes += st.st_size
+                    if staged_files > max_staging_files:
+                        breach_reason = (
+                            f"Maximum extracted file count ({budget.limits.max_file_count}) exceeded during tool write"
+                        )
+                        break
+                    if staged_bytes > max_staging_bytes:
+                        breach_reason = (
+                            f"Maximum total extracted bytes ({budget.limits.max_total_bytes}) exceeded during tool write"
+                        )
+                        break
+            if breach_reason is not None:
+                break
+
+        if breach_reason is not None:
+            if budget.limit_exceeded is None:
+                budget.limit_exceeded = breach_reason
+            _purge_staging_files(stage_dir)
+            return
+
+        stop_event.wait(_STAGING_POLL_INTERVAL_SECONDS)
+
+
 def _ingest_staged_files(
     stage_root: Path,
     dest_dir: Path,
@@ -428,107 +536,122 @@ def _ingest_staged_files(
     skip_filenames: frozenset[str] = frozenset(),
     audit_offsets: dict[str, int] | None = None,
 ) -> tuple[int, int]:
-    """Validate staged files, deduplicate by SHA-256 before copying, and enforce budgets."""
+    """Incrementally walk *stage_root*, validate, deduplicate, and enforce budgets."""
     accepted_count = 0
     ignored_self_matches = 0
+    traversed_entries = 0
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    discovered_paths: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(stage_root, followlinks=False):
+        if budget.limit_exceeded is not None:
+            break
         current = Path(dirpath)
         # Prune symlinked directories without descending into them.
         safe_dirs: list[str] = []
         for dname in sorted(dirnames):
+            traversed_entries += 1
+            if traversed_entries > limits.max_traversal_entries:
+                budget.limit_exceeded = (
+                    f"Maximum staging traversal entries ({limits.max_traversal_entries}) exceeded"
+                )
+                break
             dpath = current / dname
             if dpath.is_symlink():
                 budget.rejected_paths.append(str(dpath))
             else:
                 safe_dirs.append(dname)
         dirnames[:] = safe_dirs
-
-        for fname in sorted(filenames):
-            if fname in skip_filenames:
-                continue
-            discovered_paths.append(current / fname)
-
-    for src_path in discovered_paths:
         if budget.limit_exceeded is not None:
             break
-        if not _is_contained_regular_file(src_path, stage_root):
-            budget.rejected_paths.append(str(src_path))
-            continue
 
-        rel_from_stage = src_path.relative_to(stage_root)
-        target = _is_safe_member_path(rel_from_stage.as_posix(), dest_dir)
-        if target is None:
-            budget.rejected_paths.append(str(src_path))
-            continue
+        for fname in sorted(filenames):
+            if budget.limit_exceeded is not None:
+                break
+            traversed_entries += 1
+            if traversed_entries > limits.max_traversal_entries:
+                budget.limit_exceeded = (
+                    f"Maximum staging traversal entries ({limits.max_traversal_entries}) exceeded"
+                )
+                break
+            if fname in skip_filenames:
+                continue
 
-        try:
-            src_sha256, src_size = _stream_sha256_and_size(src_path)
-        except OSError:
-            budget.rejected_paths.append(str(src_path))
-            continue
+            src_path = current / fname
+            if not _is_contained_regular_file(src_path, stage_root):
+                budget.rejected_paths.append(str(src_path))
+                continue
 
-        # Ignore Foremost/Binwalk trivial self-match of the original uploaded file.
-        if src_sha256 == orig_sha256 and src_size == orig_size:
-            ignored_self_matches += 1
-            continue
-        if (
-            audit_offsets is not None
-            and audit_offsets.get(src_path.name) == 0
-            and src_size == orig_size
-            and src_sha256 == orig_sha256
-        ):
-            ignored_self_matches += 1
-            continue
+            rel_from_stage = src_path.relative_to(stage_root)
+            target = _is_safe_member_path(rel_from_stage.as_posix(), dest_dir)
+            if target is None:
+                budget.rejected_paths.append(str(src_path))
+                continue
 
-        # Deduplicate before copying to avoid redundant disk writes and double-counting budget.
-        if src_sha256 in seen_hashes:
-            existing = seen_hashes[src_sha256]
-            if tool_name not in existing["tools"]:
-                existing["tools"].append(tool_name)
-            continue
-
-        copied = _stream_copy_with_budget(src_path, target, budget)
-        if copied is None:
-            break
-        copied_sha256, copied_size = copied
-        rel_result_path = target.relative_to(result_dir).as_posix()
-        seen_hashes[copied_sha256] = {
-            "tool": tool_name,
-            "tools": [tool_name],
-            "path": rel_result_path,
-            "size": copied_size,
-            "sha256": copied_sha256,
-        }
-        accepted_count += 1
-
-        # If a carved file is a ZIP archive, inspect/extract its contents safely too.
-        if target.suffix.lower() == ".zip" and budget.limit_exceeded is None:
-            zip_out_dir = target.parent / f"{target.stem}_contents"
             try:
-                nested = safe_extract_zip(target, zip_out_dir, limits, budget, depth=1)
-            except (zipfile.BadZipFile, OSError):
-                nested = []
-            for item in nested:
-                item_path = Path(item["abs_path"])
-                item_sha = item["sha256"]
-                if item_sha in seen_hashes:
-                    existing = seen_hashes[item_sha]
-                    if tool_name not in existing["tools"]:
-                        existing["tools"].append(tool_name)
-                    item_path.unlink(missing_ok=True)
-                    continue
-                item_rel = item_path.relative_to(result_dir).as_posix()
-                seen_hashes[item_sha] = {
-                    "tool": tool_name,
-                    "tools": [tool_name],
-                    "path": item_rel,
-                    "size": item["size"],
-                    "sha256": item_sha,
-                }
-                accepted_count += 1
+                src_sha256, src_size = _stream_sha256_and_size(src_path)
+            except OSError:
+                budget.rejected_paths.append(str(src_path))
+                continue
+
+            # Ignore Foremost/Binwalk trivial self-match of the original uploaded file.
+            if src_sha256 == orig_sha256 and src_size == orig_size:
+                ignored_self_matches += 1
+                continue
+            if (
+                audit_offsets is not None
+                and audit_offsets.get(src_path.name) == 0
+                and src_size == orig_size
+                and src_sha256 == orig_sha256
+            ):
+                ignored_self_matches += 1
+                continue
+
+            # Deduplicate before copying to avoid redundant disk writes and double-counting budget.
+            if src_sha256 in seen_hashes:
+                existing = seen_hashes[src_sha256]
+                if tool_name not in existing["tools"]:
+                    existing["tools"].append(tool_name)
+                continue
+
+            copied = _stream_copy_with_budget(src_path, target, budget)
+            if copied is None:
+                break
+            copied_sha256, copied_size = copied
+            rel_result_path = target.relative_to(result_dir).as_posix()
+            seen_hashes[copied_sha256] = {
+                "tool": tool_name,
+                "tools": [tool_name],
+                "path": rel_result_path,
+                "size": copied_size,
+                "sha256": copied_sha256,
+            }
+            accepted_count += 1
+
+            # If a carved file is a ZIP archive, inspect/extract its contents safely too.
+            if target.suffix.lower() == ".zip" and budget.limit_exceeded is None:
+                zip_out_dir = target.parent / f"{target.stem}_contents"
+                try:
+                    nested = safe_extract_zip(target, zip_out_dir, limits, budget, depth=1)
+                except (zipfile.BadZipFile, OSError):
+                    nested = []
+                for item in nested:
+                    item_path = Path(item["abs_path"])
+                    item_sha = item["sha256"]
+                    if item_sha in seen_hashes:
+                        existing = seen_hashes[item_sha]
+                        if tool_name not in existing["tools"]:
+                            existing["tools"].append(tool_name)
+                        item_path.unlink(missing_ok=True)
+                        continue
+                    item_rel = item_path.relative_to(result_dir).as_posix()
+                    seen_hashes[item_sha] = {
+                        "tool": tool_name,
+                        "tools": [tool_name],
+                        "path": item_rel,
+                        "size": item["size"],
+                        "sha256": item_sha,
+                    }
+                    accepted_count += 1
 
     return accepted_count, ignored_self_matches
 
@@ -551,7 +674,31 @@ class CarvingAnalyzer(BaseAnalyzer):
         *,
         cwd: Path,
         timeout: float,
+        stage_dir: Path | None = None,
+        budget: _ExtractionBudget | None = None,
+        orig_size: int = 0,
     ) -> tuple[RunResult | None, str | None]:
+        stop_event = threading.Event()
+        watcher: threading.Thread | None = None
+        if stage_dir is not None and budget is not None:
+            remaining_bytes = max(
+                0,
+                (budget.limits.max_total_bytes - budget.total_bytes) + orig_size,
+            )
+            remaining_files = max(
+                1,
+                (budget.limits.max_file_count - budget.file_count) + 1,
+            )
+            watcher = threading.Thread(
+                target=_watch_staging_budget,
+                args=(stage_dir, budget, stop_event),
+                kwargs={
+                    "max_staging_bytes": remaining_bytes,
+                    "max_staging_files": remaining_files,
+                },
+                daemon=True,
+            )
+            watcher.start()
         try:
             proc = run_tool(argv, cwd=cwd, timeout=timeout)
             return proc, None
@@ -559,6 +706,10 @@ class CarvingAnalyzer(BaseAnalyzer):
             return None, f"{argv[0]} binary is not installed"
         except OSError as exc:
             return None, f"{argv[0]} failed to start: {type(exc).__name__}"
+        finally:
+            stop_event.set()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
@@ -646,6 +797,9 @@ class CarvingAnalyzer(BaseAnalyzer):
                             ],
                             cwd=bw_stage,
                             timeout=per_step_timeout,
+                            stage_dir=bw_stage,
+                            budget=budget,
+                            orig_size=orig_size,
                         )
                         if bw_ext_err is not None:
                             binwalk_meta["status"] = "error"
@@ -672,12 +826,18 @@ class CarvingAnalyzer(BaseAnalyzer):
                         )
                         binwalk_meta["ignored_self_matches"] = bw_ignored
 
-            # 2. Foremost carving
-            fm_proc, fm_err = self._run_safe_tool(
-                ["foremost", "-i", str(ctx.file_path), "-o", str(fm_stage), "-q"],
-                cwd=fm_stage,
-                timeout=per_step_timeout,
-            )
+            # 2. Foremost carving (skip if live staging budget already tripped)
+            fm_proc: RunResult | None = None
+            fm_err: str | None = None
+            if budget.limit_exceeded is None:
+                fm_proc, fm_err = self._run_safe_tool(
+                    ["foremost", "-i", str(ctx.file_path), "-o", str(fm_stage), "-q"],
+                    cwd=fm_stage,
+                    timeout=per_step_timeout,
+                    stage_dir=fm_stage,
+                    budget=budget,
+                    orig_size=orig_size,
+                )
             if fm_err is not None:
                 foremost_meta["error"] = fm_err
             elif fm_proc is not None:
@@ -775,11 +935,15 @@ class CarvingAnalyzer(BaseAnalyzer):
                 meta=meta,
             )
 
-        if merged_files or signatures:
+        finding_signatures = [
+            sig for sig in signatures if not _is_container_signature_at_zero(sig)
+        ]
+
+        if merged_files or finding_signatures:
             return AnalyzerResult(
                 status="found",
                 summary=(
-                    f"Detected {len(signatures)} signature(s) and carved "
+                    f"Detected {len(finding_signatures)} embedded signature(s) and carved "
                     f"{len(merged_files)} unique file(s)"
                 ),
                 output=output_text,
