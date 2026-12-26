@@ -1,139 +1,210 @@
-# Adding an Analyzer to Tartarus
+# Adding an Analyzer Plugin
 
-## Overview
+Every forensic and steganography tool in Tartarus is a self-contained plugin under `backend/app/analyzers/`. Adding a new tool requires **one new Python file** and **zero changes to core code**.
 
-Tartarus uses a plugin-based architecture to make file analysis modular and extensible. Every analyzer follows the same interface by inheriting from `BaseAnalyzer` and implementing the `run()` method.
+---
 
-This allows new analyzers to be added without changing the registry. The shared `AnalyzerResult` model provides a consistent output format for integration with future worker and database components.
+## 1. Quickstart (5 Minutes)
 
-## Analyzer Contract
+1. Create a new file in `backend/app/analyzers/<your_tool>.py` (do not start the filename with `_`).
+2. Subclass `BaseAnalyzer` and decorate it with `@register_analyzer`.
+3. Define `name`, `label`, and `supported_mimes`, then implement `run(self, ctx)`.
+4. Add unit tests in `backend/tests/test_<your_tool>.py`.
+5. Run `uv run ruff check . && uv run pytest` inside `backend/`.
 
-| Field | Purpose |
-|---|---|
-| `name` | Unique analyzer identifier |
-| `label` | Human-readable display name |
-| `supported_mimes` | Supported MIME types; an empty tuple means no additional MIME restriction |
-| `needs_password` | Indicates whether the analyzer requires a password |
-| `deep_only` | Restricts the analyzer to deep scans |
-| `timeout` | Configured execution time limit, defaulting to 30 seconds |
+The registry (`AnalyzerRegistry.discover()`) automatically imports every non-private module in `backend/app/analyzers/` and registers every concrete `BaseAnalyzer` subclass it finds.
 
-Each analyzer must inherit from `BaseAnalyzer` and implement `run(ctx)`. The method receives an `AnalyzerContext` and returns an `AnalyzerResult`.
+---
 
-## Create a New Analyzer
+## 2. The Plugin Contract
 
-Create a Python file inside `backend/app/analyzers/`, such as `example.py`.
+### `BaseAnalyzer` Class Attributes
+
+| Attribute | Type | Required | Default | Rules / Notes |
+| :--- | :--- | :---: | :--- | :--- |
+| `name` | `str` | Yes | — | Unique ID matching `^[a-z0-9_.-]{1,64}$` (not `.` or `..`). Used as `ToolResult.tool` in MongoDB. |
+| `label` | `str` | Yes | — | Human-readable display name shown in the UI (e.g. `"ExifTool"`). |
+| `supported_mimes` | `frozenset[str]` | Yes | — | Non-empty set of MIME types. Supports exact types (`"image/png"`), type wildcards (`"image/*"`), or `"*/*"`. |
+| `needs_password` | `bool` | No | `False` | When `True`, the plugin is skipped automatically if the upload has no passphrase. |
+| `deep_only` | `bool` | No | `False` | When `True`, the plugin runs only when the user enables **Deep analysis** on upload. |
+| `timeout` | `float` | No | `30.0` | Positive finite timeout in seconds. Enforced by the worker and passed to `run_tool()`. |
+
+> **Fail-fast validation:** Missing `label`, empty `supported_mimes`, invalid `name`, duplicate `name`, or non-positive/NaN `timeout` raise `ValueError` at discovery time so misconfigured plugins never fail silently.
+
+### `AnalyzerContext` (What You Receive)
+
+`run(self, ctx: AnalyzerContext)` receives an immutable context object:
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `ctx.file_path` | `Path` | Path to the uploaded image on disk (treat as read-only). |
+| `ctx.result_dir` | `Path` | Directory where your analyzer may write extracted files or preview images. |
+| `ctx.mime` | `str` | MIME type of the uploaded file (use `ctx.normalized_mime` for lowercase without parameters). |
+| `ctx.deep` | `bool` | `True` when the user enabled deep analysis. |
+| `ctx.password` | `str \| None` | Optional decrypted passphrase (`repr=False` so it stays out of logs). Never log or include `ctx.password` in `summary`, `output`, or `meta`. |
+| `ctx.submission_id` | `str` | Optional submission identifier for correlation. |
+
+### `AnalyzerResult` (What You Return)
+
+| Field | Type | Required | Notes |
+| :--- | :--- | :---: | :--- |
+| `status` | `Literal["found", "nothing", "error", "timeout", "skipped"]` | Yes | Pick `"found"` when you discover hidden data or suspicious artifacts, `"nothing"` when the tool ran cleanly with no findings, `"error"` when the tool failed on bad input, `"timeout"` if timed out. (`"skipped"` is normally produced by the registry.) |
+| `summary` | `str` | Yes | 1–500 character one-line summary shown in the UI. Must not be blank. |
+| `output` | `str` | No | Full text output (e.g. CLI stdout or formatted details). |
+| `files` | `list[str]` | No | Paths **relative to `ctx.result_dir`** (e.g. `["bitplanes/r0.png"]`). Absolute paths and `..` segments are rejected. |
+| `meta` | `dict[str, Any]` | No | Structured JSON-serializable metadata for the UI or downstream tools. |
+
+`AnalyzerResult.to_tool_result()` converts plugin output into the database `ToolResult` model. The current submission worker performs equivalent conversion through `_to_tool_result()`, with additional password redaction and artifact path sanitization.
+
+---
+
+## 3. Minimal Example (Pure Python)
+
+See `backend/app/analyzers/file_size.py` for the working reference implementation:
 
 ```python
-from app.analyzers.base import (
-    AnalyzerContext,
-    AnalyzerResult,
-    BaseAnalyzer,
-)
+from stat import S_ISREG
+
+from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
+from app.analyzers.registry import register_analyzer
 
 
-class ExampleAnalyzer(BaseAnalyzer):
-    name = "example"
-    label = "Example Analyzer"
-    supported_mimes = ("image/png",)
+@register_analyzer
+class FileSizeAnalyzer(BaseAnalyzer):
+    name = "file_size"
+    label = "File Size"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 5.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        try:
+            info = ctx.file_path.stat()
+        except OSError:
+            return AnalyzerResult(status="error", summary="Unable to inspect uploaded file")
+
+        if not S_ISREG(info.st_mode):
+            return AnalyzerResult(status="error", summary="Uploaded path is not a regular file")
+
+        size = info.st_size
         return AnalyzerResult(
             status="nothing",
-            summary="Analysis completed",
+            summary=f"File size: {size} bytes",
+            output=f"Size: {size} bytes\n",
+            meta={"size_bytes": size},
         )
 ```
 
-This example demonstrates the minimum structure required to implement an analyzer.
+---
 
-### Automatic Discovery
+## 4. Running External CLI Tools Safely
 
-The `discover_analyzers()` function in `registry.py` automatically discovers analyzer classes inside the configured package.
+If your analyzer wraps a system binary (`exiftool`, `steghide`, `zsteg`, `binwalk`, `strings`, etc.):
 
-It uses `iter_modules()` to find Python modules, sorts them for deterministic discovery, and ignores private modules, packages, `base`, and `registry`.
+- **Always use `app.utils.runner.run_tool()`** — never call `subprocess.run(..., shell=True)`. CI actively blocks `shell=True` anywhere in `backend/`.
+- Pass `timeout=self.timeout` and `cwd=ctx.result_dir` when the tool extracts files.
+- Never write `ctx.password` into logs, `output`, or exception messages.
 
-Each discovered module is imported using `import_module()`. The registry examines its classes using `isclass()`, `issubclass()`, and `isabstract()`.
+```python
+from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
+from app.analyzers.registry import register_analyzer
+from app.utils.runner import run_tool
 
-Only concrete subclasses of `BaseAnalyzer` defined in the discovered module are registered. The registry validates that every analyzer has a non-empty name and label.
 
-Aliases of the same class are ignored, while distinct classes sharing an analyzer name raise a `ValueError`.
+@register_analyzer
+class ExifToolAnalyzer(BaseAnalyzer):
+    name = "exiftool"
+    label = "ExifTool"
+    supported_mimes = frozenset({"image/jpeg", "image/png", "image/webp"})
+    timeout = 15.0
 
-A new analyzer can therefore be registered simply by adding a correctly implemented Python module without modifying the registry.
-
-### Verify Discovery
-
-From the backend directory, run:
-
-```bash
-uv run python -c "from app.analyzers.registry import discover_analyzers; print(list(discover_analyzers()))"
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        proc = run_tool(
+            ["exiftool", "-j", str(ctx.file_path)],
+            timeout=self.timeout,
+        )
+        if proc.timed_out:
+            return AnalyzerResult(status="timeout", summary="ExifTool timed out")
+        if proc.returncode != 0:
+            return AnalyzerResult(
+                status="error",
+                summary=f"ExifTool exited with code {proc.returncode}",
+                output=proc.stderr,
+            )
+        return AnalyzerResult(
+            status="nothing",
+            summary="Metadata extracted",
+            output=proc.stdout,
+        )
 ```
 
-The output should include the new analyzer's name if it was implemented correctly.
+---
 
-## Analyzer Context
+## 5. Writing Extracted Files
 
-`AnalyzerContext` is a frozen dataclass that provides information about the current analysis.
+When your analyzer creates files (for example bit-plane PNGs or carved archives):
 
-| Field | Meaning |
-|---|---|
-| `file_path` | Location of the input file |
-| `result_dir` | Directory for generated results |
-| `mime` | Input file MIME type |
-| `deep` | Indicates whether deep analysis is enabled |
-| `password` | Optional password provided to the analyzer |
+1. Write them inside a subfolder of `ctx.result_dir`, e.g. `out_dir = ctx.result_dir / self.name`.
+2. Create `out_dir.mkdir(parents=True, exist_ok=True)`.
+3. Return **relative** POSIX paths in `AnalyzerResult.files` (for example `f"{self.name}/r0.png"`).
 
-The dataclass is frozen to prevent accidental reassignment of context fields during execution.
+---
 
-The password field uses `repr=False`, preventing it from appearing in the default object representation.
+## 6. Testing Your Analyzer
 
-## Result Statuses
+Every new analyzer should include unit tests in `backend/tests/test_<your_tool>.py` covering:
 
-| Status | Meaning |
-|---|---|
-| `found` | A relevant finding was detected |
-| `nothing` | Analysis completed without a finding |
-| `error` | Analysis failed |
-| `timeout` | Execution exceeded its allowed duration |
-| `skipped` | Analyzer was not applicable |
+1. **Discovery:** `assert "<your_tool>" in get_default_registry()`
+2. **Skipping:** MIME mismatch, `deep=False` (if `deep_only = True`), and missing password (if `needs_password = True`).
+3. **Happy path & error path:** valid sample input plus a missing/corrupt file case.
 
-`AnalyzerResult` is a Pydantic model containing the status, summary, text output, generated file list, and metadata.
+Run the same checks CI runs:
 
-Its `files` and `meta` fields use independent default factories to prevent mutable values from being shared between result instances.
+```bash
+cd backend
+uv run ruff check .
+uv run pytest
+```
 
-## MIME and Deep-Scan Filtering
+---
 
-The registry uses `skip_reason()` to determine whether an analyzer should be skipped. It checks the `deep_only` setting first and then checks whether the input MIME type is supported.
+## 7. Bounded Concurrency and Resource Management
 
-`select_analyzers()` uses this function to return only eligible analyzer classes.
+Analyzer execution is bounded globally across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, which wraps process-isolated `run_analyzer()`:
 
-For a deep-only PNG analyzer:
+- **Global configurable limit**: Set `ANALYZER_MAX_WORKERS` (or `settings.analyzer_max_workers`, positive integer, default `8`) or call `configure_max_concurrent_analyzers(n)`. Reconfiguration updates the shared `BoundedAnalyzerRunner` in place via a `threading.Condition` slot counter, preserving all occupied slots and waiting callers so a limit change while busy never allows extra concurrent runs.
+- **Eligibility & error isolation**: `BoundedAnalyzerRunner.run()` delegates `skip_reason()` and `supports_mime()` checks to `run_analyzer()` rather than duplicating eligibility logic. If a plugin's eligibility check raises an ordinary exception, `run_analyzer()` converts it into `AnalyzerResult(status="error", ...)` so subsequent healthy analyzers in `run_all()` still execute.
+- **Waiting callers & cancellation before execution**: Callers waiting for a slot block on the shared condition and poll `cancel_event`. If `cancel_event` is set while waiting, the caller returns `AnalyzerResult(status="skipped", summary="Cancelled before execution")` without spawning a subprocess or leaking a slot.
+- **Cancellation during execution**: When `cancel_event` is set while a child process is running, `run_analyzer()` terminates the process group (`SIGTERM` → wait → `SIGKILL` → reap) and returns `AnalyzerResult(status="skipped", ...)` only after the child process has exited.
+- **Timeouts & cleanup**: When `analyzer.timeout` expires, `_terminate_process_group()` terminates and reaps the child process group. Because slot release happens in `finally:` **after** `run_analyzer()` returns, cancellation during timeout cleanup never interrupts cleanup or releases capacity early.
 
-| Input MIME | Deep mode | Result |
-|---|---|---|
-| `image/png` | True | Selected |
-| `image/png` | False | Skipped |
-| `image/jpeg` | True | Skipped |
+Run the dedicated concurrency tests from `backend/`:
 
-The first case is selected because both conditions are satisfied. The second is skipped because deep analysis is disabled. The third is skipped because the MIME type is unsupported, even though deep analysis is enabled.
+```bash
+uv run --locked pytest tests/test_analyzer_concurrency.py -v
+```
 
-The registry filters plugins but does not execute them.
+---
 
-## Database and Worker Integration
+## 8. Plugin Lifecycle and Worker Integration
 
-`AnalyzerResult` and `ToolResult` serve different purposes.
+### Discovery and Execution
 
-| Property | AnalyzerResult | ToolResult |
-|---|---|---|
-| Purpose | Plugin output | Application/database result |
-| Statuses | `found`, `nothing`, `error`, `timeout`, `skipped` | `ok`, `error`, `skipped` |
-| Output | String | Dictionary |
+The analyzer lifecycle consists of the following stages:
 
-`AnalyzerResult` is designed for individual analyzer execution, while `ToolResult` represents the structure used by the application to store and manage tool results.
+1. **Discovery:** `AnalyzerRegistry.discover()` imports trusted plugin modules, identifies concrete analyzer classes and validates their metadata.
+2. **Registration:** Valid analyzers are instantiated and registered using their unique names. Abstract classes, imported classes and repeated aliases are ignored.
+3. **Worker handoff:** `load_analyzers()` in `backend/app/workers/analysis.py` obtains the discovered analyzers through `discover_analyzers()`.
+4. **Context creation:** `process_submission()` prepares an `AnalyzerContext` containing the uploaded file path, MIME type, result directory and scan options.
+5. **Execution:** The worker checks analyzer eligibility and runs eligible plugins with timeout enforcement and exception isolation.
+6. **Persistence:** Analyzer output is converted into a `ToolResult` and saved through `ToolResultRepository`.
 
-This separation keeps plugins independent of database-specific implementation details.
+The registry is responsible for discovery and registration, while the worker manages submission processing, execution and result persistence.
 
-A future worker could use the following status mapping:
+### Result Status Mapping
 
-| AnalyzerResult Status | ToolResult Status |
+`AnalyzerResult.to_tool_result()` converts analyzer-specific statuses into the statuses supported by the database model.
+
+| AnalyzerResult status | ToolResult status |
 |---|---|
 | `found` | `ok` |
 | `nothing` | `ok` |
@@ -141,72 +212,34 @@ A future worker could use the following status mapping:
 | `timeout` | `error` |
 | `skipped` | `skipped` |
 
-The original analyzer status should also be preserved in the structured output to distinguish findings, timeouts, and other execution outcomes.
+For example:
 
-This conversion is not currently implemented by the registry.
+```python
+result = AnalyzerResult(
+    status="found",
+    summary="Embedded data detected",
+)
 
-### Execution Responsibilities
-
-The `timeout` attribute is configuration metadata. It specifies the intended execution time limit but does not enforce a timeout by itself.
-
-Similarly, `needs_password` indicates a password requirement but is not enforced by the registry.
-
-Actual timeout enforcement, password handling, exception isolation, and database conversion belong to the worker responsible for executing analyzers.
-
-## Testing
-
-From the backend directory, run:
-
-```bash
-uv run pytest tests/test_analyzers.py -v
-uv run pytest
-uv run ruff check .
+tool_result = result.to_tool_result(
+    submission_id=submission_id,
+    tool="example",
+    duration_ms=25,
+)
 ```
 
-The analyzer tests cover:
+Although `tool_result.status` becomes `"ok"`, the original analyzer status remains available through `tool_result.output["analyzer_status"]`.
 
-- Abstract base class enforcement.
-- Valid and invalid result statuses.
-- Independent result defaults.
-- Immutable analyzer context.
-- Password exclusion from default context representations.
-- Automatic plugin discovery.
-- Duplicate and invalid analyzer names.
-- Regression test for registering aliased analyzer classes only once.
-- MIME and deep-scan filtering.
-- File-size analysis and filesystem errors.
+The structured output also contains the analyzer's text output and metadata. This preserves the distinction between a successful analysis with findings and one without findings.
 
-The tests also verify that new plugins can be discovered without modifying the registry and that discovery order remains deterministic.
+The submission worker uses `_to_tool_result()` for equivalent status mapping while also sanitizing artifact paths and redacting sensitive information before persistence.
 
-## Security Considerations
+### Discovery Regression Tests
 
-Analyzer discovery should be limited to trusted Python modules inside the configured plugin package. The registry imports discovered modules, so arbitrary uploaded files must never be treated as plugins or executed.
+The tests in `backend/tests/test_analyzer_discovery.py` verify that:
 
-The `FileSizeAnalyzer` uses `Path.stat()` to inspect file metadata instead of unnecessarily reading the entire file into memory.
+- Abstract analyzer classes are ignored.
+- Classes imported from another module are not registered again.
+- Multiple aliases of the same analyzer class produce only one registration.
+- Distinct analyzer classes with duplicate names remain invalid.
 
-It checks that the input is a regular file and handles filesystem errors using `OSError`, returning an error result rather than exposing internal exception details.
-
-Regular-file validation alone does not guarantee that a path belongs to an authorized upload directory. Input and output path validation must be handled by the trusted execution layer.
-
-Passwords should not appear in logs. The `repr=False` setting on `AnalyzerContext.password` helps prevent accidental disclosure through the default object representation, but does not automatically sanitize other logging or serialization operations.
-
-## Verification Results
-
-The implementation was tested locally using Python 3.12.16.
-
-| Test Suite | Result |
-|---|---|
-| Existing backend tests | 50 passed |
-| Analyzer-specific tests | 30 passed |
-| Complete backend test suite | 80 passed |
-
-One existing Starlette deprecation warning remains unrelated to the analyzer implementation.
-
-## References
-
-- [Python Abstract Base Classes](https://docs.python.org/3/library/abc.html)
-- [Python Dataclasses](https://docs.python.org/3/library/dataclasses.html)
-- [Python pkgutil](https://docs.python.org/3/library/pkgutil.html)
-- [Python importlib](https://docs.python.org/3/library/importlib.html)
-- [Python inspect](https://docs.python.org/3/library/inspect.html)
-- [Tartarus Security Guidelines](../../SECURITY.md)
+These checks help prevent incorrect plugin registration as the analyzer collection grows.

@@ -43,6 +43,9 @@ class Submission(BaseModel):
     expires_at: datetime
     options: dict[str, Any] = Field(default_factory=dict)
     options_hash: str = ""
+    encrypted_password: str | None = Field(default=None, repr=False)
+    planned_analyzers: int = Field(default=0, ge=0)
+    attempt_id: str | None = None
 
     @field_validator("sha256", mode="before")
     @classmethod
