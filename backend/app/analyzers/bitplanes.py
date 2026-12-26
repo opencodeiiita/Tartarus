@@ -12,12 +12,14 @@ import warnings
 import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
 
 import numpy as np
+from filelock import FileLock, Timeout
 from PIL import Image, UnidentifiedImageError
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
@@ -35,6 +37,10 @@ _IDAT_CHUNK_LIMIT = 65536
 _STRIP_ROWS = 512
 _DEFAULT_COMPRESS_LEVEL = 1
 _STAGE_PREFIX = ".bitplanes-stage-"
+_STAGE_REGISTRY_LOCK = threading.Lock()
+_ACTIVE_STAGE_DIRS: set[Path] = set()
+_RESULT_DIR_LOCKS_MUTEX = threading.Lock()
+_RESULT_DIR_LOCKS: dict[Path, threading.RLock] = {}
 _REMAP_PERMS: tuple[tuple[int, int, int], ...] = (
     (0, 1, 2),
     (1, 2, 0),
@@ -654,16 +660,104 @@ def _format_output(
     return "\n".join(lines) + "\n"
 
 
+@contextmanager
+def _serialize_result_dir(result_dir: Path) -> Iterator[None]:
+    """Serialize BitPlanesAnalyzer runs targeting the same result directory."""
+    resolved = result_dir.resolve()
+    with _RESULT_DIR_LOCKS_MUTEX:
+        thread_lock = _RESULT_DIR_LOCKS.get(resolved)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            _RESULT_DIR_LOCKS[resolved] = thread_lock
+
+    lock_dir = result_dir / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    proc_lock = FileLock(str(lock_dir / "bitplanes.lock"))
+
+    with thread_lock:
+        proc_lock.acquire()
+        try:
+            yield
+        finally:
+            proc_lock.release()
+
+
+def _is_stage_active(stage_root: Path) -> bool:
+    """Return True if stage_root is actively owned by a live thread or process."""
+    resolved = stage_root.resolve()
+    with _STAGE_REGISTRY_LOCK:
+        if resolved in _ACTIVE_STAGE_DIRS:
+            return True
+
+    owner_lock_path = stage_root / ".owner.lock"
+    if not owner_lock_path.exists():
+        return False
+
+    probe = FileLock(str(owner_lock_path))
+    try:
+        probe.acquire(timeout=0)
+    except (Timeout, OSError):
+        return True
+    else:
+        probe.release()
+        return False
+
+
+@contextmanager
+def _active_staging_dir(result_dir: Path) -> Iterator[Path]:
+    """Create a tracked staging directory protected by in-process and OS locks."""
+    with _STAGE_REGISTRY_LOCK:
+        stage_root = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=result_dir))
+        resolved = stage_root.resolve()
+        owner_lock = FileLock(str(stage_root / ".owner.lock"))
+        try:
+            owner_lock.acquire(timeout=0)
+        except BaseException:
+            shutil.rmtree(stage_root, ignore_errors=True)
+            raise
+        _ACTIVE_STAGE_DIRS.add(resolved)
+
+    try:
+        yield stage_root
+    finally:
+        with _STAGE_REGISTRY_LOCK:
+            _ACTIVE_STAGE_DIRS.discard(resolved)
+            try:
+                owner_lock.release()
+            except OSError:
+                pass
+
+
+def _cleanup_stage_dir(
+    stage_root: Path,
+    staged_bp_dir: Path,
+    final_bp_dir: Path,
+    *,
+    published: bool,
+) -> None:
+    """Remove stage artifacts while keeping unrecovered backups intact."""
+    backup_dir = stage_root / "backup"
+    if not published and backup_dir.exists() and not final_bp_dir.exists():
+        # Double failure: preserve backup until a future recovery succeeds.
+        shutil.rmtree(staged_bp_dir, ignore_errors=True)
+        return
+    shutil.rmtree(stage_root, ignore_errors=True)
+
+
 def _recover_and_prune_staging(result_dir: Path, final_bp_dir: Path) -> None:
     """Restore any interrupted backup if target is absent and prune stale stage dirs."""
     if not result_dir.exists():
         return
-    for entry in result_dir.iterdir():
+    for entry in list(result_dir.iterdir()):
         if not (entry.is_dir() and entry.name.startswith(_STAGE_PREFIX)):
+            continue
+        if _is_stage_active(entry):
             continue
         backup_dir = entry / "backup"
         if backup_dir.is_dir() and not final_bp_dir.exists():
             backup_dir.rename(final_bp_dir)
+        if backup_dir.exists() and not final_bp_dir.exists():
+            continue
         shutil.rmtree(entry, ignore_errors=True)
 
 
@@ -680,9 +774,12 @@ def _publish_staged_results(
 
     try:
         staged_bp_dir.rename(final_bp_dir)
-    except BaseException:
+    except BaseException as publish_exc:
         if backup_dir is not None and backup_dir.exists() and not final_bp_dir.exists():
-            backup_dir.rename(final_bp_dir)
+            try:
+                backup_dir.rename(final_bp_dir)
+            except BaseException as rollback_exc:
+                raise rollback_exc from publish_exc
         raise
 
 
@@ -740,40 +837,52 @@ class BitPlanesAnalyzer(BaseAnalyzer):
         pixels = width * height
         ctx.result_dir.mkdir(parents=True, exist_ok=True)
         final_bp_dir = ctx.result_dir / "bitplanes"
-        _recover_and_prune_staging(ctx.result_dir, final_bp_dir)
-        stage_root = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=ctx.result_dir))
-        staged_bp_dir = stage_root / "bitplanes"
-        try:
-            full_paths, ones_ratio, full_bytes = _write_view_set(
-                rgba,
-                staged_bp_dir,
-                "bitplanes",
-                max_workers=max_workers,
-                compress_level=_DEFAULT_COMPRESS_LEVEL,
-            )
-
-            preview_paths: dict[str, str] = {}
-            preview_dims: tuple[int, int] | None = None
-            preview_bytes = 0
-            if max(width, height) > PREVIEW_DIMENSION_THRESHOLD:
-                sub_rgba, preview_dims = _subsample_rgba(rgba, max_side=PREVIEW_MAX_SIDE)
-                try:
-                    preview_paths, _, preview_bytes = _write_view_set(
-                        sub_rgba,
-                        staged_bp_dir / "previews",
-                        "bitplanes/previews",
+        with _serialize_result_dir(ctx.result_dir):
+            _recover_and_prune_staging(ctx.result_dir, final_bp_dir)
+            published = False
+            stage_root: Path | None = None
+            try:
+                with _active_staging_dir(ctx.result_dir) as stage_root:
+                    staged_bp_dir = stage_root / "bitplanes"
+                    full_paths, ones_ratio, full_bytes = _write_view_set(
+                        rgba,
+                        staged_bp_dir,
+                        "bitplanes",
                         max_workers=max_workers,
                         compress_level=_DEFAULT_COMPRESS_LEVEL,
                     )
-                finally:
-                    del sub_rgba
 
-            _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
-        finally:
-            shutil.rmtree(stage_root, ignore_errors=True)
-            del rgba
-            if pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
-                gc.collect()
+                    preview_paths: dict[str, str] = {}
+                    preview_dims: tuple[int, int] | None = None
+                    preview_bytes = 0
+                    if max(width, height) > PREVIEW_DIMENSION_THRESHOLD:
+                        sub_rgba, preview_dims = _subsample_rgba(
+                            rgba, max_side=PREVIEW_MAX_SIDE
+                        )
+                        try:
+                            preview_paths, _, preview_bytes = _write_view_set(
+                                sub_rgba,
+                                staged_bp_dir / "previews",
+                                "bitplanes/previews",
+                                max_workers=max_workers,
+                                compress_level=_DEFAULT_COMPRESS_LEVEL,
+                            )
+                        finally:
+                            del sub_rgba
+
+                    _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
+                    published = True
+            finally:
+                if stage_root is not None:
+                    _cleanup_stage_dir(
+                        stage_root,
+                        stage_root / "bitplanes",
+                        final_bp_dir,
+                        published=published,
+                    )
+                del rgba
+                if pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
+                    gc.collect()
 
         total_bytes = full_bytes + preview_bytes
         ordered_full = list(full_paths.values())

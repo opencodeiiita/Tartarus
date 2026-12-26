@@ -10,6 +10,7 @@ import threading
 import time
 import tracemalloc
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -589,3 +590,155 @@ def test_recovery_restores_backup_after_hard_kill(tmp_path: Path) -> None:
     assert (final_dir / "preserved.txt").read_text(encoding="utf-8") == "restored-after-sigkill"
     assert not (final_dir / "partial.png").exists()
     assert list(result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_double_rename_failure_preserves_backup_until_recovery_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    final_dir = tmp_path / "results" / "bitplanes"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    prev_marker = final_dir / "previous_marker.txt"
+    prev_marker.write_text("keep-across-double-failure", encoding="utf-8")
+    prev_plane = final_dir / "r_bit_0.png"
+    prev_plane.write_bytes(b"original-plane-bytes")
+
+    img_path = tmp_path / "new.png"
+    Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    orig_rename = Path.rename
+
+    def fail_publish_and_rollback(self: Path, target: Path | str) -> Path:
+        target_path = Path(target)
+        # Allow moving final -> backup, but fail BOTH staged -> final AND backup -> final.
+        if (
+            self.parent.name.startswith(".bitplanes-stage-")
+            and target_path == final_dir
+            and self.name in {"bitplanes", "backup"}
+        ):
+            raise OSError(f"simulated rename failure for {self.name}")
+        return orig_rename(self, target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "rename", fail_publish_and_rollback)
+        with pytest.raises(OSError, match="simulated rename failure for backup"):
+            BitPlanesAnalyzer().run(ctx)
+
+        # Backup must stay intact even if an intermediate recovery call also fails.
+        with pytest.raises(OSError, match="simulated rename failure for backup"):
+            _recover_and_prune_staging(ctx.result_dir, final_dir)
+
+        preserved_stages = list(ctx.result_dir.glob(".bitplanes-stage-*"))
+        assert len(preserved_stages) == 1
+        backup_dir = preserved_stages[0] / "backup"
+        assert (backup_dir / "previous_marker.txt").read_text(encoding="utf-8") == (
+            "keep-across-double-failure"
+        )
+        assert (backup_dir / "r_bit_0.png").read_bytes() == b"original-plane-bytes"
+        assert not (preserved_stages[0] / "bitplanes").exists()
+        assert not final_dir.exists()
+
+    # Once the rename issue clears, recovery restores the preserved backup and cleans up.
+    _recover_and_prune_staging(ctx.result_dir, final_dir)
+    assert prev_marker.read_text(encoding="utf-8") == "keep-across-double-failure"
+    assert prev_plane.read_bytes() == b"original-plane-bytes"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_concurrent_recovery_skips_active_stage_and_serializes_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analyzers import bitplanes as bp_mod
+
+    img_path = tmp_path / "sample.png"
+    Image.new("RGBA", (16, 16), (30, 60, 90, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    # Plant an orphaned dead staging folder alongside an upcoming active run.
+    dead_stage = ctx.result_dir / ".bitplanes-stage-dead-orphan"
+    (dead_stage / "bitplanes").mkdir(parents=True)
+    (dead_stage / "bitplanes" / "stale.png").write_bytes(b"stale")
+
+    entered_stage = threading.Event()
+    allow_finish = threading.Event()
+    orig_stream = bp_mod._stream_remap_png
+
+    def paused_stream(*args: object, **kwargs: object) -> int:
+        if not entered_stage.is_set():
+            entered_stage.set()
+            assert allow_finish.wait(timeout=10.0), "Timed out waiting for recovery check"
+        return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bp_mod, "_stream_remap_png", paused_stream)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut1 = pool.submit(BitPlanesAnalyzer().run, ctx)
+        try:
+            assert entered_stage.wait(timeout=10.0)
+            # Plant another dead orphan while worker 1 is active inside its own stage dir.
+            orphan_during_active = ctx.result_dir / ".bitplanes-stage-orphan-midrun"
+            (orphan_during_active / "bitplanes").mkdir(parents=True)
+            (orphan_during_active / "bitplanes" / "orphan.png").write_bytes(b"orphan")
+
+            # Direct + cross-process recovery must prune dead orphans without touching active stage.
+            _recover_and_prune_staging(ctx.result_dir, ctx.result_dir / "bitplanes")
+            backend_root = str(Path(__file__).resolve().parents[1])
+            cross_cmd = (
+                "from pathlib import Path; "
+                "from app.analyzers.bitplanes import _recover_and_prune_staging; "
+                f"_recover_and_prune_staging(Path({str(ctx.result_dir)!r}), "
+                f"Path({str(ctx.result_dir / 'bitplanes')!r}))"
+            )
+            cross_proc = subprocess.run(
+                [sys.executable, "-c", cross_cmd],
+                env={**os.environ, "PYTHONPATH": backend_root},
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            assert cross_proc.returncode == 0
+            assert not dead_stage.exists()
+            assert not orphan_during_active.exists()
+            active_stages = list(ctx.result_dir.glob(".bitplanes-stage-*"))
+            assert len(active_stages) == 1
+            assert (active_stages[0] / ".owner.lock").exists()
+        finally:
+            allow_finish.set()
+        run1_result = fut1.result(timeout=10.0)
+
+    assert run1_result.status == "nothing"
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+    # Now verify concurrent BitPlanesAnalyzer.run() calls on the same result_dir serialize cleanly.
+    monkeypatch.undo()
+    overlap_guard = threading.Lock()
+    active_count = 0
+    max_active = 0
+    orig_write = bp_mod._write_view_set
+
+    def tracked_write(*args: object, **kwargs: object) -> tuple[dict[str, str], dict[str, float], int]:
+        nonlocal active_count, max_active
+        with overlap_guard:
+            active_count += 1
+            max_active = max(max_active, active_count)
+        try:
+            time.sleep(0.05)
+            return orig_write(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            with overlap_guard:
+                active_count -= 1
+
+    monkeypatch.setattr(bp_mod, "_write_view_set", tracked_write)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(BitPlanesAnalyzer().run, ctx) for _ in range(3)]
+        results = [f.result(timeout=15.0) for f in futs]
+
+    assert len(results) == 3
+    assert all(r.status == "nothing" for r in results)
+    assert max_active == 1
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
