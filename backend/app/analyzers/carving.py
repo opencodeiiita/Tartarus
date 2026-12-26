@@ -49,6 +49,8 @@ from app.utils.runner import RunResult, run_tool
 _STREAM_CHUNK_BYTES = 65_536
 _MAX_SIGNATURES_IN_OUTPUT = 200
 _MAX_SIGNATURES_IN_META = 200
+_MAX_AUDIT_READ_BYTES = 1_048_576
+_MAX_REJECTED_PATHS_IN_META = 50
 
 _BINWALK_ROW_RE = re.compile(
     r"^\s*(?P<decimal>\d+)\s+(?P<hex>0x[0-9a-fA-F]+)\s+(?P<description>.+?)\s*$"
@@ -66,6 +68,15 @@ class CarvingLimits:
     max_file_count: int = 100
     max_recursion_depth: int = 3
     max_individual_file_size: int = 20 * 1024 * 1024  # 20 MiB
+
+    def __post_init__(self) -> None:
+        if (
+            self.max_total_bytes < 1
+            or self.max_file_count < 1
+            or self.max_recursion_depth < 0
+            or self.max_individual_file_size < 1
+        ):
+            raise ValueError("CarvingLimits values must be positive (depth >= 0)")
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -238,12 +249,15 @@ def _is_safe_member_path(raw_name: str, dest_root: Path) -> Path | None:
 
 
 def _is_contained_regular_file(path: Path, root: Path) -> bool:
-    """Verify *path* is a non-symlink regular file strictly inside *root*."""
+    """Verify *path* is a non-symlink, non-hardlinked regular file strictly inside *root*."""
     try:
         st = path.lstat()
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode):
+        return False
+    # Reject hard links (nlink > 1) inside staging so tools cannot link to external files.
+    if st.st_nlink > 1:
         return False
     if _has_symlink_ancestor(path, root):
         return False
@@ -252,6 +266,18 @@ def _is_contained_regular_file(path: Path, root: Path) -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def _open_safe_write_fd(dst: Path) -> int:
+    """Open *dst* for writing without following symlinks."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    return os.open(dst, flags, 0o600)
 
 
 def _stream_copy_with_budget(
@@ -267,9 +293,14 @@ def _stream_copy_with_budget(
     digest = hashlib.sha256()
     file_bytes = 0
     in_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(src, in_flags)
+    in_fd = os.open(src, in_flags)
     try:
-        with os.fdopen(fd, "rb") as src_fh, open(dst, "wb") as dst_fh:
+        out_fd = _open_safe_write_fd(dst)
+    except Exception:
+        os.close(in_fd)
+        raise
+    try:
+        with os.fdopen(in_fd, "rb") as src_fh, os.fdopen(out_fd, "wb") as dst_fh:
             while True:
                 chunk = src_fh.read(_STREAM_CHUNK_BYTES)
                 if not chunk:
@@ -335,7 +366,8 @@ def safe_extract_zip(
             file_bytes = 0
             aborted = False
 
-            with zf.open(info, "r") as member_fh, open(target, "wb") as out_fh:
+            out_fd = _open_safe_write_fd(target)
+            with zf.open(info, "r") as member_fh, os.fdopen(out_fd, "wb") as out_fh:
                 while True:
                     chunk = member_fh.read(_STREAM_CHUNK_BYTES)
                     if not chunk:
@@ -373,6 +405,15 @@ def safe_extract_zip(
     return extracted
 
 
+def _read_bounded_text(path: Path, max_bytes: int) -> str:
+    """Read at most *max_bytes* of UTF-8 text without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(max_bytes)
+    return data.decode("utf-8", errors="replace")
+
+
 def _ingest_staged_files(
     stage_root: Path,
     dest_dir: Path,
@@ -381,13 +422,14 @@ def _ingest_staged_files(
     result_dir: Path,
     limits: CarvingLimits,
     budget: _ExtractionBudget,
+    seen_hashes: dict[str, dict[str, Any]],
     orig_sha256: str,
     orig_size: int,
     skip_filenames: frozenset[str] = frozenset(),
     audit_offsets: dict[str, int] | None = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Validate staged files, copy safe ones into *dest_dir*, and enforce budgets."""
-    accepted: list[dict[str, Any]] = []
+) -> tuple[int, int]:
+    """Validate staged files, deduplicate by SHA-256 before copying, and enforce budgets."""
+    accepted_count = 0
     ignored_self_matches = 0
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -441,19 +483,26 @@ def _ingest_staged_files(
             ignored_self_matches += 1
             continue
 
+        # Deduplicate before copying to avoid redundant disk writes and double-counting budget.
+        if src_sha256 in seen_hashes:
+            existing = seen_hashes[src_sha256]
+            if tool_name not in existing["tools"]:
+                existing["tools"].append(tool_name)
+            continue
+
         copied = _stream_copy_with_budget(src_path, target, budget)
         if copied is None:
             break
         copied_sha256, copied_size = copied
         rel_result_path = target.relative_to(result_dir).as_posix()
-        accepted.append(
-            {
-                "tool": tool_name,
-                "path": rel_result_path,
-                "size": copied_size,
-                "sha256": copied_sha256,
-            }
-        )
+        seen_hashes[copied_sha256] = {
+            "tool": tool_name,
+            "tools": [tool_name],
+            "path": rel_result_path,
+            "size": copied_size,
+            "sha256": copied_sha256,
+        }
+        accepted_count += 1
 
         # If a carved file is a ZIP archive, inspect/extract its contents safely too.
         if target.suffix.lower() == ".zip" and budget.limit_exceeded is None:
@@ -463,37 +512,25 @@ def _ingest_staged_files(
             except (zipfile.BadZipFile, OSError):
                 nested = []
             for item in nested:
-                item_rel = Path(item["abs_path"]).relative_to(result_dir).as_posix()
-                accepted.append(
-                    {
-                        "tool": tool_name,
-                        "path": item_rel,
-                        "size": item["size"],
-                        "sha256": item["sha256"],
-                    }
-                )
+                item_path = Path(item["abs_path"])
+                item_sha = item["sha256"]
+                if item_sha in seen_hashes:
+                    existing = seen_hashes[item_sha]
+                    if tool_name not in existing["tools"]:
+                        existing["tools"].append(tool_name)
+                    item_path.unlink(missing_ok=True)
+                    continue
+                item_rel = item_path.relative_to(result_dir).as_posix()
+                seen_hashes[item_sha] = {
+                    "tool": tool_name,
+                    "tools": [tool_name],
+                    "path": item_rel,
+                    "size": item["size"],
+                    "sha256": item_sha,
+                }
+                accepted_count += 1
 
-    return accepted, ignored_self_matches
-
-
-def _merge_extracted_files(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deterministically deduplicate carved files by SHA-256 while retaining provenance."""
-    by_hash: dict[str, dict[str, Any]] = {}
-    for entry in sorted(entries, key=lambda item: (item["tool"], item["path"])):
-        sha = entry["sha256"]
-        if sha not in by_hash:
-            by_hash[sha] = {
-                "tool": entry["tool"],
-                "tools": [entry["tool"]],
-                "path": entry["path"],
-                "size": entry["size"],
-                "sha256": sha,
-            }
-        else:
-            existing = by_hash[sha]
-            if entry["tool"] not in existing["tools"]:
-                existing["tools"].append(entry["tool"])
-    return sorted(by_hash.values(), key=lambda item: (item["tool"], item["path"]))
+    return accepted_count, ignored_self_matches
 
 
 @register_analyzer
@@ -561,7 +598,7 @@ class CarvingAnalyzer(BaseAnalyzer):
             "truncated": False,
             "error": None,
         }
-        raw_extracted: list[dict[str, Any]] = []
+        seen_hashes: dict[str, dict[str, Any]] = {}
 
         with tempfile.TemporaryDirectory(
             prefix="carving-stage-", dir=ctx.result_dir
@@ -596,43 +633,44 @@ class CarvingAnalyzer(BaseAnalyzer):
                     binwalk_meta["signature_count"] = len(signatures)
                     binwalk_meta["signatures"] = signatures[:_MAX_SIGNATURES_IN_META]
 
-                    bw_ext, bw_ext_err = self._run_safe_tool(
-                        [
-                            "binwalk",
-                            "-e",
-                            "-M",
-                            f"--depth={self.limits.max_recursion_depth}",
-                            "-C",
-                            str(bw_stage),
-                            str(ctx.file_path),
-                        ],
-                        cwd=bw_stage,
-                        timeout=per_step_timeout,
-                    )
-                    if bw_ext_err is not None:
-                        binwalk_meta["status"] = "error"
-                        binwalk_meta["error"] = bw_ext_err
-                    elif bw_ext is not None and bw_ext.timed_out:
-                        binwalk_meta["status"] = "timeout"
-                        binwalk_meta["timed_out"] = True
-                        binwalk_meta["error"] = "Binwalk extraction timed out"
-                    elif bw_ext is not None and bw_ext.returncode != 0:
-                        binwalk_meta["status"] = "error"
-                        binwalk_meta["returncode"] = bw_ext.returncode
-                        binwalk_meta["error"] = f"Binwalk extraction exited with code {bw_ext.returncode}"
+                    if signatures:
+                        bw_ext, bw_ext_err = self._run_safe_tool(
+                            [
+                                "binwalk",
+                                "-e",
+                                "-M",
+                                f"--depth={self.limits.max_recursion_depth}",
+                                "-C",
+                                str(bw_stage),
+                                str(ctx.file_path),
+                            ],
+                            cwd=bw_stage,
+                            timeout=per_step_timeout,
+                        )
+                        if bw_ext_err is not None:
+                            binwalk_meta["status"] = "error"
+                            binwalk_meta["error"] = bw_ext_err
+                        elif bw_ext is not None and bw_ext.timed_out:
+                            binwalk_meta["status"] = "timeout"
+                            binwalk_meta["timed_out"] = True
+                            binwalk_meta["error"] = "Binwalk extraction timed out"
+                        elif bw_ext is not None and bw_ext.returncode != 0:
+                            binwalk_meta["status"] = "error"
+                            binwalk_meta["returncode"] = bw_ext.returncode
+                            binwalk_meta["error"] = f"Binwalk extraction exited with code {bw_ext.returncode}"
 
-                    bw_files, bw_ignored = _ingest_staged_files(
-                        bw_stage,
-                        out_root / "binwalk",
-                        tool_name="binwalk",
-                        result_dir=ctx.result_dir,
-                        limits=self.limits,
-                        budget=budget,
-                        orig_sha256=orig_sha256,
-                        orig_size=orig_size,
-                    )
-                    raw_extracted.extend(bw_files)
-                    binwalk_meta["ignored_self_matches"] = bw_ignored
+                        _, bw_ignored = _ingest_staged_files(
+                            bw_stage,
+                            out_root / "binwalk",
+                            tool_name="binwalk",
+                            result_dir=ctx.result_dir,
+                            limits=self.limits,
+                            budget=budget,
+                            seen_hashes=seen_hashes,
+                            orig_sha256=orig_sha256,
+                            orig_size=orig_size,
+                        )
+                        binwalk_meta["ignored_self_matches"] = bw_ignored
 
             # 2. Foremost carving
             fm_proc, fm_err = self._run_safe_tool(
@@ -658,31 +696,33 @@ class CarvingAnalyzer(BaseAnalyzer):
                     if _is_contained_regular_file(audit_path, fm_stage):
                         try:
                             audit_entries = parse_foremost_audit(
-                                audit_path.read_text(encoding="utf-8", errors="replace")
+                                _read_bounded_text(audit_path, _MAX_AUDIT_READ_BYTES)
                             )
                         except OSError:
                             audit_entries = []
                     foremost_meta["audit_entries"] = audit_entries
                     audit_offsets = {e["filename"]: e["offset"] for e in audit_entries}
 
-                    fm_files, fm_ignored = _ingest_staged_files(
+                    fm_count, fm_ignored = _ingest_staged_files(
                         fm_stage,
                         out_root / "foremost",
                         tool_name="foremost",
                         result_dir=ctx.result_dir,
                         limits=self.limits,
                         budget=budget,
+                        seen_hashes=seen_hashes,
                         orig_sha256=orig_sha256,
                         orig_size=orig_size,
                         skip_filenames=frozenset({"audit.txt"}),
                         audit_offsets=audit_offsets,
                     )
-                    raw_extracted.extend(fm_files)
                     foremost_meta["status"] = "ok"
-                    foremost_meta["carved_count"] = len(fm_files)
+                    foremost_meta["carved_count"] = fm_count
                     foremost_meta["ignored_self_matches"] = fm_ignored
 
-        merged_files = _merge_extracted_files(raw_extracted)
+        merged_files = sorted(
+            seen_hashes.values(), key=lambda item: (item["tool"], item["path"])
+        )
         rel_files = [item["path"] for item in merged_files]
         output_text = format_binwalk_table(signatures)
 
@@ -696,6 +736,9 @@ class CarvingAnalyzer(BaseAnalyzer):
                 "extracted_file_count": budget.file_count,
                 "limit_exceeded": budget.limit_exceeded,
                 "rejected_paths_count": len(budget.rejected_paths),
+                "rejected_paths": [
+                    Path(p).name for p in budget.rejected_paths[:_MAX_REJECTED_PATHS_IN_META]
+                ],
             },
         }
 
