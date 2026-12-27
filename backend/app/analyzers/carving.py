@@ -497,6 +497,11 @@ def _watch_staging_budget(
                             st = entry.stat(follow_symlinks=False)
                             staged_files += 1
                             staged_bytes += st.st_size
+                            if st.st_size > budget.limits.max_individual_file_size:
+                                breach_reason = (
+                                    f"Individual file size limit ({budget.limits.max_individual_file_size} bytes) exceeded during tool write"
+                                )
+                                break
                             if staged_files > max_staging_files:
                                 breach_reason = (
                                     f"Maximum extracted file count ({budget.limits.max_file_count}) exceeded during tool write"
@@ -513,10 +518,9 @@ def _watch_staging_budget(
         if breach_reason is not None:
             if budget.limit_exceeded is None:
                 budget.limit_exceeded = breach_reason
-            # Signal run_tool() to kill the external process group BEFORE unlinking files
-            # so open deleted inodes cannot keep growing.
+            # Only request process-group termination here; staging files are purged
+            # in _run_safe_tool() strictly AFTER run_tool() returns and confirms exit.
             cancel_event.set()
-            _purge_staging_files(stage_dir)
             return
 
         stop_event.wait(_STAGING_POLL_INTERVAL_SECONDS)
@@ -734,6 +738,13 @@ class CarvingAnalyzer(BaseAnalyzer):
             stop_event.set()
             if watcher is not None:
                 watcher.join(timeout=1.0)
+            if (
+                stage_dir is not None
+                and budget is not None
+                and budget.limit_exceeded is not None
+            ):
+                # Purge strictly after run_tool() returns (process-group exit confirmed).
+                _purge_staging_files(stage_dir)
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:

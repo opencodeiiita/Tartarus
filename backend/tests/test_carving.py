@@ -671,11 +671,16 @@ def test_live_staging_guard_enforces_limits_while_tool_writes(
     res_dir = tmp_path / "res"
     limits = CarvingLimits(max_total_bytes=4096, max_file_count=5)
     invocations: list[list[str]] = []
-    purged_mid_run = False
+    event_order: list[str] = []
     cancelled_mid_run = False
+    orig_purge = __import__("app.analyzers.carving", fromlist=["_purge_staging_files"])._purge_staging_files
+
+    def _tracked_purge(stage_dir: Path) -> None:
+        event_order.append("purge")
+        orig_purge(stage_dir)
 
     def _fake_run_tool(argv: list[str], **kwargs) -> RunResult:
-        nonlocal purged_mid_run, cancelled_mid_run
+        nonlocal cancelled_mid_run
         invocations.append(argv)
         cancel_ev = kwargs.get("cancel_event")
         if argv[0] == "binwalk" and "-e" not in argv:
@@ -690,14 +695,16 @@ def test_live_staging_guard_enforces_limits_while_tool_writes(
             stage = Path(argv[argv.index("-C") + 1])
             first = stage / "blob_0.bin"
             first.write_bytes(b"\x00" * 16_384)
-            # Wait briefly so the live staging watcher cancels and purges mid-run.
+            # Wait briefly so the live staging watcher signals cancel_event mid-run.
             for _ in range(25):
                 if cancel_ev is not None and cancel_ev.is_set():
                     cancelled_mid_run = True
-                if not first.exists() and cancelled_mid_run:
-                    purged_mid_run = True
+                    event_order.append("cancel_set")
                     break
                 time.sleep(0.02)
+            # Staging files must NOT be purged before run_tool returns.
+            assert first.exists()
+            event_order.append("runner_exit")
             return RunResult(
                 returncode=None if cancelled_mid_run else 0,
                 stdout="",
@@ -708,12 +715,13 @@ def test_live_staging_guard_enforces_limits_while_tool_writes(
             )
         return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
 
+    monkeypatch.setattr("app.analyzers.carving._purge_staging_files", _tracked_purge)
     monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
     res = CarvingAnalyzer(limits=limits).run(
         AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
     )
     assert cancelled_mid_run is True
-    assert purged_mid_run is True
+    assert event_order == ["cancel_set", "runner_exit", "purge"]
     assert res.status == "error"
     assert "exceeded" in res.summary.lower()
     assert res.meta["resource_usage"]["total_extracted_bytes"] == 0
@@ -826,14 +834,24 @@ def test_live_staging_guard_terminates_real_writer_and_stops_open_inode_writes(
             )
         if argv[0] == "binwalk" and "-e" in argv:
             stage = Path(argv[argv.index("-C") + 1])
-            return real_run_tool(
+            proc_res = real_run_tool(
                 [sys.executable, str(writer_script), str(stage), str(pid_file), str(bytes_log)],
                 cwd=kwargs["cwd"],
                 timeout=kwargs["timeout"],
                 cancel_event=kwargs.get("cancel_event"),
             )
+            real_events.append("runner_exit")
+            return proc_res
         return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
 
+    real_events: list[str] = []
+    orig_purge = __import__("app.analyzers.carving", fromlist=["_purge_staging_files"])._purge_staging_files
+
+    def _tracked_purge(stage_dir: Path) -> None:
+        real_events.append("purge")
+        orig_purge(stage_dir)
+
+    monkeypatch.setattr("app.analyzers.carving._purge_staging_files", _tracked_purge)
     monkeypatch.setattr("app.analyzers.carving.run_tool", _routed_run_tool)
     res = CarvingAnalyzer(limits=limits).run(
         AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
@@ -841,6 +859,7 @@ def test_live_staging_guard_terminates_real_writer_and_stops_open_inode_writes(
 
     assert res.status == "error"
     assert "exceeded" in res.summary.lower()
+    assert real_events == ["runner_exit", "purge"]
     writer_pid = int(pid_file.read_text(encoding="utf-8").strip())
     with pytest.raises(ProcessLookupError):
         os.kill(writer_pid, 0)
@@ -851,3 +870,55 @@ def test_live_staging_guard_terminates_real_writer_and_stops_open_inode_writes(
     time.sleep(0.1)
     assert int(bytes_log.read_text(encoding="utf-8").strip()) == written_at_exit
     assert not list(res_dir.glob("carving-stage-*"))
+
+
+def test_live_staging_guard_enforces_individual_file_size_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Single staged file exceeding max_individual_file_size must trip even when total fits."""
+    img = tmp_path / "single_large.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"S" * 32)
+    limits = CarvingLimits(
+        max_total_bytes=128 * 1024,
+        max_individual_file_size=4096,
+        max_file_count=10,
+    )
+    cancelled = False
+
+    def _fake_run_tool(argv: list[str], **kwargs) -> RunResult:
+        nonlocal cancelled
+        cancel_ev = kwargs.get("cancel_event")
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(
+                returncode=0,
+                stdout="32 0x20 Zip archive data\n",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        if argv[0] == "binwalk" and "-e" in argv:
+            stage = Path(argv[argv.index("-C") + 1])
+            # 16 KiB single file: well under 128 KiB total, but > 4096 individual limit.
+            (stage / "single_big.bin").write_bytes(b"\x00" * 16_384)
+            for _ in range(25):
+                if cancel_ev is not None and cancel_ev.is_set():
+                    cancelled = True
+                    break
+                time.sleep(0.02)
+            return RunResult(
+                returncode=None if cancelled else 0,
+                stdout="",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+                cancelled=cancelled,
+            )
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
+    res = CarvingAnalyzer(limits=limits).run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res", mime="image/png")
+    )
+    assert cancelled is True
+    assert res.status == "error"
+    assert "individual file size limit" in (res.meta["resource_usage"]["limit_exceeded"] or "").lower()
