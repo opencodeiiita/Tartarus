@@ -36,6 +36,17 @@ from app.utils.runner import RunResult, run_tool
 SAMPLES = Path(__file__).resolve().parents[2] / "samples"
 
 
+def sample_fixtures(test: unittest.TestCase) -> dict[str, list[Path]]:
+    """Require fixtures in both sample directories before running sample tests."""
+    fixtures = {}
+    for folder in ("zip", "appended-zip"):
+        directory = SAMPLES / folder
+        metadata = sorted(p for p in directory.glob("*.json") if p.is_file())
+        test.assertTrue(metadata, f"No sample fixtures found in {directory}")
+        fixtures[folder] = metadata
+    return fixtures
+
+
 def make_png() -> bytes:
     buffer = io.BytesIO()
     Image.new("RGB", (8, 8), "#aaccff").save(buffer, "PNG")
@@ -381,9 +392,11 @@ class CarvingTests(unittest.TestCase):
         result = CarvingAnalyzer().run(AnalyzerContext(self.source, self.results, "image/png"))
         self.assertEqual(result.status, "error")
 
-    def test_four_upstream_samples_with_mocked_cli(self):
-        for folder in ("zip", "appended-zip"):
-            for info in sorted((SAMPLES / folder).glob("*.json")):
+    def test_upstream_samples_with_mocked_cli(self):
+        total = 0
+        for folder, fixtures in sample_fixtures(self).items():
+            exercised = 0
+            for info in fixtures:
                 with self.subTest(sample=info.stem):
                     # Unique sandbox per sample; never replace an existing result directory.
                     self.results = self.root / (folder + info.stem)
@@ -392,6 +405,10 @@ class CarvingTests(unittest.TestCase):
                     result = self.run_mocked(image.read_bytes())
                     self.assertEqual(result.status, "found")
                     self.assertTrue(any(expected in (self.results / p).read_bytes() for p in result.files))
+                    exercised += 1
+            total += exercised
+            print(f"Mocked sample fixtures: {folder}: {exercised}/{len(fixtures)} exercised")
+        print(f"Mocked sample fixtures: {total} total exercised")
 
 
 @unittest.skipUnless(
@@ -410,8 +427,10 @@ class RealBinaryTests(unittest.TestCase):
             self.assertEqual(result.status, "nothing", result.summary)
 
     def test_real_upstream_samples(self):
-        for folder in ("zip", "appended-zip"):
-            for info in sorted((SAMPLES / folder).glob("*.json")):
+        total = 0
+        for folder, fixtures in sample_fixtures(self).items():
+            exercised = 0
+            for info in fixtures:
                 with self.subTest(sample=info.stem), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     image = next(p for p in info.parent.glob(info.stem + ".*") if p.suffix in (".png", ".jpg"))
@@ -420,6 +439,10 @@ class RealBinaryTests(unittest.TestCase):
                     result = CarvingAnalyzer().run(AnalyzerContext(image, root, mime))
                     self.assertEqual(result.status, "found", result.summary)
                     self.assertTrue(any(expected in (root / p).read_bytes() for p in result.files))
+                    exercised += 1
+            total += exercised
+            print(f"Real sample fixtures: {folder}: {exercised}/{len(fixtures)} exercised")
+        print(f"Real sample fixtures: {total} total exercised")
 
 
 if __name__ == "__main__":
