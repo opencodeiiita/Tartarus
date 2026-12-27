@@ -1,0 +1,443 @@
+"""Tests for CarvingAnalyzer: binwalk/foremost parsing, samples, zip-slip, and zip-bombs."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from app.analyzers import carving as carving_mod
+from app.analyzers.base import AnalyzerContext
+from app.analyzers.carving import (
+    CarvingAnalyzer,
+    ExtractionSecurityState,
+    _extract_archive_recursive,
+    _LiveQuotaWatchdog,
+    parse_binwalk_output,
+    parse_foremost_audit,
+    sanitize_member_path,
+)
+from app.analyzers.registry import AnalyzerRegistry
+from app.utils.runner import RunResult, run_tool
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ZIP_SAMPLES = [
+    REPO_ROOT / "samples" / "zip" / "sauravkrsingh19.png",
+    REPO_ROOT / "samples" / "zip" / "Taskmaster-afk.jpg",
+    REPO_ROOT / "samples" / "zip" / "tejasv01.png",
+    REPO_ROOT / "samples" / "appended-zip" / "s4meer-dev.png",
+]
+
+
+def _make_clean_png(path: Path, size: tuple[int, int] = (32, 32)) -> Path:
+    img = Image.new("RGBA", size, (40, 110, 200, 255))
+    img.save(path, format="PNG")
+    return path
+
+
+def _build_polyglot_with_zip(png_path: Path, zip_bytes: bytes, out_path: Path) -> Path:
+    out_path.write_bytes(png_path.read_bytes() + zip_bytes)
+    return out_path
+
+
+def _make_zip_bytes(entries: list[tuple[str, bytes, int | None]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data, unix_mode in entries:
+            zi = zipfile.ZipInfo(name)
+            if unix_mode is not None:
+                zi.external_attr = (unix_mode & 0xFFFF) << 16
+            zf.writestr(zi, data)
+    return buf.getvalue()
+
+
+def _simulate_carving_tools(monkeypatch, image_path: Path, *, zip_offset: int | None):
+    """Stub binwalk & foremost CLI calls while exercising real file carving/extraction logic."""
+
+    def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0, **_kwargs) -> RunResult:
+        tool = Path(argv[0]).name
+        if tool == "prlimit" and "--" in argv:
+            dash_idx = argv.index("--")
+            argv = argv[dash_idx + 1 :]
+            tool = Path(argv[0]).name
+
+        if tool == "binwalk":
+            if zip_offset is None:
+                stdout = (
+                    "\nDECIMAL       HEXADECIMAL     DESCRIPTION\n"
+                    "--------------------------------------------------------------------------------\n"
+                    "0             0x0             PNG image, 32 x 32, 8-bit/color RGBA, non-interlaced\n"
+                    "41            0x29            Zlib compressed data, default compression\n"
+                )
+            else:
+                stdout = (
+                    "\nDECIMAL       HEXADECIMAL     DESCRIPTION\n"
+                    "--------------------------------------------------------------------------------\n"
+                    "0             0x0             PNG image, 32 x 32, 8-bit/color RGBA, non-interlaced\n"
+                    f"{zip_offset:<14}{hex(zip_offset):<16}Zip archive data, at least v2.0 to extract\n"
+                )
+            return RunResult(returncode=0, stdout=stdout, stderr="", truncated=False, timed_out=False)
+
+        if tool == "foremost":
+            out_idx = argv.index("-o") + 1
+            out_dir = Path(argv[out_idx])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            data = image_path.read_bytes()
+            # Simulate foremost carving the container at offset 0.
+            png_dir = out_dir / "png"
+            png_dir.mkdir(exist_ok=True)
+            (png_dir / "00000000.png").write_bytes(data[:zip_offset] if zip_offset else data)
+            audit_lines = ["Foremost version 1.5.7\nNum\t Name (bs=512)\t       Size\t File Offset\t Comment\n\n"]
+            audit_lines.append("0:\t00000000.png \t       2 KB \t          0 \t \n")
+            if zip_offset is not None:
+                zip_dir = out_dir / "zip"
+                zip_dir.mkdir(exist_ok=True)
+                carved_zip = data[zip_offset:]
+                (zip_dir / "00000001.zip").write_bytes(carved_zip)
+                audit_lines.append(
+                    f"1:\t00000001.zip \t       {max(1, len(carved_zip) // 1024)} KB \t          {zip_offset} \t \n"
+                )
+            (out_dir / "audit.txt").write_text("".join(audit_lines), encoding="utf-8")
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+        raise AssertionError(f"Unexpected CLI invocation: {argv}")
+
+    monkeypatch.setattr(carving_mod, "run_tool", fake_run_tool)
+
+
+def test_discovery_and_plugin_metadata() -> None:
+    registry = AnalyzerRegistry.discover("app.analyzers")
+    analyzer = registry.get("carving")
+    assert analyzer is not None
+    assert isinstance(analyzer, CarvingAnalyzer)
+    assert analyzer.name == "carving"
+    assert "image/*" in analyzer.supported_mimes
+    assert analyzer.timeout > 0
+
+
+def test_parse_binwalk_and_foremost_audit() -> None:
+    bw_stdout = (
+        "\nDECIMAL       HEXADECIMAL     DESCRIPTION\n"
+        "--------------------------------------------------------------------------------\n"
+        "0             0x0             PNG image, 64 x 64, 8-bit/color RGB\n"
+        "2572          0xA0C           Zip archive data, at least v2.0 to extract, name: flag.txt\n"
+    )
+    sigs = parse_binwalk_output(bw_stdout)
+    assert len(sigs) == 2
+    assert sigs[1].offset == 2572
+    assert sigs[1].hex_offset == "0xA0C"
+    assert "Zip archive data" in sigs[1].description
+
+    audit = (
+        "0:\t00000000.png \t       2 KB \t          0 \t  (64 x 64)\n"
+        "1:\t00000005.zip \t     156 B  \t       2572 \t \n"
+    )
+    entries = parse_foremost_audit(audit)
+    assert len(entries) == 2
+    assert entries[0].filename == "00000000.png"
+    assert entries[0].offset == 0
+    assert entries[1].filename == "00000005.zip"
+    assert entries[1].offset == 2572
+
+
+def test_clean_png_ignores_self_match_and_returns_nothing(tmp_path: Path, monkeypatch) -> None:
+    img = _make_clean_png(tmp_path / "clean.png")
+    res_dir = tmp_path / "results"
+    _simulate_carving_tools(monkeypatch, img, zip_offset=None)
+
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
+    )
+
+    assert result.status == "nothing"
+    assert result.files == []
+    assert result.meta["extracted_files"] == []
+    assert "0x0" in result.output
+
+
+@pytest.mark.parametrize("sample_path", ZIP_SAMPLES, ids=lambda p: p.name)
+def test_repository_zip_samples_extract_flags(
+    sample_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    assert sample_path.is_file(), f"Missing sample: {sample_path}"
+    data = sample_path.read_bytes()
+    pk_offset = data.find(b"PK\x03\x04")
+    assert pk_offset > 0
+
+    meta_json = json.loads(sample_path.with_suffix(".json").read_text(encoding="utf-8"))
+    expected_flag = meta_json["flag"]
+
+    _simulate_carving_tools(monkeypatch, sample_path, zip_offset=pk_offset)
+    res_dir = tmp_path / f"res_{sample_path.stem}"
+    mime = "image/jpeg" if sample_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=sample_path, result_dir=res_dir, mime=mime)
+    )
+
+    assert result.status == "found"
+    assert len(result.files) >= 2
+    assert any(f.endswith("flag.txt") for f in result.files)
+
+    extracted_flag_files = [
+        res_dir / rel for rel in result.files if rel.endswith("flag.txt")
+    ]
+    assert extracted_flag_files and extracted_flag_files[0].is_file()
+    assert expected_flag in extracted_flag_files[0].read_text(encoding="utf-8")
+
+    # Verify merged metadata contains tool, size, and SHA-256 for every listed file.
+    for art in result.meta["extracted_files"]:
+        full = res_dir / art["path"]
+        assert full.is_file()
+        assert art["size"] == full.stat().st_size
+        assert art["sha256"] == hashlib.sha256(full.read_bytes()).hexdigest()
+        assert art["tool"]
+
+    tool_result = result.to_tool_result(submission_id="sub-1", tool="carving", duration_ms=12)
+    assert tool_result.status == "ok"
+
+
+def test_crafted_zip_slip_and_symlinks_are_neutralised(tmp_path: Path, monkeypatch) -> None:
+    escape_marker = tmp_path / "outside_target.txt"
+    zip_bytes = _make_zip_bytes(
+        [
+            ("../../../outside_target.txt", b"PWNED", None),
+            ("..\\..\\windows_escape.txt", b"PWNED", None),
+            ("/etc/passwd", b"root:x:0:0:", None),
+            ("C:\\Temp\\evil.txt", b"PWNED", None),
+            ("sneaky_symlink", b"/etc/passwd", stat.S_IFLNK | 0o777),
+            ("nested/safe_note.txt", b"TARTARUS{safe_sibling_ok}", None),
+        ]
+    )
+    host_png = _make_clean_png(tmp_path / "base.png")
+    polyglot = _build_polyglot_with_zip(host_png, zip_bytes, tmp_path / "zip_slip.png")
+    zip_offset = host_png.stat().st_size
+
+    _simulate_carving_tools(monkeypatch, polyglot, zip_offset=zip_offset)
+    res_dir = tmp_path / "results"
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=polyglot, result_dir=res_dir, mime="image/png")
+    )
+
+    assert not escape_marker.exists()
+    assert not (tmp_path / "windows_escape.txt").exists()
+    assert result.status == "found"
+    assert result.meta["security"]["zip_slip_blocked"] == 4
+    assert result.meta["security"]["symlink_blocked"] == 1
+    assert any(p.endswith("nested/safe_note.txt") for p in result.files)
+    # Every returned output resolves strictly inside result_dir/carving.
+    carving_root = (res_dir / "carving").resolve()
+    for rel in result.files:
+        assert (res_dir / rel).resolve().is_relative_to(carving_root)
+
+
+def test_sanitize_member_path_rejects_tar_traversal_and_symlinks(tmp_path: Path) -> None:
+    with pytest.raises(carving_mod.UnsafeArchivePathError):
+        sanitize_member_path("../escape.txt", tmp_path)
+    with pytest.raises(carving_mod.UnsafeArchivePathError):
+        sanitize_member_path("dir/../../escape.txt", tmp_path)
+    with pytest.raises(carving_mod.UnsafeArchivePathError):
+        sanitize_member_path("D:drive_escape.txt", tmp_path)
+
+    # Crafted tar containing a symlink member plus traversal path.
+    tar_path = tmp_path / "evil.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        sym = tarfile.TarInfo("link_out")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/etc/passwd"
+        tf.addfile(sym)
+
+        reg = tarfile.TarInfo("inside.txt")
+        payload = b"ok"
+        reg.size = len(payload)
+        tf.addfile(reg, io.BytesIO(payload))
+
+    sec = ExtractionSecurityState(
+        max_bytes=1024 * 1024,
+        max_single_bytes=512 * 1024,
+        max_files=10,
+        max_depth=2,
+    )
+    out = _extract_archive_recursive(
+        tar_path,
+        tmp_path / "out",
+        "carving/extracted",
+        sec,
+        tool_label="tar",
+        depth=1,
+        origin_name="evil.tar",
+    )
+    assert sec.symlink_blocked == 1
+    assert len(out) == 1 and out[0].rel_path.endswith("inside.txt")
+
+
+def test_crafted_zip_bomb_byte_and_file_count_limits_neutralised(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Shrink analyzer limits for fast, deterministic testing while keeping real DEFLATE bomb compression.
+    monkeypatch.setattr(carving_mod, "DEFAULT_MAX_EXTRACTED_BYTES", 256 * 1024)
+    monkeypatch.setattr(carving_mod, "DEFAULT_MAX_SINGLE_FILE_BYTES", 128 * 1024)
+
+    # Highly compressible 4 MiB payload compresses into ~4 KB inside the PNG.
+    bomb_zip = _make_zip_bytes([("huge_payload.bin", b"A" * (4 * 1024 * 1024), None)])
+    host_png = _make_clean_png(tmp_path / "base.png")
+    bomb_img = _build_polyglot_with_zip(host_png, bomb_zip, tmp_path / "bomb.png")
+    _simulate_carving_tools(monkeypatch, bomb_img, zip_offset=host_png.stat().st_size)
+
+    res_dir = tmp_path / "bomb_results"
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=bomb_img, result_dir=res_dir, mime="image/png")
+    )
+
+    assert result.status == "found"
+    assert result.meta["security"]["zip_bomb_blocked"] is True
+    assert not any("huge_payload.bin" in f for f in result.files)
+    assert not list(res_dir.rglob("huge_payload.bin"))
+    assert result.meta["security"]["extracted_bytes"] <= 256 * 1024
+
+
+def test_nested_archive_recursion_depth_bomb_stops_at_max_depth(tmp_path: Path) -> None:
+    payload = b"deep_secret"
+    # Build 5 nested zip layers: outer -> layer1 -> layer2 -> layer3 -> layer4 (exceeds max_depth=2).
+    inner = _make_zip_bytes([("deepest.txt", payload, None)])
+    for lvl in range(4, 0, -1):
+        inner = _make_zip_bytes([(f"layer_{lvl}.zip", inner, None)])
+
+    outer_zip = tmp_path / "nested_bomb.zip"
+    outer_zip.write_bytes(inner)
+    sec = ExtractionSecurityState(
+        max_bytes=2 * 1024 * 1024,
+        max_single_bytes=1 * 1024 * 1024,
+        max_files=50,
+        max_depth=2,
+    )
+    extracted = _extract_archive_recursive(
+        outer_zip,
+        tmp_path / "extract",
+        "carving/extracted",
+        sec,
+        tool_label="zip",
+        depth=1,
+        origin_name="nested_bomb.zip",
+    )
+
+    assert sec.depth_limit_hit is True
+    assert sec.zip_bomb_blocked is True
+    assert not any(a.rel_path.endswith("deepest.txt") for a in extracted)
+
+
+def test_file_count_bomb_caps_extracted_files(tmp_path: Path) -> None:
+    many_entries = [(f"f_{i:03d}.txt", b"x", None) for i in range(40)]
+    zip_path = tmp_path / "many.zip"
+    zip_path.write_bytes(_make_zip_bytes(many_entries))
+
+    sec = ExtractionSecurityState(
+        max_bytes=1024 * 1024,
+        max_single_bytes=64 * 1024,
+        max_files=5,
+        max_depth=3,
+    )
+    extracted = _extract_archive_recursive(
+        zip_path,
+        tmp_path / "out",
+        "carving/extracted",
+        sec,
+        tool_label="zip",
+        depth=1,
+        origin_name="many.zip",
+    )
+
+    assert len(extracted) == 5
+    assert sec.zip_bomb_blocked is True
+
+
+def test_live_watchdog_aborts_fast_writer_during_execution(tmp_path: Path) -> None:
+    watch_dir = tmp_path / "foremost-live-abort-token"
+    watch_dir.mkdir()
+    token = watch_dir.name
+
+    # Fast-writing child simulating runaway extraction exceeding 256 KiB.
+    writer_code = (
+        "import time; from pathlib import Path; "
+        f"out = Path({str(watch_dir)!r}); "
+        "chunk = b'Z' * 65536\n"
+        "for i in range(500):\n"
+        "    (out / f'dump_{i}.bin').write_bytes(chunk * 4)\n"
+        "    time.sleep(0.02)\n"
+    )
+
+    watchdog = _LiveQuotaWatchdog(
+        watch_dir,
+        token=token,
+        max_bytes=256 * 1024,
+        max_files=500,
+        poll_interval=0.015,
+    )
+    # Include the unique directory token in argv so _kill_process_by_token finds this exact child on Linux.
+    watchdog.start()
+    try:
+        proc = run_tool(
+            [sys.executable, "-c", writer_code, token],
+            cwd=tmp_path,
+            timeout=5.0,
+        )
+    finally:
+        watchdog.stop()
+
+    assert watchdog.abort_reason is not None
+    assert "limit exceeded" in watchdog.abort_reason
+    # Watchdog must trigger cleanly before all 500 x 256 KiB (125 MiB) are written.
+    total_written, _, _ = carving_mod._measure_dir_usage(watch_dir)
+    assert total_written < 10 * 1024 * 1024
+    if os.name != "nt":
+        assert proc.returncode != 0
+
+
+def test_invalid_path_and_timeout_handling(tmp_path: Path, monkeypatch) -> None:
+    missing = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=tmp_path / "does_not_exist.png", result_dir=tmp_path, mime="image/png")
+    )
+    assert missing.status == "error"
+
+    img = _make_clean_png(tmp_path / "timeout.png")
+    monkeypatch.setattr(
+        carving_mod,
+        "run_tool",
+        lambda *_a, **_kw: RunResult(returncode=None, stdout="", stderr="timeout", truncated=False, timed_out=True),
+    )
+    timed_out = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res", mime="image/png")
+    )
+    assert timed_out.status == "timeout"
+
+
+@pytest.mark.skipif(
+    not (shutil.which("binwalk") and shutil.which("foremost")),
+    reason="Real binwalk and foremost binaries not installed on host",
+)
+@pytest.mark.parametrize("sample_path", ZIP_SAMPLES, ids=lambda p: p.name)
+def test_real_binaries_against_repository_samples(sample_path: Path, tmp_path: Path) -> None:
+    meta_json = json.loads(sample_path.with_suffix(".json").read_text(encoding="utf-8"))
+    expected_flag = meta_json["flag"]
+    res_dir = tmp_path / f"real_{sample_path.stem}"
+    mime = "image/jpeg" if sample_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=sample_path, result_dir=res_dir, mime=mime)
+    )
+
+    assert result.status == "found"
+    assert len(result.meta["binwalk_signatures"]) >= 1
+    assert any(p.endswith("flag.txt") for p in result.files)
+    flag_paths = [res_dir / p for p in result.files if p.endswith("flag.txt")]
+    assert any(expected_flag in fp.read_text(encoding="utf-8") for fp in flag_paths)
