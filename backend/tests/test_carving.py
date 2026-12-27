@@ -477,6 +477,7 @@ def test_partial_tool_failure_and_both_fail_and_timeout(
         ("zip/Taskmaster-afk.jpg", "image/jpeg"),
         ("zip/tejasv01.png", "image/png"),
         ("appended-zip/s4meer-dev.png", "image/png"),
+        ("appended-zip/VyomVyas4765.jpg", "image/jpeg"),
     ],
 )
 def test_repository_samples_carve_embedded_flag_via_registry(
@@ -540,6 +541,7 @@ def test_repository_samples_carve_embedded_flag_via_registry(
         ("zip/Taskmaster-afk.jpg", "image/jpeg"),
         ("zip/tejasv01.png", "image/png"),
         ("appended-zip/s4meer-dev.png", "image/png"),
+        ("appended-zip/VyomVyas4765.jpg", "image/jpeg"),
     ],
 )
 def test_repository_samples_real_binaries_end_to_end(
@@ -925,3 +927,53 @@ def test_live_staging_guard_enforces_individual_file_size_limit(
     assert cancelled is True
     assert res.status == "error"
     assert "individual file size limit" in (res.meta["resource_usage"]["limit_exceeded"] or "").lower()
+
+
+def test_binwalk_runs_unprivileged_with_restricted_staging_when_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When running as root (uid 0), binwalk -e must drop to nobody with 0700 staging."""
+    import types
+
+    img = tmp_path / "root_check.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"R" * 32)
+    seen_ext_argv: list[list[str]] = []
+    chown_calls: list[tuple[Path, int, int]] = []
+    chmod_calls: list[tuple[Path, int]] = []
+
+    fake_pwd = types.SimpleNamespace(
+        getpwnam=lambda name: types.SimpleNamespace(pw_name=name, pw_uid=65534, pw_gid=65534)
+    )
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(
+        os, "chown", lambda p, uid, gid: chown_calls.append((Path(p), uid, gid)), raising=False
+    )
+    monkeypatch.setattr(
+        os, "chmod", lambda p, mode: chmod_calls.append((Path(p), mode)), raising=False
+    )
+
+    def _fake_run_tool(argv: list[str], **_kwargs) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(
+                returncode=0,
+                stdout="32 0x20 Zip archive data\n",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        if argv[0] == "binwalk" and "-e" in argv:
+            seen_ext_argv.append(argv)
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
+    CarvingAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=tmp_path / "res", mime="image/png")
+    )
+
+    assert len(seen_ext_argv) == 1
+    assert "--run-as=nobody" in seen_ext_argv[0]
+    assert "--run-as=root" not in seen_ext_argv[0]
+    assert any(uid == 65534 and gid == 65534 and p.name == "binwalk" for p, uid, gid in chown_calls)
+    assert any(mode == 0o700 and p.name == "binwalk" for p, mode in chmod_calls)
+    assert any(mode == 0o711 and p.name.startswith("carving-stage-") for p, mode in chmod_calls)

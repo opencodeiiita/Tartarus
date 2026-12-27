@@ -827,7 +827,15 @@ class CarvingAnalyzer(BaseAnalyzer):
                             f"--depth={self.limits.max_recursion_depth}",
                         ]
                         if getattr(os, "geteuid", lambda: -1)() == 0:
-                            bw_ext_argv.append("--run-as=root")
+                            import pwd
+
+                            pw_entry = pwd.getpwnam("nobody")
+                            # Restrict stage_root to traverse-only and bw_stage to 0700
+                            # owned by the unprivileged account so extractors never run as root.
+                            os.chmod(stage_root, 0o711)
+                            os.chown(bw_stage, pw_entry.pw_uid, pw_entry.pw_gid)
+                            os.chmod(bw_stage, 0o700)
+                            bw_ext_argv.append(f"--run-as={pw_entry.pw_name}")
                         bw_ext_argv.extend(["-C", str(bw_stage), str(ctx.file_path)])
                         bw_ext, bw_ext_err = self._run_safe_tool(
                             bw_ext_argv,
