@@ -885,3 +885,142 @@ def test_streaming_png_multi_idat_chunks_and_exact_byte_count(tmp_path: Path) ->
         assert decoded.mode == "RGB"
         assert np.asarray(decoded).shape == (300, 300, 3)
 
+
+
+# --- 16-bit grayscale: the 8 low bit planes (#161) ---------------------------------
+
+
+def _gray16_png(path: Path, values: np.ndarray) -> None:
+    """Write a real 16-bit grayscale PNG from a uint16 array."""
+    height, width = values.shape
+    rows = [struct.pack(f">{width}H", *map(int, values[y])) for y in range(height)]
+    path.write_bytes(_build_raw_png(width, height, 16, 0, rows))
+
+
+def _plane(result_dir: Path, name: str, subdir: str = "") -> np.ndarray:
+    with Image.open(result_dir / "bitplanes" / subdir / f"{name}.png") as im:
+        return (np.asarray(im.convert("L")) > 0).astype(np.uint8)
+
+
+def test_16bit_low_planes_match_every_bit_of_the_original(tmp_path: Path) -> None:
+    rng = np.random.default_rng(161)
+    values = rng.integers(0, 65536, size=(37, 53), dtype=np.uint16)  # odd sizes on purpose
+    path = tmp_path / "gray16.png"
+    _gray16_png(path, values)
+
+    ctx = _make_ctx(path, tmp_path)
+    result = run_analyzer(get_default_registry().get("bitplanes"), ctx)
+    assert result.status == "nothing"
+
+    for bit in range(8):
+        # low byte: bit N of the 16-bit value
+        assert np.array_equal(
+            _plane(ctx.result_dir, f"gray_low_bit_{bit}"), (values >> bit) & 1
+        )
+        # upper byte analysis is unchanged: r_bit_N is bit N+8 of the value
+        assert np.array_equal(
+            _plane(ctx.result_dir, f"r_bit_{bit}"), (values >> (bit + 8)) & 1
+        )
+    assert result.meta["low_bit_planes"] == [f"gray_low_bit_{b}" for b in range(8)]
+
+
+def test_16bit_low_planes_are_not_tripled_per_rgb_channel(tmp_path: Path) -> None:
+    values = np.arange(64, dtype=np.uint16).reshape(8, 8) * 1021
+    path = tmp_path / "gray16.png"
+    _gray16_png(path, values)
+
+    ctx = _make_ctx(path, tmp_path)
+    result = run_analyzer(get_default_registry().get("bitplanes"), ctx)
+
+    # 37 standard views + exactly 8 low planes (not 24), and no per-channel low files.
+    assert len(result.meta["full_res_files"]) == 45
+    names = {p.name for p in (ctx.result_dir / "bitplanes").glob("*.png")}
+    assert {f"gray_low_bit_{b}.png" for b in range(8)} <= names
+    assert not any(n.startswith(("r_low", "g_low", "b_low")) for n in names)
+    assert "Low byte of the 16-bit value" in result.output
+
+
+def test_8bit_images_are_unaffected_by_the_low_plane_feature(tmp_path: Path) -> None:
+    arr = np.random.default_rng(8).integers(0, 256, size=(16, 16, 3), dtype=np.uint8)
+    path = tmp_path / "rgb8.png"
+    Image.fromarray(arr, mode="RGB").save(path)
+    gray = tmp_path / "gray8.png"
+    Image.fromarray(arr[:, :, 0], mode="L").save(gray)
+
+    for img in (path, gray):
+        ctx = _make_ctx(img, tmp_path / img.stem)
+        result = run_analyzer(get_default_registry().get("bitplanes"), ctx)
+        assert len(result.meta["full_res_files"]) == 37
+        assert result.meta["low_bit_planes"] == []
+        assert result.meta["sixteen_bit"] is None
+        assert not list((ctx.result_dir / "bitplanes").glob("gray_low_*"))
+        assert result.summary.startswith("Generated 37 bit-plane PNGs")
+
+
+def test_16bit_low_planes_get_full_res_and_preview_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.analyzers.bitplanes.PREVIEW_DIMENSION_THRESHOLD", 40)
+    monkeypatch.setattr("app.analyzers.bitplanes.PREVIEW_MAX_SIDE", 16)
+    values = np.random.default_rng(3).integers(0, 65536, size=(30, 60), dtype=np.uint16)
+    path = tmp_path / "wide16.png"
+    _gray16_png(path, values)
+
+    ctx = _make_ctx(path, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)  # in-process so the monkeypatch applies
+
+    assert len(result.meta["full_res_files"]) == 45
+    assert len(result.meta["preview_files"]) == 45
+    assert len(result.files) == 90
+    full = _plane(ctx.result_dir, "gray_low_bit_3")
+    assert full.shape == (30, 60)
+    small = _plane(ctx.result_dir, "gray_low_bit_3", "previews")
+    assert small.shape == (8, 16)
+    # the preview is a nearest-neighbour sample of the full plane
+    pw, ph = 16, 8
+    ys = np.linspace(0, 29, ph, dtype=np.intp)
+    xs = np.linspace(0, 59, pw, dtype=np.intp)
+    assert np.array_equal(small, full[ys[:, None], xs])
+    for rel in result.files:
+        assert (ctx.result_dir / rel).is_file()
+
+
+def test_decompose_in_memory_returns_low_planes_for_16bit_only() -> None:
+    values = np.random.default_rng(5).integers(0, 65536, size=(9, 11), dtype=np.uint16)
+    im16 = Image.fromarray(values.astype(np.uint16))  # mode I;16
+    out = decompose(im16)
+    assert set(out.low_planes) == {f"gray_low_bit_{b}" for b in range(8)}
+    for bit in range(8):
+        got = (np.asarray(out.low_planes[f"gray_low_bit_{bit}"].convert("L")) > 0)
+        assert np.array_equal(got, ((values >> bit) & 1).astype(bool))
+
+    assert decompose(Image.new("RGB", (4, 4), (1, 2, 3))).low_planes == {}
+
+
+def test_16bit_low_plane_extraction_memory_stays_small() -> None:
+    """Memory benchmark: the low byte of a 16-bit image is kept at 1 byte per pixel."""
+    height, width = 2000, 2000  # 4 MP: 8 MB as uint16
+    image = Image.fromarray(
+        np.random.default_rng(1).integers(0, 65536, (height, width), dtype=np.uint16)
+    )
+    image.load()
+    from app.analyzers.bitplanes import extract_low_byte
+
+    pixels = height * width
+    tracemalloc.start()
+    try:
+        low = extract_low_byte(image)
+        retained, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert low is not None and low.dtype == np.uint8 and low.shape == (height, width)
+    # What stays in memory is the result: 1 byte per pixel.
+    assert retained <= pixels * 1.1
+    # The peak is Pillow decoding the 16-bit samples (np.asarray of an I;16 image, ~4 bytes
+    # per pixel, the same cost normalize_to_rgba already pays); our own work adds one strip.
+    assert peak <= pixels * 4.5, f"peak {peak / 1e6:.1f} MB for a 4 MP image"
+    print(
+        f"low-byte extraction: kept {retained / 1e6:.1f} MB, peak {peak / 1e6:.1f} MB "
+        f"for {pixels / 1e6:.0f} MP"
+    )
