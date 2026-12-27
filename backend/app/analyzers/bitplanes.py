@@ -1,87 +1,95 @@
-"""Bit-plane decomposition engine and Tartarus analyzer plugin."""
+"""Streaming bit-plane decomposition, combined LSB, and bijective colour remap analyzer."""
 
 from __future__ import annotations
 
-import hashlib
-import io
+import gc
 import json
 import math
 import os
 import shutil
+import struct
+import tempfile
 import threading
-import time
+import warnings
+import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
-from uuid import uuid4
+from stat import S_ISREG
+from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from filelock import FileLock, Timeout
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
 
-DEFAULT_SEED = 20261226
-PREVIEW_THRESHOLD_SIDE = 4096
+CHANNELS: tuple[str, ...] = ("r", "g", "b", "a")
+NUM_BITS = 8
+REMAP_SEEDS: tuple[int, ...] = (101, 202, 303, 404)
+PREVIEW_DIMENSION_THRESHOLD = 4096
 PREVIEW_MAX_SIDE = 1024
 MAX_IMAGE_PIXELS = 100_000_000
-CHANNELS: tuple[str, ...] = ("r", "g", "b", "a")
-REMAP_COUNT = 4
-_PNG_COMPRESS_LEVEL = 1
-_THUMB_MAX_SIDE = 112
-_STAGE_PREFIX = ".bitplanes.stage."
-_BACKUP_DIRNAME = ".bitplanes.backup"
-_LOCK_FILENAME = ".bitplanes.lock"
-_DIR_LOCKS_GUARD = threading.Lock()
-_DIR_LOCKS: dict[str, threading.Lock] = {}
 
-_SUPPORTED_MODES: frozenset[str] = frozenset(
-    {
-        "1",
-        "L",
-        "LA",
-        "P",
-        "PA",
-        "RGB",
-        "RGBA",
-        "RGBa",
-        "CMYK",
-        "YCbCr",
-        "HSV",
-        "LAB",
-        "I",
-        "I;16",
-        "I;16L",
-        "I;16B",
-        "I;16N",
-    }
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_IDAT_CHUNK_LIMIT = 65536
+_STRIP_ROWS = 512
+_DEFAULT_COMPRESS_LEVEL = 1
+_THUMB_MAX_SIDE = 112
+_STAGE_PREFIX = ".bitplanes-stage-"
+_STAGE_REGISTRY_LOCK = threading.Lock()
+_ACTIVE_STAGE_DIRS: set[Path] = set()
+_RESULT_DIR_LOCKS_MUTEX = threading.Lock()
+_RESULT_DIR_LOCKS: dict[Path, threading.RLock] = {}
+_REMAP_PERMS: tuple[tuple[int, int, int], ...] = (
+    (0, 1, 2),
+    (1, 2, 0),
+    (2, 0, 1),
+    (0, 2, 1),
 )
 
 
-@dataclass(frozen=True, slots=True)
-class NormalizationInfo:
-    """Metadata describing how a source image was normalized to 8-bit RGBA."""
-
-    original_mode: str
-    original_width: int
-    original_height: int
-    effective_bit_depth: int
-    conversion_policy: str
-    alpha_policy: str
-    lossless_vs_source: bool
-    warnings: tuple[str, ...]
+class ImagePixelLimitError(ValueError):
+    """Raised when an image exceeds the configured pixel safety limit."""
 
 
-def _shannon_entropy_bits(zero_count: int, one_count: int, total: int) -> float:
-    """Compute binary Shannon entropy H(X) = -sum(p_i * log2(p_i)) in bits."""
-    if total <= 0 or zero_count == 0 or one_count == 0:
-        return 0.0
-    p0 = zero_count / total
-    p1 = one_count / total
-    return -(p0 * math.log2(p0) + p1 * math.log2(p1))
+class _AbortedWriteError(Exception):
+    """Internal signal raised inside a worker thread when execution is cancelled."""
+
+
+@dataclass(frozen=True)
+class RemapTables:
+    """Deterministic bijective 24-bit RGB permutation tables."""
+
+    luts: tuple[np.ndarray, np.ndarray, np.ndarray]
+    mix01: np.ndarray
+    mix02: np.ndarray
+    mix12: np.ndarray
+    channel_perm: tuple[int, int, int]
+
+
+@dataclass
+class BitPlaneDecomposition:
+    """In-memory output returned by :func:`decompose`."""
+
+    width: int
+    height: int
+    source_mode: str
+    planes: dict[str, Image.Image]
+    rgb_lsb: Image.Image
+    remaps: dict[str, Image.Image]
+    previews: dict[str, Image.Image] = field(default_factory=dict)
+    sixteen_bit_info: dict[str, Any] | None = None
+
+    def all_views(self) -> dict[str, Image.Image]:
+        """Return all 37 standard views ordered deterministically."""
+        views = dict(self.planes)
+        views["rgb_lsb"] = self.rgb_lsb
+        views.update(self.remaps)
+        return views
 
 
 def validate_image_dimensions(
@@ -89,352 +97,617 @@ def validate_image_dimensions(
     *,
     max_pixels: int = MAX_IMAGE_PIXELS,
 ) -> tuple[int, int]:
-    """Validate image dimensions from header metadata before decoding pixels."""
+    """Check image header dimensions against *max_pixels* before decoding pixels."""
     width, height = image.size
     if width <= 0 or height <= 0:
-        raise ValueError("Image dimensions must be positive")
+        raise ValueError(f"Invalid image dimensions: {width}x{height}")
     if width * height > max_pixels:
-        raise ValueError(
-            f"Image pixel count ({width * height:,}) exceeds limit ({max_pixels:,})"
+        raise ImagePixelLimitError(
+            f"Image dimensions {width}x{height} ({width * height:,} pixels) "
+            f"exceed the {max_pixels:,}-pixel limit"
         )
     return width, height
+
+
+def _inspect_low_byte_activity(raw: np.ndarray) -> dict[str, Any]:
+    """Summarize variation in the discarded low 8 bits of a 16-bit image."""
+    height, _ = raw.shape
+    first_low = int(raw[0, 0]) & 0xFF
+    diff_mask = 0
+    for y0 in range(0, height, _STRIP_ROWS):
+        y1 = min(y0 + _STRIP_ROWS, height)
+        strip_low = raw[y0:y1] & 0xFF
+        diff_mask |= int(np.bitwise_or.reduce(strip_low ^ first_low, axis=None))
+        if diff_mask == 0xFF:
+            break
+    active_bits = [bit for bit in range(NUM_BITS) if (diff_mask >> bit) & 1]
+    return {
+        "low_byte_varying": bool(active_bits),
+        "low_byte_active_bits": active_bits,
+    }
+
+
+def _is_sixteen_bit_mode(image: Image.Image, raw: np.ndarray) -> bool:
+    """Return True when Pillow's decoded container holds >8-bit grayscale samples."""
+    if image.mode.startswith("I;16") or raw.dtype == np.uint16:
+        return True
+    if image.mode == "I":
+        if image.info.get("bitdepth") == 16 or image.format == "PNG":
+            return True
+        if raw.size > 0 and int(raw.max()) > 255:
+            return True
+    return False
 
 
 def normalize_to_rgba(
     image: Image.Image,
     *,
     max_pixels: int = MAX_IMAGE_PIXELS,
-) -> tuple[np.ndarray, NormalizationInfo]:
-    """Normalize a Pillow image into an ``(H, W, 4)`` uint8 RGBA array.
+) -> tuple[np.ndarray, str, dict[str, Any] | None]:
+    """Convert any supported Pillow image to contiguous uint8 RGBA.
 
-    Explicitly preserves palette and 16-bit grayscale ``tRNS`` transparency
-    before downshifting, and rejects unbounded float modes or inputs exceeding
-    ``max_pixels``.
+    Validates header dimensions before triggering pixel decoding and compares
+    16-bit grayscale samples against PNG ``tRNS`` transparency *before*
+    downshifting from 16 bits to 8 bits.
     """
     width, height = validate_image_dimensions(image, max_pixels=max_pixels)
+    source_mode = image.mode
 
-    mode = image.mode
-    if mode not in _SUPPORTED_MODES:
-        raise ValueError(f"Unsupported image mode {mode!r} for bit-plane analysis")
-
-    warnings: list[str] = []
-
-    if mode in {"I;16", "I;16L", "I;16B", "I;16N"}:
-        raw_u16 = np.clip(np.asarray(image), 0, 65535).astype(np.uint16)
-        trns = image.info.get("transparency")
-        if isinstance(trns, int) and 0 <= trns <= 65535:
-            alpha: np.ndarray | None = np.where(
-                raw_u16 == trns, np.uint8(0), np.uint8(255)
-            )
-            alpha_policy = (
-                "preserved 16-bit grayscale tRNS transparency before downshift"
-            )
-        else:
-            alpha = None
-            alpha_policy = "opaque (255) added for missing alpha channel"
-
-        scaled = (raw_u16 >> 8).astype(np.uint8)
-        rgba = np.empty((height, width, 4), dtype=np.uint8)
-        rgba[:, :, 0] = scaled
-        rgba[:, :, 1] = scaled
-        rgba[:, :, 2] = scaled
-        rgba[:, :, 3] = 255 if alpha is None else alpha
-        warnings.append(
-            f"16-bit grayscale ({mode}) quantized to 8-bit via (value >> 8); lower 8 bits omitted."
-        )
-        return rgba, NormalizationInfo(
-            original_mode=mode,
-            original_width=width,
-            original_height=height,
-            effective_bit_depth=16,
-            conversion_policy="16-bit grayscale shifted right by 8 bits (value >> 8) to 8-bit L, expanded to RGBA",
-            alpha_policy=alpha_policy,
-            lossless_vs_source=False,
-            warnings=tuple(warnings),
-        )
-
-    if mode == "I":
+    if source_mode == "I" or source_mode.startswith("I;16"):
+        image.load()
         raw = np.asarray(image)
-        min_val, max_val = int(raw.min()), int(raw.max())
-        if 0 <= min_val and max_val <= 255:
-            scaled = raw.astype(np.uint8)
-            lossless = True
-            policy = "32-bit integer values in [0, 255] cast directly to 8-bit L, expanded to RGBA"
-        elif 0 <= min_val and max_val <= 65535:
-            scaled = (raw.astype(np.uint16) >> 8).astype(np.uint8)
-            lossless = False
-            policy = "32-bit integer values in [0, 65535] shifted right by 8 bits (value >> 8) to 8-bit L"
-            warnings.append("Integer mode 'I' quantized to 8-bit via (value >> 8).")
+        if raw.ndim != 2:
+            raw = raw.reshape(height, width)
+
+        transparency = image.info.get("transparency")
+        has_trns = isinstance(transparency, int)
+        if has_trns:
+            alpha = np.where(raw == transparency, np.uint8(0), np.uint8(255))
         else:
-            raise ValueError(
-                f"Integer mode 'I' range [{min_val}, {max_val}] exceeds supported 16-bit bounds"
-            )
+            alpha = np.full((height, width), 255, dtype=np.uint8)
+
+        is_16bit = _is_sixteen_bit_mode(image, raw)
+        sixteen_bit_info: dict[str, Any] | None = None
+        if is_16bit:
+            sixteen_bit_info = _inspect_low_byte_activity(raw)
+            sixteen_bit_info["source_dtype"] = str(raw.dtype)
+            sixteen_bit_info["has_trns"] = has_trns
+            if raw.dtype == np.uint16:
+                gray8 = (raw >> 8).astype(np.uint8)
+            else:
+                gray8 = (np.clip(raw, 0, 65535) >> 8).astype(np.uint8)
+        else:
+            gray8 = np.clip(raw, 0, 255).astype(np.uint8)
+
         rgba = np.empty((height, width, 4), dtype=np.uint8)
-        rgba[:, :, 0] = scaled
-        rgba[:, :, 1] = scaled
-        rgba[:, :, 2] = scaled
+        rgba[:, :, 0] = gray8
+        rgba[:, :, 1] = gray8
+        rgba[:, :, 2] = gray8
+        rgba[:, :, 3] = alpha
+        return rgba, source_mode, sixteen_bit_info
+
+    if source_mode == "RGBA":
+        image.load()
+        rgba = np.asarray(image, dtype=np.uint8)
+        return np.ascontiguousarray(rgba), source_mode, None
+
+    if source_mode == "RGB" and "transparency" not in image.info:
+        image.load()
+        rgb = np.asarray(image, dtype=np.uint8)
+        rgba = np.empty((height, width, 4), dtype=np.uint8)
+        rgba[:, :, :3] = rgb
         rgba[:, :, 3] = 255
-        return rgba, NormalizationInfo(
-            original_mode=mode,
-            original_width=width,
-            original_height=height,
-            effective_bit_depth=8 if lossless else 16,
-            conversion_policy=policy,
-            alpha_policy="opaque (255) added for missing alpha channel",
-            lossless_vs_source=lossless,
-            warnings=tuple(warnings),
-        )
+        return rgba, source_mode, None
 
-    has_palette_transparency = mode in {"P", "PA"} and (
-        "transparency" in image.info or mode == "PA"
-    )
-    if mode == "RGBA":
-        rgba_img = image
-        alpha_policy = "preserved original RGBA alpha channel"
-        policy = "native 8-bit RGBA"
-        lossless = True
-    elif mode in {"LA", "RGBa"}:
-        rgba_img = image.convert("RGBA")
-        alpha_policy = f"preserved alpha channel from {mode}"
-        policy = f"converted {mode} to 8-bit RGBA"
-        lossless = mode == "LA"
-    elif mode in {"P", "PA"}:
-        rgba_img = image.convert("RGBA")
-        alpha_policy = (
-            "preserved palette transparency into RGBA alpha"
-            if has_palette_transparency
-            else "opaque (255) for palette without transparency"
-        )
-        policy = f"expanded palette mode {mode} to 8-bit RGBA"
-        lossless = True
-    elif mode in {"RGB", "L", "1"}:
-        rgba_img = image.convert("RGBA")
-        alpha_policy = "opaque (255) added for missing alpha channel"
-        policy = f"converted {mode} to 8-bit RGBA"
-        lossless = True
-    else:
-        rgba_img = image.convert("RGBA")
-        alpha_policy = "opaque (255) added after colour-space conversion"
-        policy = f"colour-space conversion from {mode} to 8-bit RGBA"
-        lossless = False
-        warnings.append(f"Colour-space conversion from {mode} to RGBA is lossy.")
-
-    rgba = np.asarray(rgba_img, dtype=np.uint8)
-    return rgba, NormalizationInfo(
-        original_mode=mode,
-        original_width=width,
-        original_height=height,
-        effective_bit_depth=1 if mode == "1" else 8,
-        conversion_policy=policy,
-        alpha_policy=alpha_policy,
-        lossless_vs_source=lossless,
-        warnings=tuple(warnings),
-    )
-
-
-def _encode_and_write_png(
-    img: Image.Image,
-    dest: Path,
-    *,
-    preview_dest: Path | None = None,
-    preview_size: tuple[int, int] | None = None,
-) -> list[tuple[Path, int, str]]:
-    """Encode ``img`` to PNG bytes once, write to disk, and return hash/size metadata."""
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=_PNG_COMPRESS_LEVEL)
-    data = buf.getvalue()
-    dest.write_bytes(data)
-    written: list[tuple[Path, int, str]] = [
-        (dest, len(data), hashlib.sha256(data).hexdigest())
-    ]
-
-    if preview_dest is not None and preview_size is not None:
-        pbuf = io.BytesIO()
-        prev = img.resize(preview_size, resample=Image.Resampling.NEAREST)
-        prev.save(pbuf, format="PNG", compress_level=_PNG_COMPRESS_LEVEL)
-        pdata = pbuf.getvalue()
-        preview_dest.write_bytes(pdata)
-        written.append((preview_dest, len(pdata), hashlib.sha256(pdata).hexdigest()))
-
-    return written
-
-
-def _encode_bit_plane_job(
-    packed_bytes: bytes,
-    width: int,
-    height: int,
-    dest: Path,
-    preview_dest: Path | None,
-    preview_size: tuple[int, int] | None,
-) -> list[tuple[Path, int, str]]:
-    img = Image.frombytes("1", (width, height), packed_bytes)
-    return _encode_and_write_png(
-        img, dest, preview_dest=preview_dest, preview_size=preview_size
-    )
-
-
-def _encode_remap_job(
-    channels_rgb: tuple[np.ndarray, np.ndarray, np.ndarray],
-    width: int,
-    height: int,
-    remap_seed: int,
-    dest: Path,
-    preview_dest: Path | None,
-    preview_size: tuple[int, int] | None,
-) -> list[tuple[Path, int, str]]:
-    """Build one deterministic full-RGB remap in-worker and write PNG(s)."""
-    rng = np.random.default_rng(remap_seed)
-    luts = [rng.permutation(256).astype(np.uint8) for _ in range(3)]
-    ch_order = rng.permutation(3)
-
-    remap_arr = np.empty((height, width, 3), dtype=np.uint8)
-    for src_ch in range(3):
-        remap_arr[:, :, int(ch_order[src_ch])] = luts[src_ch][channels_rgb[src_ch]]
-
-    img = Image.fromarray(remap_arr, mode="RGB")
-    del remap_arr
-    return _encode_and_write_png(
-        img, dest, preview_dest=preview_dest, preview_size=preview_size
-    )
-
-
-def _get_thread_dir_lock(resolved_dir: str) -> threading.Lock:
-    with _DIR_LOCKS_GUARD:
-        lock = _DIR_LOCKS.get(resolved_dir)
-        if lock is None:
-            lock = threading.Lock()
-            _DIR_LOCKS[resolved_dir] = lock
-        return lock
-
-
-@contextmanager
-def _output_dir_lock(output_dir: Path) -> Iterator[None]:
-    """Serialize concurrent bitplanes transactions targeting the same ``output_dir``."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    resolved = str(output_dir.resolve())
-    thread_lock = _get_thread_dir_lock(resolved)
-    lock_path = output_dir / _LOCK_FILENAME
-
-    with thread_lock, lock_path.open("a+b") as lock_file:
-        if os.name == "nt":
-            import msvcrt
-
-            lock_file.seek(0)
-            if lock_path.stat().st_size == 0:
-                lock_file.write(b"\x00")
-                lock_file.flush()
-                lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-
-def _recover_incomplete_transactions(output_dir: Path) -> None:
-    """Recover cleanly from any interrupted staging or publication transaction."""
-    out_root = output_dir / "bitplanes"
-    backup_dir = output_dir / _BACKUP_DIRNAME
-
-    # 1. Remove any abandoned staging directories (previous generation untouched).
-    if output_dir.exists():
-        for entry in output_dir.iterdir():
-            if entry.is_dir() and entry.name.startswith(_STAGE_PREFIX):
-                shutil.rmtree(entry, ignore_errors=True)
-
-    # 2. If backup exists and final output is missing, restore previous generation.
-    if backup_dir.exists():
-        if not out_root.exists():
-            os.replace(backup_dir, out_root)
-        else:
-            shutil.rmtree(backup_dir, ignore_errors=True)
-
-
-def _validate_png_file(path: Path, expected_size: tuple[int, int] | None = None) -> None:
-    """Open and verify a staged PNG file before publication."""
-    if not path.is_file() or path.stat().st_size <= 0:
-        raise ValueError(f"Missing or empty staged PNG: {path}")
-    with Image.open(path) as im:
-        if im.format != "PNG":
-            raise ValueError(f"Staged file is not a PNG: {path}")
-        if expected_size is not None and im.size != expected_size:
-            raise ValueError(
-                f"Staged PNG {path} has size {im.size}, expected {expected_size}"
-            )
-        im.verify()
-
-
-def _validate_staged_outputs(
-    stage_dir: Path,
-    *,
-    width: int,
-    height: int,
-    preview_size: tuple[int, int] | None,
-    include_extras: bool,
-) -> None:
-    """Validate all mandatory and supplementary outputs in ``stage_dir``."""
-    expected_names = [
-        f"{ch}_bit_{bit}.png" for ch in CHANNELS for bit in range(8)
-    ] + ["rgb_lsb.png"] + [f"remap_{idx}.png" for idx in range(REMAP_COUNT)]
-
-    for name in expected_names:
-        _validate_png_file(stage_dir / name, expected_size=(width, height))
-        if preview_size is not None:
-            _validate_png_file(
-                stage_dir / "previews" / name,
-                expected_size=preview_size,
-            )
-
-    if include_extras:
-        _validate_png_file(stage_dir / "contact_sheet.png")
-        manifest_path = stage_dir / "manifest.json"
-        if not manifest_path.is_file():
-            raise ValueError(f"Missing staged manifest: {manifest_path}")
-        json.loads(manifest_path.read_text(encoding="utf-8"))
-
-
-def _publish_staged_directory(
-    stage_dir: Path, out_root: Path, backup_dir: Path
-) -> None:
-    """Atomically swap ``stage_dir`` into ``out_root`` with backup/rollback."""
-    had_existing = out_root.exists()
-    if had_existing:
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        os.replace(out_root, backup_dir)
-
+    image.load()
+    converted = image.convert("RGBA")
     try:
-        os.replace(stage_dir, out_root)
-    except BaseException:
-        if had_existing and backup_dir.exists() and not out_root.exists():
-            with suppress(OSError):
-                os.replace(backup_dir, out_root)
-        raise
-
-    if had_existing and backup_dir.exists():
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        rgba = np.asarray(converted, dtype=np.uint8)
+        return np.ascontiguousarray(rgba), source_mode, None
+    finally:
+        converted.close()
 
 
-def _preview_dimensions(width: int, height: int) -> tuple[int, int]:
-    scale = PREVIEW_MAX_SIDE / max(width, height)
+def _build_remap_tables(seed: int, index: int) -> RemapTables:
+    """Create deterministic bijective 24-bit RGB remap lookup tables."""
+    rng = np.random.default_rng(seed)
+    luts = (
+        rng.permutation(256).astype(np.uint8),
+        rng.permutation(256).astype(np.uint8),
+        rng.permutation(256).astype(np.uint8),
+    )
+    return RemapTables(
+        luts=luts,
+        mix01=rng.integers(0, 256, size=256, dtype=np.uint8),
+        mix02=rng.integers(0, 256, size=256, dtype=np.uint8),
+        mix12=rng.integers(0, 256, size=256, dtype=np.uint8),
+        channel_perm=_REMAP_PERMS[index % len(_REMAP_PERMS)],
+    )
+
+
+def _apply_remap_slice(rgb_slice: np.ndarray, tables: RemapTables) -> np.ndarray:
+    """Apply bijective 3-channel permutation with cross-channel diffusion."""
+    p0, p1, p2 = tables.channel_perm
+    l0, l1, l2 = tables.luts
+    o0 = l0[rgb_slice[:, :, p0]]
+    o1 = l1[rgb_slice[:, :, p1] ^ tables.mix01[o0]]
+    o2 = l2[rgb_slice[:, :, p2] ^ tables.mix02[o0] ^ tables.mix12[o1]]
+
+    out = np.empty((rgb_slice.shape[0], rgb_slice.shape[1], 3), dtype=np.uint8)
+    out[:, :, 0] = o0
+    out[:, :, 1] = o1
+    out[:, :, 2] = o2
+    return out
+
+
+def _compute_preview_size(
+    width: int,
+    height: int,
+    *,
+    max_side: int = PREVIEW_MAX_SIDE,
+) -> tuple[int, int]:
+    """Compute aspect-preserving downscaled preview dimensions."""
+    longest = max(width, height)
+    if longest <= max_side:
+        return width, height
+    scale = max_side / longest
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def verify_reconstruction_from_files(
+def _subsample_rgba(
     rgba: np.ndarray,
-    plane_paths: dict[tuple[str, int], Path],
-    norm_info: NormalizationInfo,
+    *,
+    max_side: int = PREVIEW_MAX_SIDE,
+) -> tuple[np.ndarray, tuple[int, int]]:
+    """Sample a small nearest-neighbor RGBA view directly without full-width copies."""
+    height, width, _ = rgba.shape
+    pw, ph = _compute_preview_size(width, height, max_side=max_side)
+    ys = np.linspace(0, height - 1, ph, dtype=np.intp)
+    xs = np.linspace(0, width - 1, pw, dtype=np.intp)
+    return np.ascontiguousarray(rgba[ys[:, None], xs]), (pw, ph)
+
+
+def _prepend_filter_zero(rows_2d: np.ndarray) -> bytes:
+    """Prefix every scanline row with PNG filter type 0 (None)."""
+    height, row_bytes = rows_2d.shape
+    filtered = np.empty((height, row_bytes + 1), dtype=np.uint8)
+    filtered[:, 0] = 0
+    filtered[:, 1:] = rows_2d
+    return filtered.tobytes()
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    """Serialize one PNG chunk with CRC-32."""
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _write_streaming_png(
+    out_path: Path,
+    width: int,
+    height: int,
+    *,
+    color_type: int,
+    bit_depth: int,
+    strip_bytes_iter: Iterator[bytes],
+    compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Write a standard PNG to disk in bounded strips without full-frame copies."""
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
+    compressor = zlib.compressobj(level=compress_level)
+    buffer = bytearray()
+
+    with out_path.open("wb") as fh:
+        fh.write(_PNG_SIGNATURE)
+        fh.write(_png_chunk(b"IHDR", ihdr))
+        for raw_strip in strip_bytes_iter:
+            if stop_event is not None and stop_event.is_set():
+                raise _AbortedWriteError
+            compressed = compressor.compress(raw_strip)
+            if compressed:
+                buffer.extend(compressed)
+                while len(buffer) >= _IDAT_CHUNK_LIMIT:
+                    fh.write(_png_chunk(b"IDAT", bytes(buffer[:_IDAT_CHUNK_LIMIT])))
+                    del buffer[:_IDAT_CHUNK_LIMIT]
+        tail = compressor.flush()
+        if tail:
+            buffer.extend(tail)
+        if buffer:
+            fh.write(_png_chunk(b"IDAT", bytes(buffer)))
+        fh.write(_png_chunk(b"IEND", b""))
+
+    return out_path.stat().st_size
+
+
+def _stream_bitplane_png(
+    channel: np.ndarray,
+    bit: int,
+    out_path: Path,
+    *,
+    compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
+) -> tuple[int, float]:
+    """Stream one 1-bit monochrome PNG bit plane and compute its white ratio."""
+    height, width = channel.shape
+    mask = np.uint8(1 << bit)
+    ones_count = 0
+
+    def strips() -> Iterator[bytes]:
+        nonlocal ones_count
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            bits = (channel[y0:y1] & mask) != 0
+            ones_count += int(np.count_nonzero(bits))
+            yield _prepend_filter_zero(np.packbits(bits, axis=1))
+
+    try:
+        num_bytes = _write_streaming_png(
+            out_path,
+            width,
+            height,
+            color_type=0,
+            bit_depth=1,
+            strip_bytes_iter=strips(),
+            compress_level=compress_level,
+            stop_event=stop_event,
+        )
+    except _AbortedWriteError:
+        return 0, 0.0
+    ratio = ones_count / (width * height)
+    return num_bytes, round(ratio, 6)
+
+
+def _stream_rgb_lsb_png(
+    rgba: np.ndarray,
+    out_path: Path,
+    *,
+    compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Stream the combined RGB LSB (bit 0 of R, G, B scaled to 0/255) as RGB PNG."""
+    height, width, _ = rgba.shape
+
+    def strips() -> Iterator[bytes]:
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            strip_h = y1 - y0
+            rgb = ((rgba[y0:y1, :, :3] & 1) * np.uint8(255)).reshape(
+                strip_h, width * 3
+            )
+            yield _prepend_filter_zero(rgb)
+
+    try:
+        return _write_streaming_png(
+            out_path,
+            width,
+            height,
+            color_type=2,
+            bit_depth=8,
+            strip_bytes_iter=strips(),
+            compress_level=compress_level,
+            stop_event=stop_event,
+        )
+    except _AbortedWriteError:
+        return 0
+
+
+def _stream_remap_png(
+    rgba: np.ndarray,
+    tables: RemapTables,
+    out_path: Path,
+    *,
+    compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Stream a bijective 24-bit seeded colour remap as an RGB PNG."""
+    height, width, _ = rgba.shape
+
+    def strips() -> Iterator[bytes]:
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            strip_h = y1 - y0
+            remapped = _apply_remap_slice(rgba[y0:y1], tables)
+            yield _prepend_filter_zero(remapped.reshape(strip_h, width * 3))
+
+    try:
+        return _write_streaming_png(
+            out_path,
+            width,
+            height,
+            color_type=2,
+            bit_depth=8,
+            strip_bytes_iter=strips(),
+            compress_level=compress_level,
+            stop_event=stop_event,
+        )
+    except _AbortedWriteError:
+        return 0
+
+
+def _build_in_memory_views(
+    rgba: np.ndarray,
+    *,
+    seeds: tuple[int, ...] = REMAP_SEEDS,
+) -> tuple[dict[str, Image.Image], Image.Image, dict[str, Image.Image]]:
+    """Build all 37 PIL Images in memory from a normalized RGBA array."""
+    height, width, _ = rgba.shape
+    row_bytes = (width + 7) // 8
+    planes: dict[str, Image.Image] = {}
+
+    for ch_idx, ch_name in enumerate(CHANNELS):
+        channel = rgba[:, :, ch_idx]
+        for bit in range(NUM_BITS):
+            mask = np.uint8(1 << bit)
+            packed = np.empty((height, row_bytes), dtype=np.uint8)
+            for y0 in range(0, height, _STRIP_ROWS):
+                y1 = min(y0 + _STRIP_ROWS, height)
+                packed[y0:y1] = np.packbits((channel[y0:y1] & mask) != 0, axis=1)
+            planes[f"{ch_name}_bit_{bit}"] = Image.frombytes(
+                "1", (width, height), packed.tobytes()
+            )
+
+    rgb_lsb_arr = np.empty((height, width, 3), dtype=np.uint8)
+    for y0 in range(0, height, _STRIP_ROWS):
+        y1 = min(y0 + _STRIP_ROWS, height)
+        rgb_lsb_arr[y0:y1] = (rgba[y0:y1, :, :3] & 1) * np.uint8(255)
+    rgb_lsb = Image.fromarray(rgb_lsb_arr, mode="RGB")
+
+    remaps: dict[str, Image.Image] = {}
+    for idx, seed in enumerate(seeds):
+        tables = _build_remap_tables(seed, idx)
+        remap_arr = np.empty((height, width, 3), dtype=np.uint8)
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            remap_arr[y0:y1] = _apply_remap_slice(rgba[y0:y1], tables)
+        remaps[f"remap_{idx}"] = Image.fromarray(remap_arr, mode="RGB")
+
+    return planes, rgb_lsb, remaps
+
+
+def decompose(
+    image: Image.Image,
+    *,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+    preview_threshold: int = PREVIEW_DIMENSION_THRESHOLD,
+    preview_max_side: int = PREVIEW_MAX_SIDE,
+    seeds: tuple[int, ...] = REMAP_SEEDS,
+) -> BitPlaneDecomposition:
+    """Split *image* into 32 channel bit planes, RGB LSB view, and 4 colour remaps.
+
+    When ``max(width, height) > preview_threshold``, downscaled preview images
+    (up to *preview_max_side* px) are also attached in ``result.previews``.
+    """
+    rgba, source_mode, sixteen_bit_info = normalize_to_rgba(
+        image, max_pixels=max_pixels
+    )
+    height, width, _ = rgba.shape
+    planes, rgb_lsb, remaps = _build_in_memory_views(rgba, seeds=seeds)
+
+    previews: dict[str, Image.Image] = {}
+    if max(width, height) > preview_threshold:
+        sub_rgba, _ = _subsample_rgba(rgba, max_side=preview_max_side)
+        p_planes, p_lsb, p_remaps = _build_in_memory_views(sub_rgba, seeds=seeds)
+        previews.update(p_planes)
+        previews["rgb_lsb"] = p_lsb
+        previews.update(p_remaps)
+
+    return BitPlaneDecomposition(
+        width=width,
+        height=height,
+        source_mode=source_mode,
+        planes=planes,
+        rgb_lsb=rgb_lsb,
+        remaps=remaps,
+        previews=previews,
+        sixteen_bit_info=sixteen_bit_info,
+    )
+
+
+def _write_view_set(
+    rgba: np.ndarray,
+    target_dir: Path,
+    rel_prefix: str,
+    *,
+    seeds: tuple[int, ...] = REMAP_SEEDS,
+    max_workers: int = 4,
+    compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+) -> tuple[dict[str, str], dict[str, float], int]:
+    """Encode all 37 PNGs into *target_dir* with bounded in-flight tasks."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    rel_paths: dict[str, str] = {}
+    ones_ratio: dict[str, float] = {}
+    total_bytes = 0
+    max_outstanding = max(1, max_workers)
+
+    stop_event = threading.Event()
+    tasks: list[tuple[str, str, Callable[[], Any]]] = []
+    for ch_idx, ch_name in enumerate(CHANNELS):
+        channel = rgba[:, :, ch_idx]
+        for bit in range(NUM_BITS):
+            key = f"{ch_name}_bit_{bit}"
+            filename = f"{key}.png"
+            rel_paths[key] = f"{rel_prefix}/{filename}"
+            out_path = target_dir / filename
+            tasks.append(
+                (
+                    "plane",
+                    key,
+                    lambda c=channel, b=bit, p=out_path: _stream_bitplane_png(
+                        c, b, p, compress_level=compress_level, stop_event=stop_event
+                    ),
+                )
+            )
+
+    rel_paths["rgb_lsb"] = f"{rel_prefix}/rgb_lsb.png"
+    tasks.append(
+        (
+            "view",
+            "rgb_lsb",
+            lambda p=target_dir / "rgb_lsb.png": _stream_rgb_lsb_png(
+                rgba, p, compress_level=compress_level, stop_event=stop_event
+            ),
+        )
+    )
+
+    for idx, seed in enumerate(seeds):
+        key = f"remap_{idx}"
+        filename = f"{key}.png"
+        rel_paths[key] = f"{rel_prefix}/{filename}"
+        tables = _build_remap_tables(seed, idx)
+        tasks.append(
+            (
+                "view",
+                key,
+                lambda t=tables, p=target_dir / filename: _stream_remap_png(
+                    rgba, t, p, compress_level=compress_level, stop_event=stop_event
+                ),
+            )
+        )
+
+    pending: dict[Future[Any], tuple[str, str]] = {}
+
+    def _drain(done_futures: set[Future[Any]]) -> None:
+        nonlocal total_bytes
+        for fut in done_futures:
+            kind, key = pending.pop(fut)
+            res = fut.result()
+            if kind == "plane":
+                nbytes, ratio = res
+                total_bytes += nbytes
+                ones_ratio[key] = ratio
+            else:
+                total_bytes += int(res)
+
+    executor = ThreadPoolExecutor(max_workers=max_outstanding)
+    try:
+        for kind, key, fn in tasks:
+            while len(pending) >= max_outstanding:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                _drain(done)
+            fut = executor.submit(fn)
+            pending[fut] = (kind, key)
+
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            _drain(done)
+    except BaseException:
+        stop_event.set()
+        for fut in pending:
+            fut.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+    ordered_ratios = {
+        f"{ch}_bit_{bit}": ones_ratio[f"{ch}_bit_{bit}"]
+        for ch in CHANNELS
+        for bit in range(NUM_BITS)
+    }
+    return rel_paths, ordered_ratios, total_bytes
+
+
+def _compute_entropy_and_channel_summaries(
+    ones_ratio: dict[str, float],
+) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+    """Compute per-plane binary Shannon entropy and channel summaries from bit densities."""
+    plane_entropy: dict[str, float] = {}
+    channel_summaries: dict[str, dict[str, float]] = {}
+
+    for ch in CHANNELS:
+        entropies: list[float] = []
+        for bit in range(NUM_BITS):
+            key = f"{ch}_bit_{bit}"
+            p1 = min(1.0, max(0.0, ones_ratio[key]))
+            p0 = 1.0 - p1
+            if p0 <= 0.0 or p1 <= 0.0:
+                h_bits = 0.0
+            else:
+                h_bits = -(p0 * math.log2(p0) + p1 * math.log2(p1))
+            rounded = round(h_bits, 6)
+            plane_entropy[key] = rounded
+            entropies.append(rounded)
+
+        channel_summaries[ch] = {
+            "lsb_one_ratio": ones_ratio[f"{ch}_bit_0"],
+            "msb_one_ratio": ones_ratio[f"{ch}_bit_7"],
+            "lsb_one_pct": round(ones_ratio[f"{ch}_bit_0"] * 100.0, 4),
+            "msb_one_pct": round(ones_ratio[f"{ch}_bit_7"] * 100.0, 4),
+            "mean_plane_entropy_bits": round(sum(entropies) / len(entropies), 6),
+            "min_plane_entropy_bits": min(entropies),
+            "max_plane_entropy_bits": max(entropies),
+        }
+
+    return plane_entropy, channel_summaries
+
+
+def _build_bounded_contact_sheet(
+    rgba: np.ndarray,
+    dest_path: Path,
+    *,
+    seeds: tuple[int, ...] = REMAP_SEEDS,
+) -> int:
+    """Build a 5x8 contact sheet using only bounded <=112px thumbnails (zero full-res copies)."""
+    thumb_rgba, _ = _subsample_rgba(rgba, max_side=_THUMB_MAX_SIDE)
+    planes, rgb_lsb, remaps = _build_in_memory_views(thumb_rgba, seeds=seeds)
+
+    thumbs: dict[str, Image.Image] = {}
+    for ch in CHANNELS:
+        for bit in range(NUM_BITS):
+            key = f"{ch}_bit_{bit}"
+            thumbs[f"{ch.upper()}{bit}"] = ImageOps.contain(
+                planes[key].convert("RGB"),
+                (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
+                method=Image.Resampling.NEAREST,
+            )
+    thumbs["RGB_LSB"] = ImageOps.contain(
+        rgb_lsb, (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE), method=Image.Resampling.NEAREST
+    )
+    for idx in range(len(seeds)):
+        thumbs[f"REMAP_{idx}"] = ImageOps.contain(
+            remaps[f"remap_{idx}"],
+            (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
+            method=Image.Resampling.NEAREST,
+        )
+
+    cell_w, cell_h = _THUMB_MAX_SIDE, _THUMB_MAX_SIDE
+    label_h = 20
+    pad = 8
+    cols = 8
+    rows = 5
+    sheet_w = cols * cell_w + (cols + 1) * pad
+    sheet_h = rows * (cell_h + label_h) + (rows + 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 22, 28))
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+
+    ordered_keys = (
+        [f"{ch.upper()}{bit}" for ch in CHANNELS for bit in range(NUM_BITS)]
+        + ["RGB_LSB"]
+        + [f"REMAP_{idx}" for idx in range(len(seeds))]
+    )
+    for idx, label in enumerate(ordered_keys):
+        row = idx // cols
+        col = idx % cols
+        x0 = pad + col * (cell_w + pad)
+        y0 = pad + row * (cell_h + label_h + pad)
+        draw.text((x0 + 2, y0 + 2), label, fill=(220, 228, 238), font=font)
+        thumb = thumbs[label]
+        paste_x = x0 + (cell_w - thumb.width) // 2
+        paste_y = y0 + label_h + (cell_h - thumb.height) // 2
+        sheet.paste(thumb, (paste_x, paste_y))
+
+    sheet.save(dest_path, format="PNG", compress_level=_DEFAULT_COMPRESS_LEVEL)
+    return dest_path.stat().st_size
+
+
+def _verify_reconstruction_from_staged(
+    rgba: np.ndarray,
+    staged_bp_dir: Path,
 ) -> dict[str, Any]:
-    """Independently reconstruct normalized RGBA values from saved bit-plane PNGs."""
+    """Deep-scan-only verification reconstructing 8-bit RGBA from saved bit-plane PNGs."""
     height, width, _ = rgba.shape
     total_pixels = width * height
     total_values = total_pixels * 4
@@ -443,17 +716,32 @@ def verify_reconstruction_from_files(
     per_channel: dict[str, dict[str, Any]] = {}
 
     for ch_idx, ch_name in enumerate(CHANNELS):
-        reconstructed = np.zeros((height, width), dtype=np.uint8)
-        for bit in range(8):
-            with Image.open(plane_paths[(ch_name, bit)]) as plane_img:
-                bit_arr = np.asarray(plane_img, dtype=np.uint8)
-                reconstructed |= (bit_arr & 1) << bit
+        # Load the 8 bit-plane arrays one channel at a time and compare in strips
+        # to avoid allocating a second full (H, W, 4) array.
+        plane_imgs = [
+            Image.open(staged_bp_dir / f"{ch_name}_bit_{bit}.png")
+            for bit in range(NUM_BITS)
+        ]
+        try:
+            plane_arrs = [np.asarray(im, dtype=np.uint8) for im in plane_imgs]
+        finally:
+            for im in plane_imgs:
+                im.close()
 
-        diff = np.abs(
-            reconstructed.astype(np.int16) - rgba[:, :, ch_idx].astype(np.int16)
-        )
-        ch_mismatches = int(np.count_nonzero(diff))
-        ch_max_diff = int(diff.max()) if total_pixels > 0 else 0
+        ch_mismatches = 0
+        ch_max_diff = 0
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            reconstructed = np.zeros((y1 - y0, width), dtype=np.uint8)
+            for bit in range(NUM_BITS):
+                reconstructed |= (plane_arrs[bit][y0:y1] & 1) << bit
+            diff = np.abs(
+                reconstructed.astype(np.int16) - rgba[y0:y1, :, ch_idx].astype(np.int16)
+            )
+            ch_mismatches += int(np.count_nonzero(diff))
+            if total_pixels > 0:
+                ch_max_diff = max(ch_max_diff, int(diff.max()))
+
         mismatch_count += ch_mismatches
         max_abs_diff = max(max_abs_diff, ch_max_diff)
         per_channel[ch_name] = {
@@ -462,522 +750,424 @@ def verify_reconstruction_from_files(
             "exact": ch_mismatches == 0,
         }
 
-    mismatch_pct = (mismatch_count / total_values) * 100.0 if total_values else 0.0
     return {
         "target_representation": "normalized_8bit_rgba",
         "total_pixels_compared": total_pixels,
         "total_channel_values_compared": total_values,
         "mismatch_count": mismatch_count,
-        "mismatch_percentage": round(mismatch_pct, 6),
         "max_abs_diff": max_abs_diff,
         "exact_vs_normalized": mismatch_count == 0,
-        "lossless_vs_source": (mismatch_count == 0) and norm_info.lossless_vs_source,
         "per_channel": per_channel,
     }
 
 
-def _make_thumb_from_array(arr: np.ndarray, mode: str) -> Image.Image:
-    """Create a small thumbnail directly in memory using strided subsampling."""
-    h, w = arr.shape[:2]
-    step = max(1, max(h, w) // _THUMB_MAX_SIDE)
-    sampled = arr[::step, ::step]
-    img = Image.fromarray(sampled, mode=mode)
-    return ImageOps.contain(
-        img.convert("RGB"),
-        (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-        method=Image.Resampling.NEAREST,
-    )
+def _format_bytes(num_bytes: int) -> str:
+    """Format byte count into human-readable units."""
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"
 
 
-def _build_contact_sheet_from_thumbs(
-    thumbs: dict[str, Image.Image],
-    dest_path: Path,
-) -> tuple[int, str]:
-    """Assemble the labeled 5x8 contact sheet from in-memory thumbnails."""
-    cell_w, cell_h = _THUMB_MAX_SIDE, _THUMB_MAX_SIDE
-    label_h = 20
-    pad = 8
-    cols = 8
-    rows = 5
-
-    sheet_w = pad + cols * (cell_w + pad)
-    sheet_h = pad + rows * (cell_h + label_h + pad)
-    sheet = Image.new("RGB", (sheet_w, sheet_h), (24, 22, 20))
-    draw = ImageDraw.Draw(sheet)
-    font = ImageFont.load_default()
-
-    def _paste_cell(col: int, row: int, thumb: Image.Image, title: str) -> None:
-        x = pad + col * (cell_w + pad)
-        y = pad + row * (cell_h + label_h + pad)
-        offset_x = x + (cell_w - thumb.width) // 2
-        offset_y = y + (cell_h - thumb.height) // 2
-        draw.rectangle(
-            [x - 1, y - 1, x + cell_w, y + cell_h], outline=(70, 65, 60)
-        )
-        sheet.paste(thumb, (offset_x, offset_y))
-        draw.text((x + 2, y + cell_h + 3), title, fill=(235, 228, 220), font=font)
-
-    for ch_idx, ch_name in enumerate(CHANNELS):
-        for bit in range(8):
-            key = f"{ch_name}{bit}"
-            _paste_cell(bit, ch_idx, thumbs[key], f"{ch_name.upper()}{bit}")
-
-    _paste_cell(0, 4, thumbs["ORIG"], "ORIG")
-    _paste_cell(1, 4, thumbs["RGB_LSB"], "RGB_LSB")
-    for idx in range(REMAP_COUNT):
-        _paste_cell(2 + idx, 4, thumbs[f"REMAP_{idx}"], f"REMAP_{idx}")
-
-    buf = io.BytesIO()
-    sheet.save(buf, format="PNG", compress_level=_PNG_COMPRESS_LEVEL)
-    data = buf.getvalue()
-    dest_path.write_bytes(data)
-    return len(data), hashlib.sha256(data).hexdigest()
-
-
-def decompose(
-    image: Image.Image,
-    output_dir: Path,
-    *,
-    filename: str = "image",
-    seed: int = DEFAULT_SEED,
-    max_pixels: int = MAX_IMAGE_PIXELS,
-    max_outstanding_jobs: int | None = None,
-    include_extras: bool = True,
-    verify_from_disk: bool = False,
-) -> dict[str, Any]:
-    """Decompose ``image`` into 37 mandatory PNGs (plus optional manifest/contact sheet)."""
-    started = time.monotonic()
-    rgba, norm_info = normalize_to_rgba(image, max_pixels=max_pixels)
-    height, width, _ = rgba.shape
-    total_pixels = width * height
-
-    out_root = output_dir / "bitplanes"
-    backup_dir = output_dir / _BACKUP_DIRNAME
-    needs_preview = max(width, height) > PREVIEW_THRESHOLD_SIDE
-    preview_size = _preview_dimensions(width, height) if needs_preview else None
-
-    with _output_dir_lock(output_dir):
-        _recover_incomplete_transactions(output_dir)
-        stage_dir = output_dir / f"{_STAGE_PREFIX}{os.getpid()}.{uuid4().hex[:8]}"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            if needs_preview:
-                (stage_dir / "previews").mkdir(parents=True, exist_ok=True)
-
-            plane_buf = np.empty((height, width), dtype=np.uint8)
-            plane_paths: dict[tuple[str, int], Path] = {}
-            plane_stats: dict[str, dict[str, Any]] = {}
-            channel_summaries: dict[str, dict[str, Any]] = {}
-            mandatory_files: list[str] = []
-            preview_map: dict[str, str] = {}
-            thumbs: dict[str, Image.Image] = {}
-            step = max(1, max(height, width) // _THUMB_MAX_SIDE)
-
-            if include_extras:
-                thumbs["ORIG"] = _make_thumb_from_array(rgba, "RGBA")
-
-            max_workers = min(6, os.cpu_count() or 4)
-            outstanding_limit = (
-                max(1, min(max_workers, 6))
-                if max_outstanding_jobs is None
-                else max_outstanding_jobs
-            )
-            if isinstance(outstanding_limit, bool) or outstanding_limit <= 0:
-                raise ValueError("max_outstanding_jobs must be a positive integer")
-
-            file_meta_map: dict[str, tuple[int, str]] = {}
-            pending: set[Future[list[tuple[Path, int, str]]]] = set()
-            reconstructed_mismatch = 0
-            reconstructed_max_diff = 0
-            reconstructed_per_channel: dict[str, dict[str, Any]] = {}
-
-            def _drain_one() -> None:
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    pending.remove(fut)
-                    for written_path, size_bytes, sha256_hex in fut.result():
-                        rel_key = f"bitplanes/{written_path.relative_to(stage_dir).as_posix()}"
-                        file_meta_map[rel_key] = (size_bytes, sha256_hex)
-
-            def _submit_bounded(
-                fn: Callable[..., Any], *args: Any, **kwargs: Any
-            ) -> None:
-                while len(pending) >= outstanding_limit:
-                    _drain_one()
-                pending.add(pool.submit(fn, *args, **kwargs))
-
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                try:
-                    # 1. 32 binary bit-plane PNGs (4 channels x bits 0..7)
-                    contiguous_channels: list[np.ndarray] = []
-                    for ch_idx, ch_name in enumerate(CHANNELS):
-                        channel = np.ascontiguousarray(rgba[:, :, ch_idx])
-                        if ch_idx < 3:
-                            contiguous_channels.append(channel)
-                        reconstructed = np.zeros((height, width), dtype=np.uint8)
-                        entropies: list[float] = []
-
-                        for bit in range(8):
-                            np.bitwise_and(channel, 1 << bit, out=plane_buf)
-                            mask = plane_buf != 0
-                            one_count = int(np.count_nonzero(mask))
-                            zero_count = total_pixels - one_count
-                            entropy = _shannon_entropy_bits(
-                                zero_count, one_count, total_pixels
-                            )
-                            entropies.append(entropy)
-
-                            reconstructed |= mask.view(np.uint8) << bit
-
-                            if include_extras:
-                                sampled_mask = (mask[::step, ::step].astype(np.uint8)) * 255
-                                thumbs[f"{ch_name}{bit}"] = ImageOps.contain(
-                                    Image.fromarray(sampled_mask, mode="L").convert("RGB"),
-                                    (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-                                    method=Image.Resampling.NEAREST,
-                                )
-
-                            packed_bytes = np.packbits(mask, axis=1).tobytes()
-                            name = f"{ch_name}_bit_{bit}.png"
-                            rel = f"bitplanes/{name}"
-                            dest = stage_dir / name
-                            plane_paths[(ch_name, bit)] = dest
-                            mandatory_files.append(rel)
-
-                            prev_dest: Path | None = None
-                            if preview_size is not None:
-                                prev_rel = f"bitplanes/previews/{name}"
-                                prev_dest = stage_dir / "previews" / name
-                                preview_map[rel] = prev_rel
-
-                            _submit_bounded(
-                                _encode_bit_plane_job,
-                                packed_bytes,
-                                width,
-                                height,
-                                dest,
-                                prev_dest,
-                                preview_size,
-                            )
-
-                            plane_stats[f"{ch_name}{bit}"] = {
-                                "channel": ch_name,
-                                "bit": bit,
-                                "zero_count": zero_count,
-                                "one_count": one_count,
-                                "zero_pct": round((zero_count / total_pixels) * 100.0, 4),
-                                "one_pct": round((one_count / total_pixels) * 100.0, 4),
-                                "entropy_bits": round(entropy, 6),
-                            }
-
-                        if np.array_equal(reconstructed, channel):
-                            ch_mismatches = 0
-                            ch_max_diff = 0
-                        else:
-                            diff = np.abs(
-                                reconstructed.astype(np.int16) - channel.astype(np.int16)
-                            )
-                            ch_mismatches = int(np.count_nonzero(diff))
-                            ch_max_diff = int(diff.max()) if total_pixels > 0 else 0
-                        reconstructed_mismatch += ch_mismatches
-                        reconstructed_max_diff = max(
-                            reconstructed_max_diff, ch_max_diff
-                        )
-                        reconstructed_per_channel[ch_name] = {
-                            "mismatch_count": ch_mismatches,
-                            "max_abs_diff": ch_max_diff,
-                            "exact": ch_mismatches == 0,
-                        }
-
-                        channel_summaries[ch_name] = {
-                            "min": int(channel.min()),
-                            "max": int(channel.max()),
-                            "mean": round(float(channel.mean()), 4),
-                            "lsb_one_pct": plane_stats[f"{ch_name}0"]["one_pct"],
-                            "mean_plane_entropy_bits": round(sum(entropies) / 8.0, 6),
-                        }
-
-                    del plane_buf
-
-                    # 2. Combined RGB LSB visualization (alpha excluded)
-                    rgb_lsb_arr = ((rgba[:, :, :3] & 1) * 255).astype(np.uint8)
-                    rgb_lsb_rel = "bitplanes/rgb_lsb.png"
-                    rgb_lsb_path = stage_dir / "rgb_lsb.png"
-                    mandatory_files.append(rgb_lsb_rel)
-                    if include_extras:
-                        thumbs["RGB_LSB"] = _make_thumb_from_array(rgb_lsb_arr, "RGB")
-
-                    prev_lsb_dest: Path | None = None
-                    if preview_size is not None:
-                        prev_lsb_rel = "bitplanes/previews/rgb_lsb.png"
-                        prev_lsb_dest = stage_dir / "previews" / "rgb_lsb.png"
-                        preview_map[rgb_lsb_rel] = prev_lsb_rel
-
-                    _submit_bounded(
-                        _encode_and_write_png,
-                        Image.fromarray(rgb_lsb_arr, mode="RGB"),
-                        rgb_lsb_path,
-                        preview_dest=prev_lsb_dest,
-                        preview_size=preview_size,
-                    )
-                    del rgb_lsb_arr
-
-                    # 3. Four deterministic seeded full-RGB colour remaps
-                    channels_rgb = (
-                        contiguous_channels[0],
-                        contiguous_channels[1],
-                        contiguous_channels[2],
-                    )
-                    remap_seeds: list[int] = []
-                    for idx in range(REMAP_COUNT):
-                        remap_seed = seed + idx
-                        remap_seeds.append(remap_seed)
-
-                        if include_extras:
-                            rng = np.random.default_rng(remap_seed)
-                            luts = [rng.permutation(256).astype(np.uint8) for _ in range(3)]
-                            ch_order = rng.permutation(3)
-                            sampled_remap = np.empty_like(
-                                rgba[::step, ::step, :3], dtype=np.uint8
-                            )
-                            for src_ch in range(3):
-                                sampled_remap[:, :, int(ch_order[src_ch])] = luts[src_ch][
-                                    channels_rgb[src_ch][::step, ::step]
-                                ]
-                            thumbs[f"REMAP_{idx}"] = ImageOps.contain(
-                                Image.fromarray(sampled_remap, mode="RGB"),
-                                (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-                                method=Image.Resampling.NEAREST,
-                            )
-                            del sampled_remap
-
-                        name = f"remap_{idx}.png"
-                        rel = f"bitplanes/{name}"
-                        dest = stage_dir / name
-                        mandatory_files.append(rel)
-                        prev_dest = None
-                        if preview_size is not None:
-                            prev_rel = f"bitplanes/previews/{name}"
-                            prev_dest = stage_dir / "previews" / name
-                            preview_map[rel] = prev_rel
-
-                        _submit_bounded(
-                            _encode_remap_job,
-                            channels_rgb,
-                            width,
-                            height,
-                            remap_seed,
-                            dest,
-                            prev_dest,
-                            preview_size,
-                        )
-
-                    while pending:
-                        _drain_one()
-                except BaseException:
-                    for fut in pending:
-                        fut.cancel()
-                    raise
-
-            # 4. Reconstruction verification
-            if verify_from_disk:
-                reconstruction = verify_reconstruction_from_files(
-                    rgba, plane_paths, norm_info
-                )
-            else:
-                total_values = total_pixels * 4
-                mismatch_pct = (
-                    (reconstructed_mismatch / total_values) * 100.0
-                    if total_values
-                    else 0.0
-                )
-                reconstruction = {
-                    "target_representation": "normalized_8bit_rgba",
-                    "total_pixels_compared": total_pixels,
-                    "total_channel_values_compared": total_values,
-                    "mismatch_count": reconstructed_mismatch,
-                    "mismatch_percentage": round(mismatch_pct, 6),
-                    "max_abs_diff": reconstructed_max_diff,
-                    "exact_vs_normalized": reconstructed_mismatch == 0,
-                    "lossless_vs_source": (reconstructed_mismatch == 0)
-                    and norm_info.lossless_vs_source,
-                    "per_channel": reconstructed_per_channel,
-                }
-
-            all_files = list(mandatory_files) + list(preview_map.values())
-            supplementary_files: list[str] = []
-
-            if include_extras:
-                contact_rel = "bitplanes/contact_sheet.png"
-                c_size, c_sha = _build_contact_sheet_from_thumbs(
-                    thumbs, stage_dir / "contact_sheet.png"
-                )
-                file_meta_map[contact_rel] = (c_size, c_sha)
-                supplementary_files.append(contact_rel)
-                all_files.append(contact_rel)
-
-            duration_ms = int((time.monotonic() - started) * 1000)
-
-            inventory: list[dict[str, Any]] = []
-            for rel in all_files:
-                size_bytes, sha256_hex = file_meta_map[rel]
-                inventory.append(
-                    {
-                        "path": rel,
-                        "size_bytes": size_bytes,
-                        "sha256": sha256_hex,
-                        "is_preview": rel.startswith("bitplanes/previews/"),
-                    }
-                )
-
-            manifest: dict[str, Any] = {
-                "source_filename": Path(filename).name,
-                "original_dimensions": {
-                    "width": norm_info.original_width,
-                    "height": norm_info.original_height,
-                },
-                "original_mode": norm_info.original_mode,
-                "normalized_dimensions": {"width": width, "height": height},
-                "normalized_representation": "RGBA_uint8",
-                "effective_bit_depth": norm_info.effective_bit_depth,
-                "conversion_policy": norm_info.conversion_policy,
-                "alpha_policy": norm_info.alpha_policy,
-                "duration_ms": duration_ms,
-                "mandatory_png_count": len(mandatory_files),
-                "preview_generated": needs_preview,
-                "preview_dimensions": (
-                    {"width": preview_size[0], "height": preview_size[1]}
-                    if preview_size is not None
-                    else None
-                ),
-                "preview_map": preview_map,
-                "random_seed": seed,
-                "palette_configuration": {
-                    "index_mapping": "bijective 24-bit RGB per-channel permutation LUTs + channel-axis permutation",
-                    "remap_seeds": remap_seeds,
-                },
-                "warnings": list(norm_info.warnings),
-                "reconstruction": reconstruction,
-                "channel_summaries": channel_summaries,
-                "plane_statistics": plane_stats,
-                "output_inventory": inventory,
-            }
-
-            if include_extras:
-                manifest_rel = "bitplanes/manifest.json"
-                manifest_path = stage_dir / "manifest.json"
-                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-                supplementary_files.append(manifest_rel)
-                all_files.append(manifest_rel)
-
-            _validate_staged_outputs(
-                stage_dir,
-                width=width,
-                height=height,
-                preview_size=preview_size,
-                include_extras=include_extras,
-            )
-            _publish_staged_directory(stage_dir, out_root, backup_dir)
-        finally:
-            if stage_dir.exists():
-                shutil.rmtree(stage_dir, ignore_errors=True)
-
-    return {
-        "mandatory_files": mandatory_files,
-        "supplementary_files": supplementary_files,
-        "all_files": all_files,
-        "preview_map": preview_map,
-        "manifest": manifest,
-        "reconstruction": reconstruction,
-        "duration_ms": duration_ms,
-    }
-
-
-def format_analysis_report(result_data: dict[str, Any]) -> str:
-    """Build a concise factual summary report from ``decompose()`` output."""
-    manifest = result_data["manifest"]
-    recon = manifest["reconstruction"]
-    dims = manifest["original_dimensions"]
+def _format_output(
+    filename: str,
+    width: int,
+    height: int,
+    source_mode: str,
+    ones_ratio: dict[str, float],
+    channel_summaries: dict[str, dict[str, float]],
+    total_bytes: int,
+    preview_dims: tuple[int, int] | None,
+    sixteen_bit_info: dict[str, Any] | None,
+    reconstruction: dict[str, Any] | None,
+) -> str:
+    """Build a readable summary report for the Bit-Plane UI panel."""
     lines = [
-        f"Input: {manifest['source_filename']} ({dims['width']}x{dims['height']}, mode={manifest['original_mode']})",
-        f"Normalization: {manifest['conversion_policy']} | Alpha: {manifest['alpha_policy']}",
-        f"Outputs: {manifest['mandatory_png_count']} mandatory PNGs"
-        + (
-            f" + {len(manifest['preview_map'])} previews"
-            if manifest["preview_generated"]
-            else ""
-        ),
-        (
-            f"Reconstruction: exact_vs_normalized={recon['exact_vs_normalized']} "
-            + f"(mismatches={recon['mismatch_count']}/{recon['total_channel_values_compared']})"
-        ),
-        "Channel LSB (bit 0) one-% & mean entropy:",
+        f"File: {filename}",
+        f"Dimensions: {width} x {height} ({width * height:,} pixels)",
+        f"Source mode: {source_mode} -> normalized RGBA",
+        "Generated views: 32 bit planes (R/G/B/A bits 0-7), rgb_lsb, remap_0..remap_3 (37 full-res PNGs)",
     ]
-    for ch in CHANNELS:
-        cs = manifest["channel_summaries"][ch]
+    if preview_dims is not None:
         lines.append(
-            f"  {ch.upper()}: bit0_ones={cs['lsb_one_pct']:.2f}%, "
-            f"mean_entropy={cs['mean_plane_entropy_bits']:.4f} bits"
+            f"Downscaled previews: 37 PNGs at {preview_dims[0]} x {preview_dims[1]} "
+            f"(input exceeds {PREVIEW_DIMENSION_THRESHOLD} px; full-resolution downloads preserved)"
         )
-    if manifest["warnings"]:
-        lines.append("Warnings: " + "; ".join(manifest["warnings"]))
-    lines.append(f"Duration: {manifest['duration_ms']} ms")
-    return "\n".join(lines)
+    if sixteen_bit_info is not None:
+        active = sixteen_bit_info["low_byte_active_bits"]
+        low_note = (
+            f"variation in bits {active}" if active else "uniform (no variation)"
+        )
+        lines.append(
+            f"16-bit handling: tRNS transparency compared before >>8 shift "
+            f"(has_trns={sixteen_bit_info['has_trns']}); low byte 0-7: {low_note}"
+        )
+
+    lines.append("")
+    lines.append("Bit-1 density per plane (bit 7 MSB -> bit 0 LSB):")
+    lines.append("  Ch    b7     b6     b5     b4     b3     b2     b1     b0")
+    for ch in CHANNELS:
+        vals = "  ".join(f"{ones_ratio[f'{ch}_bit_{b}']:.2f}" for b in range(7, -1, -1))
+        cs = channel_summaries[ch]
+        lines.append(
+            f"  {ch.upper()}   {vals}  | mean_H={cs['mean_plane_entropy_bits']:.4f}b"
+        )
+
+    if reconstruction is not None:
+        lines.append("")
+        lines.append(
+            f"Deep reconstruction: exact={reconstruction['exact_vs_normalized']} "
+            f"(mismatches={reconstruction['mismatch_count']}/{reconstruction['total_channel_values_compared']}, "
+            f"max_abs_diff={reconstruction['max_abs_diff']})"
+        )
+
+    lines.append("")
+    lines.append(f"Total PNG output size: {_format_bytes(total_bytes)} ({total_bytes:,} bytes)")
+    return "\n".join(lines) + "\n"
+
+
+@contextmanager
+def _serialize_result_dir(result_dir: Path) -> Iterator[None]:
+    """Serialize BitPlanesAnalyzer runs targeting the same result directory."""
+    resolved = result_dir.resolve()
+    with _RESULT_DIR_LOCKS_MUTEX:
+        thread_lock = _RESULT_DIR_LOCKS.get(resolved)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            _RESULT_DIR_LOCKS[resolved] = thread_lock
+
+    lock_dir = result_dir / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    proc_lock = FileLock(str(lock_dir / "bitplanes.lock"))
+
+    with thread_lock:
+        proc_lock.acquire()
+        try:
+            yield
+        finally:
+            proc_lock.release()
+
+
+def _is_stage_active(stage_root: Path) -> bool:
+    """Return True if stage_root is actively owned by a live thread or process."""
+    resolved = stage_root.resolve()
+    with _STAGE_REGISTRY_LOCK:
+        if resolved in _ACTIVE_STAGE_DIRS:
+            return True
+
+    owner_lock_path = stage_root / ".owner.lock"
+    if not owner_lock_path.exists():
+        return False
+
+    probe = FileLock(str(owner_lock_path))
+    try:
+        probe.acquire(timeout=0)
+    except (Timeout, OSError):
+        return True
+    else:
+        probe.release()
+        return False
+
+
+@contextmanager
+def _active_staging_dir(result_dir: Path) -> Iterator[Path]:
+    """Create a tracked staging directory protected by in-process and OS locks."""
+    with _STAGE_REGISTRY_LOCK:
+        stage_root = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=result_dir))
+        resolved = stage_root.resolve()
+        owner_lock = FileLock(str(stage_root / ".owner.lock"))
+        try:
+            owner_lock.acquire(timeout=0)
+        except BaseException:
+            shutil.rmtree(stage_root, ignore_errors=True)
+            raise
+        _ACTIVE_STAGE_DIRS.add(resolved)
+
+    try:
+        yield stage_root
+    finally:
+        with _STAGE_REGISTRY_LOCK:
+            _ACTIVE_STAGE_DIRS.discard(resolved)
+            try:
+                owner_lock.release()
+            except OSError:
+                pass
+
+
+def _cleanup_stage_dir(
+    stage_root: Path,
+    staged_bp_dir: Path,
+    final_bp_dir: Path,
+    *,
+    published: bool,
+) -> None:
+    """Remove stage artifacts while keeping unrecovered backups intact."""
+    backup_dir = stage_root / "backup"
+    if not published and backup_dir.exists() and not final_bp_dir.exists():
+        # Double failure: preserve backup until a future recovery succeeds.
+        shutil.rmtree(staged_bp_dir, ignore_errors=True)
+        return
+    shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def _recover_and_prune_staging(result_dir: Path, final_bp_dir: Path) -> None:
+    """Restore any interrupted backup if target is absent and prune stale stage dirs."""
+    if not result_dir.exists():
+        return
+    for entry in list(result_dir.iterdir()):
+        if not (entry.is_dir() and entry.name.startswith(_STAGE_PREFIX)):
+            continue
+        if _is_stage_active(entry):
+            continue
+        backup_dir = entry / "backup"
+        if backup_dir.is_dir() and not final_bp_dir.exists():
+            backup_dir.rename(final_bp_dir)
+        if backup_dir.exists() and not final_bp_dir.exists():
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def _publish_staged_results(
+    staged_bp_dir: Path,
+    final_bp_dir: Path,
+    stage_root: Path,
+) -> None:
+    """Atomically swap staged outputs into place, rolling back on rename failure."""
+    backup_dir: Path | None = None
+    if final_bp_dir.exists():
+        backup_dir = stage_root / "backup"
+        final_bp_dir.rename(backup_dir)
+
+    try:
+        staged_bp_dir.rename(final_bp_dir)
+    except BaseException as publish_exc:
+        if backup_dir is not None and backup_dir.exists() and not final_bp_dir.exists():
+            try:
+                backup_dir.rename(final_bp_dir)
+            except BaseException as rollback_exc:
+                raise rollback_exc from publish_exc
+        raise
 
 
 @register_analyzer
 class BitPlanesAnalyzer(BaseAnalyzer):
-    """Split an uploaded image into 32 bit planes, RGB LSB, and 4 colour remaps."""
+    """Decompose an uploaded image into 32 bit planes, RGB LSB, and 4 colour remaps."""
 
-    name: ClassVar[str] = "bitplanes"
-    label: ClassVar[str] = "Bit-Plane Decomposition"
-    supported_mimes: ClassVar[frozenset[str]] = frozenset({"image/*"})
-    needs_password: ClassVar[bool] = False
-    deep_only: ClassVar[bool] = False
-    # Sized for MAX_IMAGE_PIXELS (100 MP) within the 300s overall job_timeout_seconds budget.
-    timeout: ClassVar[float] = 240.0
+    name = "bitplanes"
+    label = "Bit-Plane Decomposition"
+    supported_mimes = frozenset({"image/*"})
+    needs_password = False
+    deep_only = False
+    # Sized above worst-case 100 MP high-entropy RGBA (~40-48s) within 300s job limit.
+    timeout = 90.0
 
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         try:
-            with Image.open(ctx.file_path) as img:
-                validate_image_dimensions(img, max_pixels=MAX_IMAGE_PIXELS)
-                img.load()
-                result_data = decompose(
-                    img,
-                    ctx.result_dir,
-                    filename=ctx.file_path.name,
-                )
-        except (OSError, ValueError) as exc:
+            info = ctx.file_path.stat()
+        except OSError:
             return AnalyzerResult(
                 status="error",
-                summary=f"Bit-plane decomposition failed: {exc}",
-                meta={"error_type": type(exc).__name__},
+                summary="Unable to inspect uploaded image file",
             )
 
-        manifest = result_data["manifest"]
-        dims = manifest["original_dimensions"]
-        summary = (
-            f"Generated {manifest['mandatory_png_count']} bit-plane PNGs "
-            f"for {dims['width']}x{dims['height']} {manifest['original_mode']} image"
+        if not S_ISREG(info.st_mode):
+            return AnalyzerResult(
+                status="error",
+                summary="Uploaded path is not a regular file",
+            )
+
+        max_workers = max(1, min(8, os.cpu_count() or 4))
+
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                with Image.open(ctx.file_path) as img:
+                    frames = int(getattr(img, "n_frames", 1))
+                    rgba, source_mode, sixteen_bit_info = normalize_to_rgba(
+                        img, max_pixels=MAX_IMAGE_PIXELS
+                    )
+        except ImagePixelLimitError as exc:
+            return AnalyzerResult(status="error", summary=str(exc))
+        except Image.DecompressionBombError:
+            return AnalyzerResult(
+                status="error",
+                summary=f"Image exceeds safe pixel limit ({MAX_IMAGE_PIXELS:,} pixels)",
+            )
+        except (UnidentifiedImageError, ValueError, OSError) as exc:
+            return AnalyzerResult(
+                status="error",
+                summary=f"Unable to decode image for bit-plane decomposition ({type(exc).__name__})",
+            )
+
+        height, width, _ = rgba.shape
+        pixels = width * height
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        final_bp_dir = ctx.result_dir / "bitplanes"
+        with _serialize_result_dir(ctx.result_dir):
+            _recover_and_prune_staging(ctx.result_dir, final_bp_dir)
+            published = False
+            stage_root: Path | None = None
+            try:
+                with _active_staging_dir(ctx.result_dir) as stage_root:
+                    staged_bp_dir = stage_root / "bitplanes"
+                    full_paths, ones_ratio, full_bytes = _write_view_set(
+                        rgba,
+                        staged_bp_dir,
+                        "bitplanes",
+                        max_workers=max_workers,
+                        compress_level=_DEFAULT_COMPRESS_LEVEL,
+                    )
+
+                    preview_paths: dict[str, str] = {}
+                    preview_dims: tuple[int, int] | None = None
+                    preview_bytes = 0
+                    if max(width, height) > PREVIEW_DIMENSION_THRESHOLD:
+                        sub_rgba, preview_dims = _subsample_rgba(
+                            rgba, max_side=PREVIEW_MAX_SIDE
+                        )
+                        try:
+                            preview_paths, _, preview_bytes = _write_view_set(
+                                sub_rgba,
+                                staged_bp_dir / "previews",
+                                "bitplanes/previews",
+                                max_workers=max_workers,
+                                compress_level=_DEFAULT_COMPRESS_LEVEL,
+                            )
+                        finally:
+                            del sub_rgba
+
+                    plane_entropy, channel_summaries = (
+                        _compute_entropy_and_channel_summaries(ones_ratio)
+                    )
+                    contact_bytes = _build_bounded_contact_sheet(
+                        rgba, staged_bp_dir / "contact_sheet.png"
+                    )
+                    reconstruction: dict[str, Any] | None = None
+                    if ctx.deep:
+                        reconstruction = _verify_reconstruction_from_staged(
+                            rgba, staged_bp_dir
+                        )
+
+                    views_meta = {
+                        key: {
+                            "full": full_path,
+                            "preview": preview_paths.get(key, full_path),
+                        }
+                        for key, full_path in full_paths.items()
+                    }
+                    conversion_warnings: list[str] = []
+                    if frames > 1:
+                        conversion_warnings.append(
+                            f"Animated/multi-frame image ({frames} frames): analyzed frame 0 only"
+                        )
+                    if sixteen_bit_info is not None:
+                        conversion_warnings.append(
+                            "16-bit source normalized to 8-bit RGBA (tRNS compared before >>8)"
+                        )
+
+                    total_bytes = full_bytes + preview_bytes + contact_bytes
+                    manifest_payload: dict[str, Any] = {
+                        "source_filename": ctx.file_path.name,
+                        "dimensions": {"width": width, "height": height},
+                        "pixels": pixels,
+                        "source_mode": source_mode,
+                        "frames": frames,
+                        "conversion_policy": f"{source_mode} -> normalized_8bit_rgba",
+                        "warnings": conversion_warnings,
+                        "previews_downscaled": preview_dims is not None,
+                        "preview_dimensions": (
+                            {"width": preview_dims[0], "height": preview_dims[1]}
+                            if preview_dims is not None
+                            else None
+                        ),
+                        "views": views_meta,
+                        "sixteen_bit": sixteen_bit_info,
+                        "plane_ones_ratio": ones_ratio,
+                        "plane_entropy_bits": plane_entropy,
+                        "channel_summaries": channel_summaries,
+                        "contact_sheet": "bitplanes/contact_sheet.png",
+                        "reconstruction": reconstruction,
+                        "total_output_bytes": total_bytes,
+                    }
+                    manifest_path = staged_bp_dir / "manifest.json"
+                    manifest_path.write_text(
+                        json.dumps(manifest_payload, indent=2), encoding="utf-8"
+                    )
+
+                    _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
+                    published = True
+            finally:
+                if stage_root is not None:
+                    _cleanup_stage_dir(
+                        stage_root,
+                        stage_root / "bitplanes",
+                        final_bp_dir,
+                        published=published,
+                    )
+                del rgba
+                if pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
+                    gc.collect()
+
+        ordered_full = list(full_paths.values())
+        ordered_previews = list(preview_paths.values())
+        all_files = (
+            ordered_full
+            + ordered_previews
+            + ["bitplanes/contact_sheet.png", "bitplanes/manifest.json"]
         )
-        if manifest["preview_generated"]:
-            summary += f" (+{len(manifest['preview_map'])} previews)"
+
+        if preview_dims is not None:
+            summary = (
+                f"Generated 37 full-res bit-plane PNGs ({width}x{height} {source_mode}) "
+                f"and 37 previews ({preview_dims[0]}x{preview_dims[1]})"
+            )
+        else:
+            summary = f"Generated 37 bit-plane PNGs ({width}x{height} {source_mode})"
+
+        output = _format_output(
+            ctx.file_path.name,
+            width,
+            height,
+            source_mode,
+            ones_ratio,
+            channel_summaries,
+            total_bytes,
+            preview_dims,
+            sixteen_bit_info,
+            reconstruction,
+        )
+
+        meta: dict[str, Any] = {
+            "width": width,
+            "height": height,
+            "pixels": pixels,
+            "source_mode": source_mode,
+            "frames": frames,
+            "previews_downscaled": preview_dims is not None,
+            "preview_dimensions": (
+                {"width": preview_dims[0], "height": preview_dims[1]}
+                if preview_dims is not None
+                else None
+            ),
+            "full_res_files": ordered_full,
+            "preview_files": ordered_previews,
+            "views": views_meta,
+            "plane_ones_ratio": ones_ratio,
+            "plane_entropy_bits": plane_entropy,
+            "channel_summaries": channel_summaries,
+            "contact_sheet_path": "bitplanes/contact_sheet.png",
+            "manifest_path": "bitplanes/manifest.json",
+            "reconstruction": reconstruction,
+            "sixteen_bit": sixteen_bit_info,
+            "total_output_bytes": total_bytes,
+        }
 
         return AnalyzerResult(
             status="nothing",
             summary=summary,
-            output=format_analysis_report(result_data),
-            files=result_data["all_files"],
-            meta={
-                "mandatory_png_count": manifest["mandatory_png_count"],
-                "preview_generated": manifest["preview_generated"],
-                "original_mode": manifest["original_mode"],
-                "dimensions": dims,
-                "reconstruction_exact": manifest["reconstruction"][
-                    "exact_vs_normalized"
-                ],
-                "duration_ms": manifest["duration_ms"],
-                "manifest_path": "bitplanes/manifest.json",
-                "contact_sheet_path": "bitplanes/contact_sheet.png",
-            },
+            output=output,
+            files=all_files,
+            meta=meta,
         )

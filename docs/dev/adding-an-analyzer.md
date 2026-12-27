@@ -54,7 +54,7 @@ The registry (`AnalyzerRegistry.discover()`) automatically imports every non-pri
 | `files` | `list[str]` | No | Paths **relative to `ctx.result_dir`** (e.g. `["bitplanes/r0.png"]`). Absolute paths and `..` segments are rejected. |
 | `meta` | `dict[str, Any]` | No | Structured JSON-serializable metadata for the UI or downstream tools. |
 
-The worker converts every `AnalyzerResult` into the database `ToolResult` model via `result.to_tool_result(submission_id=..., tool=analyzer.name, duration_ms=...)`.
+`AnalyzerResult.to_tool_result()` converts plugin output into the database `ToolResult` model. The current submission worker performs equivalent conversion through `_to_tool_result()`, with additional password redaction and artifact path sanitization.
 
 ---
 
@@ -182,3 +182,64 @@ Run the dedicated concurrency tests from `backend/`:
 ```bash
 uv run --locked pytest tests/test_analyzer_concurrency.py -v
 ```
+
+---
+
+## 8. Plugin Lifecycle and Worker Integration
+
+### Discovery and Execution
+
+The analyzer lifecycle consists of the following stages:
+
+1. **Discovery:** `AnalyzerRegistry.discover()` imports trusted plugin modules, identifies concrete analyzer classes and validates their metadata.
+2. **Registration:** Valid analyzers are instantiated and registered using their unique names. Abstract classes, imported classes and repeated aliases are ignored.
+3. **Worker handoff:** `load_analyzers()` in `backend/app/workers/analysis.py` obtains the discovered analyzers through `discover_analyzers()`.
+4. **Context creation:** `process_submission()` prepares an `AnalyzerContext` containing the uploaded file path, MIME type, result directory and scan options.
+5. **Execution:** The worker checks analyzer eligibility and runs eligible plugins with timeout enforcement and exception isolation.
+6. **Persistence:** Analyzer output is converted into a `ToolResult` and saved through `ToolResultRepository`.
+
+The registry is responsible for discovery and registration, while the worker manages submission processing, execution and result persistence.
+
+### Result Status Mapping
+
+`AnalyzerResult.to_tool_result()` converts analyzer-specific statuses into the statuses supported by the database model.
+
+| AnalyzerResult status | ToolResult status |
+|---|---|
+| `found` | `ok` |
+| `nothing` | `ok` |
+| `error` | `error` |
+| `timeout` | `error` |
+| `skipped` | `skipped` |
+
+For example:
+
+```python
+result = AnalyzerResult(
+    status="found",
+    summary="Embedded data detected",
+)
+
+tool_result = result.to_tool_result(
+    submission_id=submission_id,
+    tool="example",
+    duration_ms=25,
+)
+```
+
+Although `tool_result.status` becomes `"ok"`, the original analyzer status remains available through `tool_result.output["analyzer_status"]`.
+
+The structured output also contains the analyzer's text output and metadata. This preserves the distinction between a successful analysis with findings and one without findings.
+
+The submission worker uses `_to_tool_result()` for equivalent status mapping while also sanitizing artifact paths and redacting sensitive information before persistence.
+
+### Discovery Regression Tests
+
+The tests in `backend/tests/test_analyzer_discovery.py` verify that:
+
+- Abstract analyzer classes are ignored.
+- Classes imported from another module are not registered again.
+- Multiple aliases of the same analyzer class produce only one registration.
+- Distinct analyzer classes with duplicate names remain invalid.
+
+These checks help prevent incorrect plugin registration as the analyzer collection grows.

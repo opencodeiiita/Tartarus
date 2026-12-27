@@ -1,15 +1,14 @@
-"""Comprehensive pixel-level and integration tests for BitPlanesAnalyzer."""
+"""Tests for Bit-Plane Decomposition Engine (#161)."""
 
 from __future__ import annotations
 
-import json
 import os
-import signal
 import struct
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,794 +17,802 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app.analyzers import bitplanes as bitplanes_mod
-from app.analyzers.base import AnalyzerContext
-from app.analyzers.bitplanes import (
-    CHANNELS,
-    DEFAULT_SEED,
-    PREVIEW_MAX_SIDE,
-    PREVIEW_THRESHOLD_SIDE,
-    REMAP_COUNT,
-    BitPlanesAnalyzer,
-    decompose,
-    normalize_to_rgba,
-    verify_reconstruction_from_files,
-)
-from app.analyzers.registry import (
+from app.analyzers import (
+    AnalyzerContext,
+    AnalyzerResult,
     get_default_registry,
     run_analyzer,
 )
-
-
-def _make_synthetic_rgba(width: int = 16, height: int = 16) -> Image.Image:
-    """Create a synthetic RGBA image with distinct per-channel bit patterns."""
-    arr = np.zeros((height, width, 4), dtype=np.uint8)
-    for y in range(height):
-        for x in range(width):
-            arr[y, x, 0] = (x * 17 + y * 3) & 0xFF
-            arr[y, x, 1] = ((x * 5) ^ (y * 29)) & 0xFF
-            arr[y, x, 2] = (255 - x * 11 - y * 7) & 0xFF
-            arr[y, x, 3] = 0 if (x + y) % 5 == 0 else (128 if x % 2 == 0 else 255)
-    return Image.fromarray(arr, mode="RGBA")
-
-
-def _expected_binary_plane(rgba: np.ndarray, ch_idx: int, bit: int) -> np.ndarray:
-    """Independent reference implementation: ((channel >> bit) & 1) * 255."""
-    return (((rgba[:, :, ch_idx] >> bit) & 1) * 255).astype(np.uint8)
-
-
-class TestMathematicalBitExtraction:
-    """Verify exact mathematical correctness of all 37 mandatory PNG outputs."""
-
-    def test_all_32_bit_planes_match_reference(self, tmp_path: Path) -> None:
-        img = _make_synthetic_rgba(17, 13)
-        rgba = np.asarray(img, dtype=np.uint8)
-
-        result = decompose(img, tmp_path, filename="synth.png", verify_from_disk=True)
-
-        assert len(result["mandatory_files"]) == 37
-        assert result["manifest"]["mandatory_png_count"] == 37
-        assert result["reconstruction"]["exact_vs_normalized"] is True
-        assert result["reconstruction"]["mismatch_count"] == 0
-
-        for ch_idx, ch_name in enumerate(CHANNELS):
-            for bit in range(8):
-                rel = f"bitplanes/{ch_name}_bit_{bit}.png"
-                assert rel in result["mandatory_files"]
-                plane_path = tmp_path / rel
-                assert plane_path.is_file()
-
-                with Image.open(plane_path) as plane_img:
-                    assert plane_img.size == (17, 13)
-                    actual = np.asarray(plane_img.convert("L"), dtype=np.uint8)
-
-                expected = _expected_binary_plane(rgba, ch_idx, bit)
-                np.testing.assert_array_equal(actual, expected)
-                assert set(np.unique(actual).tolist()).issubset({0, 255})
-
-    def test_bit_ordering_not_reversed(self, tmp_path: Path) -> None:
-        """Bit 0 must be LSB (value=1 -> bit0=255, bit7=0); Bit 7 must be MSB (value=128 -> bit7=255, bit0=0)."""
-        arr = np.zeros((2, 2, 4), dtype=np.uint8)
-        arr[0, 0] = [1, 2, 4, 8]
-        arr[0, 1] = [128, 64, 32, 16]
-        arr[1, 0] = [0, 255, 1, 128]
-        arr[1, 1] = [255, 0, 128, 1]
-        img = Image.fromarray(arr, mode="RGBA")
-
-        decompose(img, tmp_path, filename="order.png")
-
-        with Image.open(tmp_path / "bitplanes/r_bit_0.png") as r0:
-            r0_arr = np.asarray(r0.convert("L"))
-        with Image.open(tmp_path / "bitplanes/r_bit_7.png") as r7:
-            r7_arr = np.asarray(r7.convert("L"))
-
-        assert r0_arr[0, 0] == 255 and r7_arr[0, 0] == 0
-        assert r0_arr[0, 1] == 0 and r7_arr[0, 1] == 255
-
-    def test_rgb_lsb_excludes_alpha_channel(self, tmp_path: Path) -> None:
-        arr = np.zeros((4, 4, 4), dtype=np.uint8)
-        arr[:, :, 0] = 2  # R LSB = 0
-        arr[:, :, 1] = 3  # G LSB = 1
-        arr[:, :, 2] = 4  # B LSB = 0
-        arr[:, :, 3] = 1  # A LSB = 1 (must NOT leak into RGB LSB)
-        img = Image.fromarray(arr, mode="RGBA")
-
-        decompose(img, tmp_path, filename="lsb.png")
-        with Image.open(tmp_path / "bitplanes/rgb_lsb.png") as lsb_img:
-            assert lsb_img.mode == "RGB"
-            lsb_arr = np.asarray(lsb_img, dtype=np.uint8)
-
-        expected = np.zeros((4, 4, 3), dtype=np.uint8)
-        expected[:, :, 1] = 255
-        np.testing.assert_array_equal(lsb_arr, expected)
-
-    def test_four_colour_remaps_are_valid_and_distinct(self, tmp_path: Path) -> None:
-        img = _make_synthetic_rgba(24, 24)
-        result = decompose(img, tmp_path, filename="remaps.png", seed=DEFAULT_SEED)
-
-        remap_arrays: list[np.ndarray] = []
-        for idx in range(REMAP_COUNT):
-            rel = f"bitplanes/remap_{idx}.png"
-            assert rel in result["mandatory_files"]
-            with Image.open(tmp_path / rel) as rimg:
-                assert rimg.mode == "RGB"
-                assert rimg.size == (24, 24)
-                remap_arrays.append(np.asarray(rimg, dtype=np.uint8))
-
-        for i in range(REMAP_COUNT):
-            for j in range(i + 1, REMAP_COUNT):
-                assert not np.array_equal(remap_arrays[i], remap_arrays[j])
-
-
-class TestImageModesAndTransparency:
-    """Verify explicit handling of RGB, RGBA, L, LA, P, 16-bit, CMYK, and transparency."""
-
-    def test_rgb_mode_expands_opaque_alpha(self, tmp_path: Path) -> None:
-        arr = np.array([[[10, 20, 30], [201, 202, 203]]], dtype=np.uint8)
-        img = Image.fromarray(arr, mode="RGB")
-        result = decompose(img, tmp_path)
-
-        assert result["manifest"]["original_mode"] == "RGB"
-        assert result["manifest"]["reconstruction"]["lossless_vs_source"] is True
-        with Image.open(tmp_path / "bitplanes/a_bit_0.png") as a0:
-            assert np.all(np.asarray(a0.convert("L")) == 255)
-
-    def test_grayscale_l_and_la_modes(self, tmp_path: Path) -> None:
-        l_arr = np.array([[0, 1], [128, 255]], dtype=np.uint8)
-        l_img = Image.fromarray(l_arr, mode="L")
-        res_l = decompose(l_img, tmp_path / "l_out")
-        assert res_l["manifest"]["original_mode"] == "L"
-        assert res_l["manifest"]["reconstruction"]["lossless_vs_source"] is True
-        with Image.open(tmp_path / "l_out/bitplanes/r_bit_0.png") as r0:
-            assert np.asarray(r0.convert("L"))[0, 1] == 255
-        with Image.open(tmp_path / "l_out/bitplanes/g_bit_7.png") as g7:
-            assert np.asarray(g7.convert("L"))[1, 0] == 255
-
-        la_arr = np.zeros((2, 2, 2), dtype=np.uint8)
-        la_arr[:, :, 0] = [[5, 6], [7, 8]]
-        la_arr[:, :, 1] = [[0, 128], [129, 255]]
-        la_img = Image.fromarray(la_arr, mode="LA")
-        res_la = decompose(la_img, tmp_path / "la_out")
-        assert res_la["manifest"]["original_mode"] == "LA"
-        assert res_la["manifest"]["reconstruction"]["lossless_vs_source"] is True
-        with Image.open(tmp_path / "la_out/bitplanes/a_bit_0.png") as a0:
-            a0_arr = np.asarray(a0.convert("L"))
-            assert a0_arr[0, 0] == 0
-            assert a0_arr[0, 1] == 0
-            assert a0_arr[1, 0] == 255
-            assert a0_arr[1, 1] == 255
-
-    def test_palette_and_palette_transparency(self, tmp_path: Path) -> None:
-        p_img = Image.new("P", (4, 2))
-        palette = [0, 0, 0, 255, 128, 64, 1, 2, 3] + [0] * (256 * 3 - 9)
-        p_img.putpalette(palette)
-        p_img.putdata([0, 1, 2, 0, 1, 2, 0, 1])
-        p_img.info["transparency"] = 0  # index 0 is transparent
-
-        p_path = tmp_path / "pal.png"
-        p_img.save(p_path)
-        with Image.open(p_path) as loaded:
-            result = decompose(loaded, tmp_path / "p_out")
-
-        assert result["manifest"]["original_mode"] == "P"
-        assert "transparency" in result["manifest"]["alpha_policy"]
-        with Image.open(tmp_path / "p_out/bitplanes/a_bit_7.png") as a7:
-            a7_arr = np.asarray(a7.convert("L"))
-            assert a7_arr[0, 0] == 0  # transparent index 0
-            assert a7_arr[0, 1] == 255  # opaque index 1
-
-    def test_16_bit_grayscale_normalization_policy(self, tmp_path: Path) -> None:
-        raw16 = np.array([[0x00FF, 0x0100], [0x8000, 0xFFFF]], dtype=np.uint16)
-        img16 = Image.fromarray(raw16)
-        result = decompose(img16, tmp_path)
-
-        assert result["manifest"]["original_mode"] == "I;16"
-        assert result["manifest"]["effective_bit_depth"] == 16
-        assert result["manifest"]["reconstruction"]["lossless_vs_source"] is False
-        assert result["manifest"]["reconstruction"]["exact_vs_normalized"] is True
-        assert any("16-bit" in w for w in result["manifest"]["warnings"])
-
-        # 0x00FF >> 8 == 0, 0x0100 >> 8 == 1, 0x8000 >> 8 == 128, 0xFFFF >> 8 == 255
-        with Image.open(tmp_path / "bitplanes/r_bit_0.png") as r0:
-            r0_arr = np.asarray(r0.convert("L"))
-            assert r0_arr[0, 0] == 0
-            assert r0_arr[0, 1] == 255
-            assert r0_arr[1, 1] == 255
-
-    def test_1bit_and_cmyk_modes_supported(self, tmp_path: Path) -> None:
-        mono = Image.new("1", (4, 4), 1)
-        res1 = decompose(mono, tmp_path / "m1")
-        assert res1["manifest"]["mandatory_png_count"] == 37
-
-        cmyk = Image.new("CMYK", (4, 4), (10, 20, 30, 40))
-        resc = decompose(cmyk, tmp_path / "mcmyk")
-        assert resc["manifest"]["original_mode"] == "CMYK"
-        assert resc["manifest"]["reconstruction"]["lossless_vs_source"] is False
-
-    def test_unsupported_float_mode_rejected(self) -> None:
-        f_img = Image.fromarray(np.zeros((4, 4), dtype=np.float32), mode="F")
-        with pytest.raises(ValueError, match="Unsupported image mode"):
-            normalize_to_rgba(f_img)
-
-
-class TestBoundariesStatisticsAndDeterminism:
-    """Verify boundary dimensions, Shannon entropy, reconstruction, and determinism."""
-
-    @pytest.mark.parametrize("size", [(1, 1), (1, 19), (19, 1), (7, 11)])
-    def test_boundary_dimensions(self, tmp_path: Path, size: tuple[int, int]) -> None:
-        img = Image.new("RGB", size, (170, 85, 255))
-        result = decompose(img, tmp_path)
-        assert result["manifest"]["mandatory_png_count"] == 37
-        assert result["reconstruction"]["exact_vs_normalized"] is True
-        with Image.open(tmp_path / "bitplanes/r_bit_0.png") as p:
-            assert p.size == size
-
-    def test_shannon_entropy_constant_vs_balanced_planes(self, tmp_path: Path) -> None:
-        arr = np.zeros((2, 4, 4), dtype=np.uint8)
-        arr[:, :2, 0] = 0  # r_bit_0: 4 zeros, 4 ones -> entropy 1.0
-        arr[:, 2:, 0] = 1
-        arr[:, :, 1] = 255  # g_bit_0: all ones -> entropy 0.0
-        arr[:, :, 2] = 0  # b_bit_0: all zeros -> entropy 0.0
-        img = Image.fromarray(arr, mode="RGBA")
-
-        result = decompose(img, tmp_path)
-        stats = result["manifest"]["plane_statistics"]
-        assert stats["r0"]["entropy_bits"] == pytest.approx(1.0, abs=1e-6)
-        assert stats["g0"]["entropy_bits"] == 0.0
-        assert stats["b0"]["entropy_bits"] == 0.0
-
-    def test_deterministic_outputs_across_runs(self, tmp_path: Path) -> None:
-        img = _make_synthetic_rgba(20, 20)
-        res1 = decompose(img, tmp_path / "run1", seed=DEFAULT_SEED)
-        res2 = decompose(img, tmp_path / "run2", seed=DEFAULT_SEED)
-        decompose(img, tmp_path / "run_diff", seed=DEFAULT_SEED + 99)
-
-        inv1 = {item["path"]: item["sha256"] for item in res1["manifest"]["output_inventory"]}
-        inv2 = {item["path"]: item["sha256"] for item in res2["manifest"]["output_inventory"]}
-        for idx in range(REMAP_COUNT):
-            rel = f"bitplanes/remap_{idx}.png"
-            assert inv1[rel] == inv2[rel]
-            with (
-                Image.open(tmp_path / "run1" / rel) as im1,
-                Image.open(tmp_path / "run_diff" / rel) as im_d,
-            ):
-                assert not np.array_equal(
-                    np.asarray(im1.convert("RGB")),
-                    np.asarray(im_d.convert("RGB")),
-                )
-
-    def test_verify_reconstruction_from_files_detects_tampering(
-        self, tmp_path: Path
-    ) -> None:
-        img = _make_synthetic_rgba(8, 8)
-        rgba, norm = normalize_to_rgba(img)
-        decompose(img, tmp_path)
-
-        plane_paths = {
-            (ch, bit): tmp_path / f"bitplanes/{ch}_bit_{bit}.png"
-            for ch in CHANNELS
-            for bit in range(8)
-        }
-        clean = verify_reconstruction_from_files(rgba, plane_paths, norm)
-        assert clean["exact_vs_normalized"] is True
-
-        # Flip one pixel in r_bit_0.png on disk
-        with Image.open(plane_paths[("r", 0)]) as p:
-            tampered = np.asarray(p.convert("L"), dtype=np.uint8).copy()
-        tampered[0, 0] = 0 if tampered[0, 0] == 255 else 255
-        Image.fromarray(tampered, mode="L").convert("1").save(plane_paths[("r", 0)])
-
-        tampered_res = verify_reconstruction_from_files(rgba, plane_paths, norm)
-        assert tampered_res["exact_vs_normalized"] is False
-        assert tampered_res["mismatch_count"] == 1
-
-
-class TestLargeImagesAndErrorHandling:
-    """Verify >4096 px preview generation, full-res preservation, and failure handling."""
-
-    def test_large_image_generates_previews_and_preserves_full_res(
-        self, tmp_path: Path
-    ) -> None:
-        # 4097 x 4 triggers PREVIEW_THRESHOLD_SIDE without huge RAM
-        width = PREVIEW_THRESHOLD_SIDE + 1
-        height = 4
-        arr = np.zeros((height, width, 3), dtype=np.uint8)
-        arr[:, ::2, 0] = 255
-        img = Image.fromarray(arr, mode="RGB")
-
-        result = decompose(img, tmp_path, filename="wide.png")
-        assert result["manifest"]["preview_generated"] is True
-        assert len(result["preview_map"]) == 37
-
-        # Full-res output must remain 4097x4
-        with Image.open(tmp_path / "bitplanes/r_bit_0.png") as full_plane:
-            assert full_plane.size == (width, height)
-
-        # Preview output must be downscaled to <= PREVIEW_MAX_SIDE
-        with Image.open(tmp_path / "bitplanes/previews/r_bit_0.png") as prev_plane:
-            assert max(prev_plane.size) <= PREVIEW_MAX_SIDE
-
-    def test_max_pixels_guard_rejects_oversized_input(self) -> None:
-        img = Image.new("RGB", (100, 100))
-        with pytest.raises(ValueError, match="exceeds limit"):
-            normalize_to_rgba(img, max_pixels=5000)
-
-    def test_analyzer_handles_corrupt_and_missing_files_safely(
-        self, tmp_path: Path
-    ) -> None:
-        corrupt = tmp_path / "corrupt.png"
-        corrupt.write_bytes(b"not-a-valid-png")
-        result_dir = tmp_path / "out_corrupt"
-        result_dir.mkdir()
-
-        analyzer = BitPlanesAnalyzer()
-        res_corrupt = analyzer.run(
-            AnalyzerContext(
-                file_path=corrupt,
-                result_dir=result_dir,
-                mime="image/png",
-                submission_id="sub-corrupt",
-            )
-        )
-        assert res_corrupt.status == "error"
-        assert "failed" in res_corrupt.summary.lower()
-
-        res_missing = analyzer.run(
-            AnalyzerContext(
-                file_path=tmp_path / "missing.png",
-                result_dir=result_dir,
-                mime="image/png",
-                submission_id="sub-missing",
-            )
-        )
-        assert res_missing.status == "error"
-
-
-class TestAnalyzerPluginIntegration:
-    """Verify real discovery, MIME filtering, and run_analyzer execution."""
-
-    def test_registry_discovers_and_plans_bitplanes_analyzer(self, tmp_path: Path) -> None:
-        registry = get_default_registry()
-        registry.discover("app.analyzers")
-
-        analyzer = registry.get("bitplanes")
-        assert isinstance(analyzer, BitPlanesAnalyzer)
-
-        img_ctx = AnalyzerContext(
-            file_path=tmp_path / "img.png",
-            result_dir=tmp_path,
-            mime="image/png",
-            deep=False,
-        )
-        img_plan = registry.plan(img_ctx)
-        assert any(
-            isinstance(item.analyzer, BitPlanesAnalyzer) and item.skipped is None
-            for item in img_plan
-        )
-
-        pdf_ctx = AnalyzerContext(
-            file_path=tmp_path / "doc.pdf",
-            result_dir=tmp_path,
-            mime="application/pdf",
-            deep=False,
-        )
-        pdf_plan = registry.plan(pdf_ctx)
-        pdf_entry = next(
-            item for item in pdf_plan if isinstance(item.analyzer, BitPlanesAnalyzer)
-        )
-        assert pdf_entry.skipped is not None
-        assert pdf_entry.skipped.status == "skipped"
-
-    def test_run_analyzer_end_to_end_produces_valid_result_contract(
-        self, tmp_path: Path
-    ) -> None:
-        sample_path = tmp_path / "sample.png"
-        _make_synthetic_rgba(12, 12).save(sample_path)
-        result_dir = tmp_path / "results"
-        result_dir.mkdir()
-
-        default_reg = get_default_registry()
-        analyzer = default_reg.get("bitplanes")
-        ctx = AnalyzerContext(
-            file_path=sample_path,
-            result_dir=result_dir,
-            mime="image/png",
-            deep=False,
-            submission_id="sub-e2e-1",
-        )
-
-        res = run_analyzer(analyzer, ctx)
-        assert res.status == "nothing"
-        assert res.meta["mandatory_png_count"] == 37
-        assert res.meta["reconstruction_exact"] is True
-        assert "bitplanes/manifest.json" in res.files
-        assert "bitplanes/contact_sheet.png" in res.files
-        assert len(res.files) == 39
-
-        for rel in res.files:
-            assert not Path(rel).is_absolute()
-            assert ".." not in Path(rel).parts
-            assert (result_dir / rel).is_file()
-
-        manifest = json.loads(
-            (result_dir / "bitplanes/manifest.json").read_text(encoding="utf-8")
-        )
-        assert manifest["mandatory_png_count"] == 37
-        assert manifest["source_filename"] == "sample.png"
-
-
-def _build_16bit_gray_png_with_trns(rows: np.ndarray, trns_val: int) -> bytes:
-    """Build a valid 16-bit grayscale PNG (color type 0, bit depth 16) with tRNS."""
-    height, width = rows.shape
+from app.analyzers.bitplanes import (
+    MAX_IMAGE_PIXELS,
+    PREVIEW_MAX_SIDE,
+    BitPlanesAnalyzer,
+    ImagePixelLimitError,
+    _recover_and_prune_staging,
+    _subsample_rgba,
+    decompose,
+    normalize_to_rgba,
+    validate_image_dimensions,
+)
+
+
+def _make_ctx(file_path: Path, tmp_path: Path, mime: str = "image/png") -> AnalyzerContext:
+    res_dir = tmp_path / "results"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    return AnalyzerContext(
+        file_path=file_path,
+        result_dir=res_dir,
+        mime=mime,
+        submission_id="sub-161",
+    )
+
+
+def _build_raw_png(
+    width: int,
+    height: int,
+    bit_depth: int,
+    color_type: int,
+    rows: list[bytes],
+    *,
+    trns: bytes | None = None,
+) -> bytes:
+    """Build a valid raw PNG byte stream with optional tRNS chunk."""
 
     def _chunk(ctype: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 16, 0, 0, 0, 0)
-    trns = struct.pack(">H", trns_val)
-    raw_scanlines = b"".join(b"\x00" + rows[y].astype(">u2").tobytes() for y in range(height))
-    idat = zlib.compress(raw_scanlines)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _chunk(b"IHDR", ihdr)
-        + _chunk(b"tRNS", trns)
-        + _chunk(b"IDAT", idat)
-        + _chunk(b"IEND", b"")
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
+    raw = b"".join(b"\x00" + row for row in rows)
+    parts = [b"\x89PNG\r\n\x1a\n", _chunk(b"IHDR", ihdr)]
+    if trns is not None:
+        parts.append(_chunk(b"tRNS", trns))
+    parts.append(_chunk(b"IDAT", zlib.compress(raw)))
+    parts.append(_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def test_bitplanes_registered_and_mime_support() -> None:
+    registry = get_default_registry()
+    assert "bitplanes" in registry
+    analyzer = registry.get("bitplanes")
+    assert isinstance(analyzer, BitPlanesAnalyzer)
+    assert analyzer.supports_mime("image/png")
+    assert analyzer.supports_mime("image/bmp")
+    assert analyzer.supports_mime("image/gif")
+    assert analyzer.supports_mime("image/tiff")
+    assert analyzer.supports_mime("image/webp")
+    assert not analyzer.supports_mime("application/pdf")
+
+
+def test_synthetic_bit_planes_and_rgb_lsb_exact_match(tmp_path: Path) -> None:
+    # Deterministic 16x16 RGBA image with distinct patterns across all 4 channels and 8 bits.
+    height, width = 16, 16
+    ys, xs = np.indices((height, width))
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    rgba[:, :, 0] = ((xs * 17 + ys * 3) & 0xFF).astype(np.uint8)
+    rgba[:, :, 1] = ((ys * 19 + xs * 5) ^ 0xA5).astype(np.uint8)
+    rgba[:, :, 2] = (((xs ^ ys) * 13) & 0xFF).astype(np.uint8)
+    rgba[:, :, 3] = np.where((xs + ys) % 2 == 0, 0xFE, 0x7F).astype(np.uint8)
+
+    src_path = tmp_path / "synthetic.png"
+    Image.fromarray(rgba, mode="RGBA").save(src_path)
+
+    # Verify plain core decompose() matches expected bits pixel-for-pixel.
+    with Image.open(src_path) as img:
+        decomp = decompose(img)
+    assert len(decomp.all_views()) == 37
+
+    ctx = _make_ctx(src_path, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)
+    assert result.status == "nothing"
+    assert len(result.files) == 39
+    assert len(result.meta["full_res_files"]) == 37
+    assert result.meta["preview_files"] == []
+    assert result.meta["previews_downscaled"] is False
+
+    for ch_idx, ch_name in enumerate(("r", "g", "b", "a")):
+        expected_channel = rgba[:, :, ch_idx]
+        for bit in range(8):
+            expected_bits = ((expected_channel >> bit) & 1) * 255
+            # Check in-memory decompose() output
+            mem_plane = np.asarray(decomp.planes[f"{ch_name}_bit_{bit}"].convert("L"))
+            np.testing.assert_array_equal(mem_plane, expected_bits)
+
+            # Check saved PNG output
+            disk_path = ctx.result_dir / "bitplanes" / f"{ch_name}_bit_{bit}.png"
+            assert disk_path.is_file()
+            with Image.open(disk_path) as plane_img:
+                assert plane_img.mode == "1"
+                disk_arr = np.asarray(plane_img.convert("L"))
+            np.testing.assert_array_equal(disk_arr, expected_bits)
+
+    expected_lsb = np.stack(
+        [((rgba[:, :, c] & 1) * 255).astype(np.uint8) for c in range(3)],
+        axis=-1,
     )
+    with Image.open(ctx.result_dir / "bitplanes" / "rgb_lsb.png") as lsb_img:
+        assert lsb_img.mode == "RGB"
+        np.testing.assert_array_equal(np.asarray(lsb_img), expected_lsb)
+
+    tool_res = result.to_tool_result(submission_id="sub-161", tool="bitplanes", duration_ms=12)
+    assert tool_res.status == "ok"
+    assert len(tool_res.files) == 39
 
 
-class TestMaintainerReviewRegressions:
-    """Focused regressions for all four PR #187 maintainer findings."""
+def test_all_four_remaps_preserve_24bit_rgb_distinctness(tmp_path: Path) -> None:
+    # Colours that all collide under naive 8-bit `(R&7)<<5 | (G&7)<<2 | (B&3)` indexing,
+    # plus single-LSB variations.
+    colours = [
+        (0, 0, 0),
+        (8, 0, 0),
+        (0, 8, 0),
+        (0, 0, 4),
+        (248, 0, 0),
+        (0, 248, 0),
+        (0, 0, 252),
+        (248, 248, 252),
+        (100, 100, 100),
+        (101, 100, 100),
+    ]
+    arr = np.zeros((1, len(colours), 4), dtype=np.uint8)
+    for idx, (r, g, b) in enumerate(colours):
+        arr[0, idx] = (r, g, b, 255)
 
-    def test_16bit_grayscale_png_trns_compared_before_downshift(
-        self, tmp_path: Path
-    ) -> None:
-        # tRNS is 0x0100 (256). Value 0x0101 (257) downshifts to 1 just like 256,
-        # so comparing after >> 8 would wrongly mark (0, 1) transparent.
-        pixels = np.array([[0x0100, 0x0101], [0x0000, 0xFFFF]], dtype=np.uint16)
-        png_path = tmp_path / "gray16_trns.png"
-        png_path.write_bytes(_build_16bit_gray_png_with_trns(pixels, trns_val=0x0100))
+    img_path = tmp_path / "collisions.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
 
-        with Image.open(png_path) as loaded:
-            assert loaded.mode == "I;16"
-            assert loaded.info.get("transparency") == 0x0100
-            res = decompose(loaded, tmp_path / "out")
+    ctx = _make_ctx(img_path, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)
+    assert result.status == "nothing"
 
-        assert "tRNS" in res["manifest"]["alpha_policy"]
-        with Image.open(tmp_path / "out/bitplanes/a_bit_0.png") as a0:
-            a0_arr = np.asarray(a0.convert("L"))
-        with Image.open(tmp_path / "out/bitplanes/a_bit_7.png") as a7:
-            a7_arr = np.asarray(a7.convert("L"))
-
-        # (0, 0) == 0x0100 -> transparent (0); (0, 1), (1, 0), (1, 1) -> opaque (255)
-        expected_alpha = np.array([[0, 255], [255, 255]], dtype=np.uint8)
-        np.testing.assert_array_equal(a0_arr, expected_alpha)
-        np.testing.assert_array_equal(a7_arr, expected_alpha)
-
-    def test_oversized_image_rejected_before_load_is_called(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        img_path = tmp_path / "too_big.png"
-        Image.new("RGB", (20, 20), (10, 20, 30)).save(img_path)
-        result_dir = tmp_path / "out"
-        result_dir.mkdir()
-
-        load_called = False
-        orig_load = Image.Image.load
-
-        def spy_load(self: Image.Image):  # type: ignore[no-untyped-def]
-            nonlocal load_called
-            load_called = True
-            return orig_load(self)
-
-        monkeypatch.setattr(Image.Image, "load", spy_load)
-        monkeypatch.setattr(bitplanes_mod, "MAX_IMAGE_PIXELS", 100)
-
-        res = BitPlanesAnalyzer().run(
-            AnalyzerContext(
-                file_path=img_path,
-                result_dir=result_dir,
-                mime="image/png",
-                submission_id="sub-oversized",
-            )
-        )
-        assert res.status == "error"
-        assert "exceeds limit" in res.summary
-        assert load_called is False
-
-    def test_all_four_remaps_distinguish_high_bit_rgb_differences(
-        self, tmp_path: Path
-    ) -> None:
-        # All 6 distinct colours share the old 8-bit index ((R&7)<<5 | (G&7)<<2 | (B&3)) == 0.
-        # Pixel (0, 6) duplicates (0, 1) to verify deterministic consistency.
-        row = np.array(
-            [
-                [0, 0, 0],
-                [8, 0, 0],
-                [16, 0, 0],
-                [0, 8, 0],
-                [0, 0, 4],
-                [248, 248, 252],
-                [8, 0, 0],
-            ],
-            dtype=np.uint8,
-        )
-        img = Image.fromarray(row.reshape(1, 7, 3), mode="RGB")
-        decompose(img, tmp_path, seed=DEFAULT_SEED)
-
-        for idx in range(REMAP_COUNT):
-            with Image.open(tmp_path / f"bitplanes/remap_{idx}.png") as rimg:
-                assert rimg.mode == "RGB"
-                pixels = np.asarray(rimg, dtype=np.uint8).reshape(7, 3)
-
-            first_six = [tuple(int(c) for c in pixels[i]) for i in range(6)]
-            assert len(set(first_six)) == 6, f"Collision in remap_{idx}"
-            assert tuple(int(c) for c in pixels[6]) == first_six[1]
-
-    def test_bounded_outstanding_jobs_never_exceeds_limit_and_propagates_errors(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        img = _make_synthetic_rgba(16, 16)
-        lock = threading.Lock()
-        in_flight = 0
-        peak_in_flight = 0
-        orig_encode = bitplanes_mod._encode_bit_plane_job
-
-        def tracked_encode(*args, **kwargs):  # type: ignore[no-untyped-def]
-            nonlocal in_flight, peak_in_flight
-            with lock:
-                in_flight += 1
-                peak_in_flight = max(peak_in_flight, in_flight)
-            try:
-                time.sleep(0.01)
-                return orig_encode(*args, **kwargs)
-            finally:
-                with lock:
-                    in_flight -= 1
-
-        monkeypatch.setattr(bitplanes_mod, "_encode_bit_plane_job", tracked_encode)
-        res = decompose(img, tmp_path / "bounded", max_outstanding_jobs=2)
-        assert res["manifest"]["mandatory_png_count"] == 37
-        assert 1 <= peak_in_flight <= 2
-
-        def failing_encode(*args, **kwargs):  # type: ignore[no-untyped-def]
-            raise OSError("simulated disk write failure")
-
-        monkeypatch.setattr(bitplanes_mod, "_encode_bit_plane_job", failing_encode)
-        with pytest.raises(OSError, match="simulated disk write failure"):
-            decompose(img, tmp_path / "failing", max_outstanding_jobs=2)
-
-    def test_large_4200x3000_image_completes_through_real_registry(
-        self, tmp_path: Path
-    ) -> None:
-        """Mandatory acceptance test: 4200x3000 completes through real registry."""
-        width, height = 4200, 3000
-        x = np.linspace(0, 255, width, dtype=np.uint8)
-        y = np.linspace(0, 255, height, dtype=np.uint8)[:, None]
-        r = np.broadcast_to(x, (height, width))
-        g = np.broadcast_to(y, (height, width))
-        b = ((r.astype(np.uint16) + g.astype(np.uint16)) // 2).astype(np.uint8)
-        img = Image.fromarray(np.stack([r, g, b], axis=-1), mode="RGB")
-
-        src_path = tmp_path / "large_4200x3000.png"
-        img.save(src_path, format="PNG", compress_level=1)
-        result_dir = tmp_path / "registry_4200"
-        result_dir.mkdir()
-
-        registry = get_default_registry()
-        analyzer = registry.get("bitplanes")
-        ctx = AnalyzerContext(
-            file_path=src_path,
-            result_dir=result_dir,
-            mime="image/png",
-            deep=False,
-            submission_id="sub-4200x3000",
-        )
-        assert analyzer in registry.select(ctx)
-
-        res = run_analyzer(analyzer, ctx)
-        assert res.status == "nothing"
-        assert res.meta["mandatory_png_count"] == 37
-        assert res.meta["preview_generated"] is True
-        assert res.meta["reconstruction_exact"] is True
-        assert len(res.files) == 76
-
-        for ch in CHANNELS:
-            for bit in range(8):
-                rel = f"bitplanes/{ch}_bit_{bit}.png"
-                assert rel in res.files
-                with Image.open(result_dir / rel) as plane_im:
-                    assert plane_im.format == "PNG"
-                    assert plane_im.size == (width, height)
-                prev_rel = f"bitplanes/previews/{ch}_bit_{bit}.png"
-                assert prev_rel in res.files
-                with Image.open(result_dir / prev_rel) as prev_im:
-                    assert prev_im.format == "PNG"
-                    assert max(prev_im.size) <= PREVIEW_MAX_SIDE
-
-        for extra_rel in ("bitplanes/rgb_lsb.png", *(f"bitplanes/remap_{i}.png" for i in range(REMAP_COUNT))):
-            assert extra_rel in res.files
-            with Image.open(result_dir / extra_rel) as full_im:
-                assert full_im.format == "PNG"
-                assert full_im.size == (width, height)
-
-        with Image.open(result_dir / "bitplanes/contact_sheet.png") as sheet_im:
-            assert sheet_im.format == "PNG"
-            assert sheet_im.width > 0 and sheet_im.height > 0
-
-        manifest = json.loads(
-            (result_dir / "bitplanes/manifest.json").read_text(encoding="utf-8")
-        )
-        assert manifest["mandatory_png_count"] == 37
-        assert manifest["preview_generated"] is True
-
-
-class TestTransactionalPublicationAndRecovery:
-    """Verify crash-safe staging, validation, rollback, SIGKILL, and concurrency."""
-
-    @staticmethod
-    def _assert_all_37_dimensions(
-        out_root: Path, expected_size: tuple[int, int]
-    ) -> None:
-        names = [f"{ch}_bit_{b}.png" for ch in CHANNELS for b in range(8)] + [
-            "rgb_lsb.png",
-            *(f"remap_{i}.png" for i in range(REMAP_COUNT)),
-        ]
-        for name in names:
-            with Image.open(out_root / name) as im:
-                assert im.size == expected_size, f"{name} has {im.size}, expected {expected_size}"
-
-    def test_encoding_failure_midway_preserves_previous_16x16_generation(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        small = _make_synthetic_rgba(16, 16)
-        decompose(small, tmp_path, filename="small.png")
-        out_root = tmp_path / "bitplanes"
-        self._assert_all_37_dimensions(out_root, (16, 16))
-
-        # 2000x2000 run fails during remap encoding (after 32 bit planes staged).
-        def fail_remap(*args, **kwargs):  # type: ignore[no-untyped-def]
-            raise OSError("simulated remap encoding failure")
-
-        monkeypatch.setattr(bitplanes_mod, "_encode_remap_job", fail_remap)
-        large = Image.new("RGB", (2000, 2000), (12, 34, 56))
-        with pytest.raises(OSError, match="simulated remap encoding failure"):
-            decompose(large, tmp_path, filename="large.png")
-
-        # Every published file must still belong to the 16x16 generation.
-        self._assert_all_37_dimensions(out_root, (16, 16))
-        assert not any(
-            p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
+    for remap_idx in range(4):
+        with Image.open(ctx.result_dir / "bitplanes" / f"remap_{remap_idx}.png") as remap_img:
+            pixels = [tuple(int(v) for v in px) for px in np.asarray(remap_img)[0]]
+        assert len(set(pixels)) == len(colours), (
+            f"remap_{remap_idx} collided distinct 24-bit RGB colours"
         )
 
-    def test_subprocess_kill_during_2000x2000_preserves_16x16_and_recovers(
-        self, tmp_path: Path
-    ) -> None:
-        small = _make_synthetic_rgba(16, 16)
-        decompose(small, tmp_path, filename="small.png")
-        out_root = tmp_path / "bitplanes"
-        self._assert_all_37_dimensions(out_root, (16, 16))
+    # Verify determinism across repeated runs.
+    ctx2 = _make_ctx(img_path, tmp_path / "second")
+    BitPlanesAnalyzer().run(ctx2)
+    for remap_idx in range(4):
+        with (
+            Image.open(ctx.result_dir / "bitplanes" / f"remap_{remap_idx}.png") as im1,
+            Image.open(ctx2.result_dir / "bitplanes" / f"remap_{remap_idx}.png") as im2,
+        ):
+            np.testing.assert_array_equal(np.asarray(im1), np.asarray(im2))
 
-        child_code = (
-            "from pathlib import Path\n"
-            "from PIL import Image\n"
-            "from app.analyzers.bitplanes import decompose\n"
-            f"img = Image.new('RGB', (2000, 2000), (10, 20, 30))\n"
-            f"decompose(img, Path({str(tmp_path)!r}), filename='killed.png')\n"
-        )
-        backend_dir = str(Path(__file__).resolve().parents[1])
-        env = dict(os.environ)
-        env["PYTHONPATH"] = backend_dir
-        proc = subprocess.Popen([sys.executable, "-c", child_code], env=env)
+
+def test_16bit_grayscale_png_trns_compared_before_downshift(tmp_path: Path) -> None:
+    # 0x0100 == 256 (matches tRNS -> transparent), 0x0101 == 257 (same high byte 0x01 -> opaque!)
+    samples = [0x0100, 0x0101, 0x8000, 0xFF00]
+    row = struct.pack(">4H", *samples)
+    png_bytes = _build_raw_png(4, 1, 16, 0, [row], trns=struct.pack(">H", 0x0100))
+
+    p16 = tmp_path / "gray16_trns.png"
+    p16.write_bytes(png_bytes)
+
+    ctx = _make_ctx(p16, tmp_path)
+    result = BitPlanesAnalyzer().run(ctx)
+    assert result.status == "nothing"
+    assert result.meta["sixteen_bit"]["has_trns"] is True
+    assert 0 in result.meta["sixteen_bit"]["low_byte_active_bits"]
+
+    # Pixel 0 must be transparent (alpha=0), pixel 1..3 must be opaque (alpha=255).
+    with Image.open(ctx.result_dir / "bitplanes" / "a_bit_7.png") as alpha_msb:
+        a_vals = list(np.asarray(alpha_msb.convert("L"))[0])
+    assert a_vals == [0, 255, 255, 255]
+
+    # High-byte intensity must be downshifted properly (>> 8), not clamped at 255.
+    with Image.open(ctx.result_dir / "bitplanes" / "r_bit_7.png") as r_msb:
+        r_msb_vals = list(np.asarray(r_msb.convert("L"))[0])
+    # High bytes: 0x01 (b7=0), 0x01 (b7=0), 0x80 (b7=1), 0xFF (b7=1)
+    assert r_msb_vals == [0, 0, 255, 255]
+
+
+def test_palette_and_trns_modes_preserve_transparency(tmp_path: Path) -> None:
+    # Palette (P) mode PNG with tRNS index 0 transparent, index 1 opaque red.
+    pal_img = Image.new("P", (2, 1))
+    pal_img.putpalette([10, 20, 30, 200, 40, 80] + [0] * 762)
+    pal_img.putdata([0, 1])
+    pal_path = tmp_path / "palette.png"
+    pal_img.save(pal_path, format="PNG", transparency=0)
+
+    res_p = BitPlanesAnalyzer().run(_make_ctx(pal_path, tmp_path / "p_out"))
+    assert res_p.meta["source_mode"] == "P"
+    with Image.open(tmp_path / "p_out" / "results" / "bitplanes" / "a_bit_0.png") as a0:
+        assert list(np.asarray(a0.convert("L"))[0]) == [0, 255]
+
+    # 8-bit Grayscale (L) with tRNS=42
+    l_bytes = _build_raw_png(2, 1, 8, 0, [bytes([42, 43])], trns=struct.pack(">H", 42))
+    l_path = tmp_path / "gray8_trns.png"
+    l_path.write_bytes(l_bytes)
+    res_l = BitPlanesAnalyzer().run(_make_ctx(l_path, tmp_path / "l_out"))
+    assert res_l.meta["source_mode"] == "L"
+    with Image.open(tmp_path / "l_out" / "results" / "bitplanes" / "a_bit_0.png") as a0_l:
+        assert list(np.asarray(a0_l.convert("L"))[0]) == [0, 255]
+
+    # RGB with tRNS=(10, 20, 30) transparent, (10, 20, 31) opaque
+    rgb_bytes = _build_raw_png(
+        2, 1, 8, 2, [bytes([10, 20, 30, 10, 20, 31])], trns=struct.pack(">HHH", 10, 20, 30)
+    )
+    rgb_path = tmp_path / "rgb_trns.png"
+    rgb_path.write_bytes(rgb_bytes)
+    res_rgb = BitPlanesAnalyzer().run(_make_ctx(rgb_path, tmp_path / "rgb_out"))
+    assert res_rgb.meta["source_mode"] == "RGB"
+    with Image.open(tmp_path / "rgb_out" / "results" / "bitplanes" / "a_bit_0.png") as a0_rgb:
+        assert list(np.asarray(a0_rgb.convert("L"))[0]) == [0, 255]
+
+    # 1-bit monochrome & CMYK TIFF/JPEG modes convert cleanly to 37 PNGs
+    mono = Image.new("1", (4, 2), 1)
+    mono_path = tmp_path / "mono.png"
+    mono.save(mono_path)
+    assert len(BitPlanesAnalyzer().run(_make_ctx(mono_path, tmp_path / "mono_out")).files) == 39
+
+    cmyk = Image.new("CMYK", (4, 2), (0, 255, 255, 0))
+    cmyk_path = tmp_path / "cmyk.tiff"
+    cmyk.save(cmyk_path)
+    assert len(BitPlanesAnalyzer().run(_make_ctx(cmyk_path, tmp_path / "cmyk_out"), ).files) == 39
+
+
+def test_oversized_image_rejected_before_load_is_called(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Valid 1x1 PNG file on disk, wrapped so header reports > MAX_IMAGE_PIXELS before load().
+    small_path = tmp_path / "small.png"
+    Image.new("RGB", (1, 1), (12, 34, 56)).save(small_path)
+
+    load_called = False
+    orig_load = Image.Image.load
+
+    def spy_load(self: Image.Image) -> object:
+        nonlocal load_called
+        load_called = True
+        return orig_load(self)
+
+    monkeypatch.setattr(Image.Image, "load", spy_load)
+
+    with Image.open(small_path) as img:
+        img._size = (12000, 10000)  # 120 MP > MAX_IMAGE_PIXELS
+        with pytest.raises(ImagePixelLimitError):
+            normalize_to_rgba(img, max_pixels=MAX_IMAGE_PIXELS)
+
+    assert load_called is False
+
+    # Also test validate_image_dimensions rejects empty dimensions cleanly.
+    with Image.open(small_path) as img:
+        img._size = (0, 10)
+        with pytest.raises(ValueError):
+            validate_image_dimensions(img)
+
+
+def test_large_image_generates_downscaled_previews_and_full_res_via_registry(
+    tmp_path: Path,
+) -> None:
+    # Width > 4096 triggers preview generation while preserving full-res 4100x32 outputs.
+    arr = np.zeros((32, 4100, 3), dtype=np.uint8)
+    arr[:, :2050, 0] = 0x01  # Red LSB set on left half
+    large_path = tmp_path / "wide_4100x32.png"
+    Image.fromarray(arr, mode="RGB").save(large_path, compress_level=1)
+
+    analyzer = get_default_registry().get("bitplanes")
+    ctx = _make_ctx(large_path, tmp_path)
+    result = run_analyzer(analyzer, ctx)
+
+    assert result.status == "nothing"
+    assert result.meta["previews_downscaled"] is True
+    assert result.meta["preview_dimensions"] == {"width": PREVIEW_MAX_SIDE, "height": 8}
+    assert len(result.meta["full_res_files"]) == 37
+    assert len(result.meta["preview_files"]) == 37
+    assert len(result.files) == 76
+
+    # Full resolution PNG remains 4100x32; preview PNG is downscaled to 1024x8.
+    with Image.open(ctx.result_dir / "bitplanes" / "r_bit_0.png") as full_im:
+        assert full_im.size == (4100, 32)
+    with Image.open(ctx.result_dir / "bitplanes" / "previews" / "r_bit_0.png") as prev_im:
+        assert prev_im.size == (PREVIEW_MAX_SIDE, 8)
+
+    tool_res = result.to_tool_result(submission_id="sub-161", tool="bitplanes", duration_ms=100)
+    assert tool_res.status == "ok"
+    assert len(tool_res.files) == 76
+    for rel in tool_res.files:
+        assert (ctx.result_dir / rel).is_file()
+
+
+def test_bounded_worker_concurrency_and_error_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analyzers import bitplanes as bp_mod
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    orig_stream = bp_mod._stream_bitplane_png
+
+    def wrapped_stream(*args: object, **kwargs: object) -> tuple[int, float]:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
         try:
-            # Wait until staging directory has begun writing r_bit_0.png, then kill.
-            deadline = time.monotonic() + 15.0
-            staged_r0 = None
-            while time.monotonic() < deadline:
-                for entry in tmp_path.iterdir():
-                    if entry.is_dir() and entry.name.startswith(
-                        bitplanes_mod._STAGE_PREFIX
-                    ):
-                        cand = entry / "r_bit_0.png"
-                        if cand.exists():
-                            staged_r0 = cand
-                            break
-                if staged_r0 is not None or proc.poll() is not None:
-                    break
-                time.sleep(0.02)
-
-            assert staged_r0 is not None, "Child did not enter staging before exiting"
-            if os.name == "posix":
-                os.kill(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-            proc.wait(timeout=5.0)
+            time.sleep(0.01)
+            return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5.0)
+            with lock:
+                active -= 1
 
-        # Previous 16x16 generation must remain completely intact (zero mixed files).
-        self._assert_all_37_dimensions(out_root, (16, 16))
+    monkeypatch.setattr(bp_mod, "_stream_bitplane_png", wrapped_stream)
+    rgba = np.zeros((16, 16, 4), dtype=np.uint8)
+    bp_mod._write_view_set(rgba, tmp_path / "bp", "bitplanes", max_workers=3)
+    assert peak <= 3
 
-        # Subsequent run recovers abandoned staging and publishes 24x24 cleanly.
-        next_img = _make_synthetic_rgba(24, 24)
-        decompose(next_img, tmp_path, filename="next.png")
-        self._assert_all_37_dimensions(out_root, (24, 24))
-        assert not any(
-            p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
+    # Non-image input returns status="error" cleanly.
+    bad = tmp_path / "not_an_image.png"
+    bad.write_bytes(b"definitely-not-a-png")
+    err_res = BitPlanesAnalyzer().run(_make_ctx(bad, tmp_path / "bad_out"))
+    assert err_res.status == "error"
+
+
+def test_repo_bitplane_sample_end_to_end(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    sample_dir = repo_root / "samples" / "bit-plane"
+    samples = sorted(sample_dir.glob("*.png"))
+    if not samples:
+        pytest.skip("Repository bit-plane samples not found")
+
+    lsb_only_red = False
+    for idx, sample_path in enumerate(samples):
+        ctx = _make_ctx(sample_path, tmp_path / f"s_{idx}")
+        result = BitPlanesAnalyzer().run(ctx)
+        assert result.status == "nothing"
+        assert len(result.files) == 39
+        if (
+            result.meta["plane_ones_ratio"]["r_bit_0"] > 0.1
+            and result.meta["plane_ones_ratio"]["g_bit_0"] == 0.0
+            and result.meta["plane_ones_ratio"]["b_bit_0"] == 0.0
+        ):
+            lsb_only_red = True
+
+    assert lsb_only_red is True
+
+
+def test_subsample_rgba_direct_indexing_avoids_full_width_buffer() -> None:
+    # Wide row (8192 px) -> direct rgba[ys[:, None], xs] allocates ~64x32x4 (~8 KiB),
+    # never a 32 x 8192 x 4 (~1 MiB) full-width intermediate row slice.
+    wide = np.zeros((4097, 8192, 4), dtype=np.uint8)
+    wide[0, 0] = (11, 22, 33, 255)
+    wide[-1, -1] = (44, 55, 66, 255)
+
+    tracemalloc.start()
+    sub, dims = _subsample_rgba(wide, max_side=64)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert dims == (64, 32)
+    assert sub.shape == (32, 64, 4)
+    assert tuple(sub[0, 0]) == (11, 22, 33, 255)
+    assert tuple(sub[-1, -1]) == (44, 55, 66, 255)
+    assert peak_bytes < 256 * 1024
+
+
+class _SimulatedTermError(BaseException):
+    """Test-only BaseException mirroring SIGTERM analyzer cancellation."""
+
+
+def test_atomic_staging_leaves_no_partial_files_on_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analyzers import bitplanes as bp_mod
+
+    img_path = tmp_path / "small.png"
+    Image.new("RGBA", (16, 16), (1, 2, 3, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    def abort_remap(*_args: object, **_kwargs: object) -> int:
+        raise _SimulatedTermError("simulated SIGTERM timeout")
+
+    monkeypatch.setattr(bp_mod, "_stream_remap_png", abort_remap)
+
+    with pytest.raises(_SimulatedTermError):
+        BitPlanesAnalyzer().run(ctx)
+
+    # Neither partial PNGs nor leftover staging folders may exist in result_dir.
+    assert not (ctx.result_dir / "bitplanes").exists()
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_rollback_preserves_previous_results_when_rename_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    final_dir = tmp_path / "results" / "bitplanes"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    prev_marker = final_dir / "previous_marker.txt"
+    prev_marker.write_text("keep-existing-results", encoding="utf-8")
+    prev_plane = final_dir / "r_bit_0.png"
+    prev_plane.write_bytes(b"original-plane-bytes")
+
+    img_path = tmp_path / "new.png"
+    Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    orig_rename = Path.rename
+
+    def fail_staged_rename(self: Path, target: Path | str) -> Path:
+        target_path = Path(target)
+        # Allow moving existing -> backup AND rollback backup -> final, only fail staged -> final.
+        if (
+            self.name == "bitplanes"
+            and self.parent.name.startswith(".bitplanes-stage-")
+            and target_path == final_dir
+        ):
+            raise OSError("simulated rename failure")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_staged_rename)
+
+    with pytest.raises(OSError, match="simulated rename failure"):
+        BitPlanesAnalyzer().run(ctx)
+
+    assert final_dir.is_dir()
+    assert prev_marker.read_text(encoding="utf-8") == "keep-existing-results"
+    assert prev_plane.read_bytes() == b"original-plane-bytes"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+class _SlowTimeoutBitPlanesAnalyzer(BitPlanesAnalyzer):
+    """Module-level test analyzer whose PNG streaming exceeds its short timeout."""
+
+    name = "bitplanes_slow_test"
+    timeout = 0.25
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        # Hold work inside staged dir long enough for run_analyzer() to terminate.
+        from app.analyzers import bitplanes as bp_mod
+
+        orig_stream = bp_mod._stream_remap_png
+
+        def slow_stream(*args: object, **kwargs: object) -> int:
+            stop_event = kwargs.get("stop_event")
+            if isinstance(stop_event, threading.Event):
+                stop_event.wait(2.0)
+            else:
+                time.sleep(2.0)
+            return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
+
+        bp_mod._stream_remap_png = slow_stream
+        try:
+            return super().run(ctx)
+        finally:
+            bp_mod._stream_remap_png = orig_stream
+
+
+def test_registry_timeout_preserves_previous_results_and_cleans_staging(
+    tmp_path: Path,
+) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGBA", (16, 16), (12, 34, 56, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    # First produce valid previous results.
+    first = BitPlanesAnalyzer().run(ctx)
+    assert first.status == "nothing"
+    sentinel = ctx.result_dir / "bitplanes" / "sentinel.txt"
+    sentinel.write_text("prior-good-output", encoding="utf-8")
+
+    # Actual registry timeout terminates child process mid-run.
+    timed_out = run_analyzer(_SlowTimeoutBitPlanesAnalyzer(), ctx)
+    assert timed_out.status == "timeout"
+    assert sentinel.read_text(encoding="utf-8") == "prior-good-output"
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
+
+    # On POSIX SIGTERM runs finally so stage dir is already gone; on Windows
+    # TerminateProcess leaves stage dir behind, and the next run sweeps it cleanly.
+    if os.name == "posix":
+        assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+    recovered = BitPlanesAnalyzer().run(ctx)
+    assert recovered.status == "nothing"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_forcible_kill_preserves_previous_results_and_sweeps_on_next_run(
+    tmp_path: Path,
+) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGBA", (32, 32), (20, 40, 60, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    first = BitPlanesAnalyzer().run(ctx)
+    assert first.status == "nothing"
+    sentinel = ctx.result_dir / "bitplanes" / "sentinel.txt"
+    sentinel.write_text("survives-sigkill", encoding="utf-8")
+
+    ready_flag = tmp_path / "child_writing.flag"
+    child_code = "\n".join(
+        [
+            "import threading",
+            "from pathlib import Path",
+            "from app.analyzers import bitplanes as bp",
+            "from app.analyzers.base import AnalyzerContext",
+            "orig = bp._stream_remap_png",
+            f"flag = Path({str(ready_flag)!r})",
+            "def slow(*a, **kw):",
+            "    flag.write_text('1')",
+            "    threading.Event().wait(10)",
+            "    return orig(*a, **kw)",
+            "bp._stream_remap_png = slow",
+            f"bp.BitPlanesAnalyzer().run(AnalyzerContext(file_path=Path({str(img_path)!r}), result_dir=Path({str(ctx.result_dir)!r}), mime='image/png'))",
+        ]
+    )
+    proc = subprocess.Popen([sys.executable, "-c", child_code])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_flag.exists():
+            time.sleep(0.02)
+        assert ready_flag.exists(), "Child never entered staged PNG write"
+        proc.kill()  # SIGKILL on POSIX / TerminateProcess on Windows (bypasses finally!)
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # Previous results must stay untouched and no partial PNGs leak into bitplanes/.
+    assert sentinel.read_text(encoding="utf-8") == "survives-sigkill"
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
+    # Hard kill bypasses finally, leaving an orphaned hidden staging folder until next run.
+    assert len(list(ctx.result_dir.glob(".bitplanes-stage-*"))) == 1
+
+    # Next run cleans up the orphaned staging dir automatically.
+    next_run = BitPlanesAnalyzer().run(ctx)
+    assert next_run.status == "nothing"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_recovery_restores_backup_after_hard_kill(tmp_path: Path) -> None:
+    result_dir = tmp_path / "results"
+    result_dir.mkdir(parents=True, exist_ok=True)
+    final_dir = result_dir / "bitplanes"
+
+    # Simulate SIGKILL right after moving final -> backup, before staged -> final.
+    orphan_stage = result_dir / ".bitplanes-stage-killed"
+    (orphan_stage / "bitplanes").mkdir(parents=True)
+    (orphan_stage / "bitplanes" / "partial.png").write_bytes(b"incomplete")
+    (orphan_stage / "backup").mkdir(parents=True)
+    (orphan_stage / "backup" / "preserved.txt").write_text("restored-after-sigkill", encoding="utf-8")
+
+    _recover_and_prune_staging(result_dir, final_dir)
+
+    assert (final_dir / "preserved.txt").read_text(encoding="utf-8") == "restored-after-sigkill"
+    assert not (final_dir / "partial.png").exists()
+    assert list(result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_double_rename_failure_preserves_backup_until_recovery_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    final_dir = tmp_path / "results" / "bitplanes"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    prev_marker = final_dir / "previous_marker.txt"
+    prev_marker.write_text("keep-across-double-failure", encoding="utf-8")
+    prev_plane = final_dir / "r_bit_0.png"
+    prev_plane.write_bytes(b"original-plane-bytes")
+
+    img_path = tmp_path / "new.png"
+    Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
+
+    orig_rename = Path.rename
+
+    def fail_publish_and_rollback(self: Path, target: Path | str) -> Path:
+        target_path = Path(target)
+        # Allow moving final -> backup, but fail BOTH staged -> final AND backup -> final.
+        if (
+            self.parent.name.startswith(".bitplanes-stage-")
+            and target_path == final_dir
+            and self.name in {"bitplanes", "backup"}
+        ):
+            raise OSError(f"simulated rename failure for {self.name}")
+        return orig_rename(self, target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "rename", fail_publish_and_rollback)
+        with pytest.raises(OSError, match="simulated rename failure for backup"):
+            BitPlanesAnalyzer().run(ctx)
+
+        # Backup must stay intact even if an intermediate recovery call also fails.
+        with pytest.raises(OSError, match="simulated rename failure for backup"):
+            _recover_and_prune_staging(ctx.result_dir, final_dir)
+
+        preserved_stages = list(ctx.result_dir.glob(".bitplanes-stage-*"))
+        assert len(preserved_stages) == 1
+        backup_dir = preserved_stages[0] / "backup"
+        assert (backup_dir / "previous_marker.txt").read_text(encoding="utf-8") == (
+            "keep-across-double-failure"
         )
+        assert (backup_dir / "r_bit_0.png").read_bytes() == b"original-plane-bytes"
+        assert not (preserved_stages[0] / "bitplanes").exists()
+        assert not final_dir.exists()
 
-    def test_publication_rollback_and_idempotent_recovery(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        decompose(_make_synthetic_rgba(16, 16), tmp_path, filename="v1.png")
-        out_root = tmp_path / "bitplanes"
-        self._assert_all_37_dimensions(out_root, (16, 16))
+    # Once the rename issue clears, recovery restores the preserved backup and cleans up.
+    _recover_and_prune_staging(ctx.result_dir, final_dir)
+    assert prev_marker.read_text(encoding="utf-8") == "keep-across-double-failure"
+    assert prev_plane.read_bytes() == b"original-plane-bytes"
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
 
-        orig_replace = os.replace
-        calls = 0
 
-        def fail_second_replace(src, dst):  # type: ignore[no-untyped-def]
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise OSError("simulated swap failure")
-            return orig_replace(src, dst)
+def test_concurrent_recovery_skips_active_stage_and_serializes_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analyzers import bitplanes as bp_mod
 
-        monkeypatch.setattr(bitplanes_mod.os, "replace", fail_second_replace)
-        with pytest.raises(OSError, match="simulated swap failure"):
-            decompose(_make_synthetic_rgba(24, 24), tmp_path, filename="v2.png")
+    img_path = tmp_path / "sample.png"
+    Image.new("RGBA", (16, 16), (30, 60, 90, 255)).save(img_path)
+    ctx = _make_ctx(img_path, tmp_path)
 
-        # Rollback restored 16x16 generation intact.
-        self._assert_all_37_dimensions(out_root, (16, 16))
+    # Plant an orphaned dead staging folder alongside an upcoming active run.
+    dead_stage = ctx.result_dir / ".bitplanes-stage-dead-orphan"
+    (dead_stage / "bitplanes").mkdir(parents=True)
+    (dead_stage / "bitplanes" / "stale.png").write_bytes(b"stale")
 
-        # Simulate crash between backup move and stage swap, then recover twice.
-        monkeypatch.undo()
-        backup_dir = tmp_path / bitplanes_mod._BACKUP_DIRNAME
-        os.replace(out_root, backup_dir)
-        assert not out_root.exists()
-        bitplanes_mod._recover_incomplete_transactions(tmp_path)
-        bitplanes_mod._recover_incomplete_transactions(tmp_path)
-        self._assert_all_37_dimensions(out_root, (16, 16))
-        assert not backup_dir.exists()
+    entered_stage = threading.Event()
+    allow_finish = threading.Event()
+    orig_stream = bp_mod._stream_remap_png
 
-    def test_stale_previews_removed_when_replacing_large_with_small(
-        self, tmp_path: Path
-    ) -> None:
-        wide = Image.new("RGB", (PREVIEW_THRESHOLD_SIDE + 1, 4), (1, 2, 3))
-        decompose(wide, tmp_path, filename="wide.png")
-        assert (tmp_path / "bitplanes/previews/r_bit_0.png").is_file()
+    def paused_stream(*args: object, **kwargs: object) -> int:
+        if not entered_stage.is_set():
+            entered_stage.set()
+            assert allow_finish.wait(timeout=10.0), "Timed out waiting for recovery check"
+        return orig_stream(*args, **kwargs)  # type: ignore[arg-type]
 
-        decompose(_make_synthetic_rgba(16, 16), tmp_path, filename="small.png")
-        assert not (tmp_path / "bitplanes/previews").exists()
-        self._assert_all_37_dimensions(tmp_path / "bitplanes", (16, 16))
+    monkeypatch.setattr(bp_mod, "_stream_remap_png", paused_stream)
 
-    def test_concurrent_executions_on_same_output_dir_stay_consistent(
-        self, tmp_path: Path
-    ) -> None:
-        img_a = _make_synthetic_rgba(16, 16)
-        img_b = _make_synthetic_rgba(32, 32)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut1 = pool.submit(BitPlanesAnalyzer().run, ctx)
+        try:
+            assert entered_stage.wait(timeout=10.0)
+            # Plant another dead orphan while worker 1 is active inside its own stage dir.
+            orphan_during_active = ctx.result_dir / ".bitplanes-stage-orphan-midrun"
+            (orphan_during_active / "bitplanes").mkdir(parents=True)
+            (orphan_during_active / "bitplanes" / "orphan.png").write_bytes(b"orphan")
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fa = pool.submit(decompose, img_a, tmp_path, filename="a.png")
-            fb = pool.submit(decompose, img_b, tmp_path, filename="b.png")
-            fa.result(timeout=30.0)
-            fb.result(timeout=30.0)
+            # Direct + cross-process recovery must prune dead orphans without touching active stage.
+            _recover_and_prune_staging(ctx.result_dir, ctx.result_dir / "bitplanes")
+            backend_root = str(Path(__file__).resolve().parents[1])
+            cross_cmd = (
+                "from pathlib import Path; "
+                "from app.analyzers.bitplanes import _recover_and_prune_staging; "
+                f"_recover_and_prune_staging(Path({str(ctx.result_dir)!r}), "
+                f"Path({str(ctx.result_dir / 'bitplanes')!r}))"
+            )
+            cross_proc = subprocess.run(
+                [sys.executable, "-c", cross_cmd],
+                env={**os.environ, "PYTHONPATH": backend_root},
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            assert cross_proc.returncode == 0
+            assert not dead_stage.exists()
+            assert not orphan_during_active.exists()
+            active_stages = list(ctx.result_dir.glob(".bitplanes-stage-*"))
+            assert len(active_stages) == 1
+            assert (active_stages[0] / ".owner.lock").exists()
+        finally:
+            allow_finish.set()
+        run1_result = fut1.result(timeout=10.0)
 
-        out_root = tmp_path / "bitplanes"
-        with Image.open(out_root / "r_bit_0.png") as first_im:
-            winning_size = first_im.size
-        assert winning_size in {(16, 16), (32, 32)}
-        self._assert_all_37_dimensions(out_root, winning_size)
-        assert not any(
-            p.name.startswith(bitplanes_mod._STAGE_PREFIX) for p in tmp_path.iterdir()
-        )
-        assert not (tmp_path / bitplanes_mod._BACKUP_DIRNAME).exists()
+    assert run1_result.status == "nothing"
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
 
-    def test_analyzer_timeout_sized_within_job_budget(self) -> None:
-        from app.config import settings
+    # Now verify concurrent BitPlanesAnalyzer.run() calls on the same result_dir serialize cleanly.
+    monkeypatch.undo()
+    overlap_guard = threading.Lock()
+    active_count = 0
+    max_active = 0
+    orig_write = bp_mod._write_view_set
 
-        assert BitPlanesAnalyzer.timeout == 240.0
-        assert BitPlanesAnalyzer.timeout < settings.job_timeout_seconds
+    def tracked_write(*args: object, **kwargs: object) -> tuple[dict[str, str], dict[str, float], int]:
+        nonlocal active_count, max_active
+        with overlap_guard:
+            active_count += 1
+            max_active = max(max_active, active_count)
+        try:
+            time.sleep(0.05)
+            return orig_write(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            with overlap_guard:
+                active_count -= 1
+
+    monkeypatch.setattr(bp_mod, "_write_view_set", tracked_write)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(BitPlanesAnalyzer().run, ctx) for _ in range(3)]
+        results = [f.result(timeout=15.0) for f in futs]
+
+    assert len(results) == 3
+    assert all(r.status == "nothing" for r in results)
+    assert max_active == 1
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
+    assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_default_analysis_produces_contact_sheet_entropy_summaries_and_manifest(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    arr = np.zeros((16, 16, 4), dtype=np.uint8)
+    # R bit 0 alternates 0/1 equally (entropy = 1.0 bit); R bit 7 is all 0 (entropy = 0.0)
+    arr[:, ::2, 0] = 1
+    arr[:, :, 3] = 255
+    img_path = tmp_path / "diag.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    assert ctx.deep is False
+    res = BitPlanesAnalyzer().run(ctx)
+
+    assert res.status == "nothing"
+    assert "bitplanes/contact_sheet.png" in res.files
+    assert "bitplanes/manifest.json" in res.files
+    assert (ctx.result_dir / "bitplanes" / "contact_sheet.png").is_file()
+    manifest_file = ctx.result_dir / "bitplanes" / "manifest.json"
+    assert manifest_file.is_file()
+
+    # Default mode must NOT run deep reconstruction verification.
+    assert res.meta["reconstruction"] is None
+    assert res.meta["plane_entropy_bits"]["r_bit_0"] == pytest.approx(1.0, abs=1e-6)
+    assert res.meta["plane_entropy_bits"]["r_bit_7"] == 0.0
+    assert res.meta["channel_summaries"]["r"]["lsb_one_pct"] == pytest.approx(50.0, abs=1e-4)
+    assert res.meta["channel_summaries"]["a"]["lsb_one_pct"] == pytest.approx(100.0, abs=1e-4)
+
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert manifest["source_filename"] == "diag.png"
+    assert manifest["conversion_policy"] == "RGBA -> normalized_8bit_rgba"
+    assert manifest["plane_entropy_bits"]["r_bit_0"] == pytest.approx(1.0, abs=1e-6)
+    assert manifest["channel_summaries"]["r"]["mean_plane_entropy_bits"] == pytest.approx(0.125, abs=1e-6)
+    assert manifest["reconstruction"] is None
+    assert "views" in manifest
+
+
+def test_deep_scan_runs_reconstruction_verification(tmp_path: Path) -> None:
+    import json
+
+    ys, xs = np.indices((24, 24))
+    arr = np.zeros((24, 24, 4), dtype=np.uint8)
+    arr[:, :, 0] = (xs * 11 + ys * 5) & 0xFF
+    arr[:, :, 1] = (ys * 13 ^ 0x5A) & 0xFF
+    arr[:, :, 2] = ((xs + ys) * 7) & 0xFF
+    arr[:, :, 3] = 200
+    img_path = tmp_path / "deep.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    res_dir = tmp_path / "results_deep"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    ctx = AnalyzerContext(
+        file_path=img_path,
+        result_dir=res_dir,
+        mime="image/png",
+        deep=True,
+        submission_id="sub-deep",
+    )
+    res = BitPlanesAnalyzer().run(ctx)
+
+    recon = res.meta["reconstruction"]
+    assert recon is not None
+    assert recon["exact_vs_normalized"] is True
+    assert recon["mismatch_count"] == 0
+    assert recon["max_abs_diff"] == 0
+    assert all(ch_info["exact"] for ch_info in recon["per_channel"].values())
+
+    manifest = json.loads((res_dir / "bitplanes" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["reconstruction"] == recon
+    assert "Deep reconstruction: exact=True" in res.output

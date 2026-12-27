@@ -70,9 +70,7 @@ def test_discovery_preserves_duplicate_name_errors(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("decorated", [False, True])
-def test_discovery_preserves_metadata_validation(
-    tmp_path, monkeypatch, decorated
-):
+def test_discovery_preserves_metadata_validation(tmp_path, monkeypatch, decorated):
     package = _package(
         tmp_path,
         monkeypatch,
@@ -82,3 +80,56 @@ def test_discovery_preserves_metadata_validation(
 
     with pytest.raises(ValueError, match="label"):
         AnalyzerRegistry.discover(package)
+
+
+def test_abstract_plugin_ignored(tmp_path, monkeypatch):
+    package = _package(
+        tmp_path,
+        monkeypatch,
+        "abstract_discovery_plugins",
+        {
+            "abstract_plugin.py": (
+                "from app.analyzers.base import BaseAnalyzer\n"
+                "class AbstractPlugin(BaseAnalyzer):\n"
+                "    name = 'abstract'\n"
+                "    label = 'Abstract Plugin'\n"
+                "    supported_mimes = frozenset({'image/png'})\n"
+            ),
+        },
+    )
+
+    registry = AnalyzerRegistry.discover(package)
+
+    assert not registry.all()
+
+
+def test_imported_plugin_ignored(tmp_path, monkeypatch):
+    package = _package(
+        tmp_path,
+        monkeypatch,
+        "imported_discovery_plugins",
+        {
+            "imports.py": ("from app.analyzers.file_size import FileSizeAnalyzer\n"),
+        },
+    )
+
+    registry = AnalyzerRegistry.discover(package)
+
+    assert not registry.all()
+
+
+def test_aliased_plugin_registered_once(tmp_path, monkeypatch):
+    package = _package(
+        tmp_path,
+        monkeypatch,
+        "aliased_discovery_plugins",
+        {
+            "example.py": (
+                _plugin("example_tool") + "\nAliasAnalyzer = TestAnalyzer\n"
+            ),
+        },
+    )
+
+    registry = AnalyzerRegistry.discover(package)
+
+    assert [analyzer.name for analyzer in registry.all()] == ["example_tool"]
