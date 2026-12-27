@@ -27,6 +27,7 @@ from app.analyzers.registry import register_analyzer
 
 CHANNELS: tuple[str, ...] = ("r", "g", "b", "a")
 NUM_BITS = 8
+LOW_PLANE_KEYS: tuple[str, ...] = tuple(f"gray_low_bit_{bit}" for bit in range(8))
 REMAP_SEEDS: tuple[int, ...] = (101, 202, 303, 404)
 PREVIEW_DIMENSION_THRESHOLD = 4096
 PREVIEW_MAX_SIDE = 1024
@@ -80,6 +81,9 @@ class BitPlaneDecomposition:
     remaps: dict[str, Image.Image]
     previews: dict[str, Image.Image] = field(default_factory=dict)
     sixteen_bit_info: dict[str, Any] | None = None
+    # 16-bit grayscale only: the 8 low planes (bits 0-7 of the original value), one
+    # image each. The upper byte is still in ``planes`` (r/g/b_bit_N = original bit N+8).
+    low_planes: dict[str, Image.Image] = field(default_factory=dict)
 
     def all_views(self) -> dict[str, Image.Image]:
         """Return all 37 standard views ordered deterministically."""
@@ -215,6 +219,47 @@ def normalize_to_rgba(
         return np.ascontiguousarray(rgba), source_mode, None
     finally:
         converted.close()
+
+
+def extract_low_byte(
+    image: Image.Image,
+    *,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+) -> np.ndarray | None:
+    """Return the low 8 bits of a 16-bit grayscale image as ``uint8`` (H, W).
+
+    Returns ``None`` for every other image, so 8-bit processing is untouched.
+    One 2-D array is enough: R, G and B hold the same grayscale value, so three
+    copies of each low plane would be identical.
+    """
+    width, height = validate_image_dimensions(image, max_pixels=max_pixels)
+    if not (image.mode == "I" or image.mode.startswith("I;16")):
+        return None
+    image.load()
+    raw = np.asarray(image)
+    if raw.ndim != 2:
+        raw = raw.reshape(height, width)
+    if not _is_sixteen_bit_mode(image, raw):
+        return None
+    low = np.empty((height, width), dtype=np.uint8)
+    for y0 in range(0, height, _STRIP_ROWS):
+        y1 = min(y0 + _STRIP_ROWS, height)
+        # Same clipping as normalize_to_rgba, so both bytes come from one value.
+        low[y0:y1] = (np.clip(raw[y0:y1], 0, 65535) & 0xFF).astype(np.uint8)
+    return low
+
+
+def _subsample_plane(
+    plane: np.ndarray,
+    *,
+    max_side: int = PREVIEW_MAX_SIDE,
+) -> np.ndarray:
+    """Nearest-neighbour preview of a 2-D array, with the same grid as the RGBA preview."""
+    height, width = plane.shape
+    pw, ph = _compute_preview_size(width, height, max_side=max_side)
+    ys = np.linspace(0, height - 1, ph, dtype=np.intp)
+    xs = np.linspace(0, width - 1, pw, dtype=np.intp)
+    return np.ascontiguousarray(plane[ys[:, None], xs])
 
 
 def _build_remap_tables(seed: int, index: int) -> RemapTables:
@@ -623,6 +668,24 @@ def _build_in_memory_views(
     return planes, rgb_lsb, remaps
 
 
+def _build_low_planes(low_byte: np.ndarray) -> dict[str, Image.Image]:
+    """Build the 8 one-bit low-plane images of a 16-bit grayscale image."""
+    height, width = low_byte.shape
+    row_bytes = (width + 7) // 8
+    scratch = _WorkerScratch(width, min(_STRIP_ROWS, height))
+    planes: dict[str, Image.Image] = {}
+    for bit, key in enumerate(LOW_PLANE_KEYS):
+        mask = np.uint8(1 << bit)
+        packed = np.empty((height, row_bytes), dtype=np.uint8)
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            work = scratch.plane_work(y1 - y0)
+            np.bitwise_and(low_byte[y0:y1], mask, out=work)
+            packed[y0:y1] = np.packbits(work, axis=1)
+        planes[key] = Image.frombytes("1", (width, height), packed.tobytes())
+    return planes
+
+
 def decompose(
     image: Image.Image,
     *,
@@ -641,6 +704,12 @@ def decompose(
     )
     height, width, _ = rgba.shape
     planes, rgb_lsb, remaps = _build_in_memory_views(rgba, seeds=seeds)
+    low_byte = (
+        extract_low_byte(image, max_pixels=max_pixels)
+        if sixteen_bit_info is not None
+        else None
+    )
+    low_planes = _build_low_planes(low_byte) if low_byte is not None else {}
 
     previews: dict[str, Image.Image] = {}
     if max(width, height) > preview_threshold:
@@ -649,6 +718,12 @@ def decompose(
         previews.update(p_planes)
         previews["rgb_lsb"] = p_lsb
         previews.update(p_remaps)
+        if low_byte is not None:
+            previews.update(
+                _build_low_planes(
+                    _subsample_plane(low_byte, max_side=preview_max_side)
+                )
+            )
 
     return BitPlaneDecomposition(
         width=width,
@@ -659,6 +734,7 @@ def decompose(
         remaps=remaps,
         previews=previews,
         sixteen_bit_info=sixteen_bit_info,
+        low_planes=low_planes,
     )
 
 
@@ -670,8 +746,13 @@ def _write_view_set(
     seeds: tuple[int, ...] = REMAP_SEEDS,
     max_workers: int = 4,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
+    low_byte: np.ndarray | None = None,
 ) -> tuple[dict[str, str], dict[str, float], int]:
-    """Encode all 37 PNGs into *target_dir* with bounded in-flight tasks."""
+    """Encode all 37 PNGs into *target_dir* with bounded in-flight tasks.
+
+    With *low_byte* (16-bit grayscale only) it also writes the 8 low planes as one
+    ``gray_low_bit_N.png`` each, not three identical R/G/B copies.
+    """
     target_dir.mkdir(parents=True, exist_ok=True)
     height, width, _ = rgba.shape
     strip_cap = min(_STRIP_ROWS, height)
@@ -706,6 +787,25 @@ def _write_view_set(
                     key,
                     lambda c=channel, b=bit, p=out_path: _stream_bitplane_png(
                         c,
+                        b,
+                        p,
+                        compress_level=compress_level,
+                        stop_event=stop_event,
+                        scratch=_get_scratch(),
+                    ),
+                )
+            )
+
+    if low_byte is not None:
+        for bit, key in enumerate(LOW_PLANE_KEYS):
+            filename = f"{key}.png"
+            rel_paths[key] = f"{rel_prefix}/{filename}"
+            plane_tasks.append(
+                (
+                    "plane",
+                    key,
+                    lambda b=bit, p=target_dir / filename: _stream_bitplane_png(
+                        low_byte,
                         b,
                         p,
                         compress_level=compress_level,
@@ -793,6 +893,9 @@ def _write_view_set(
         for ch in CHANNELS
         for bit in range(NUM_BITS)
     }
+    for key in LOW_PLANE_KEYS:
+        if key in ones_ratio:
+            ordered_ratios[key] = ones_ratio[key]
     return rel_paths, ordered_ratios, total_bytes
 
 
@@ -815,6 +918,8 @@ def _format_output(
     total_bytes: int,
     preview_dims: tuple[int, int] | None,
     sixteen_bit_info: dict[str, Any] | None,
+    *,
+    low_planes: bool = False,
 ) -> str:
     """Build a readable summary report for the Bit-Plane UI panel."""
     lines = [
@@ -838,12 +943,22 @@ def _format_output(
             f"(has_trns={sixteen_bit_info['has_trns']}); low byte 0-7: {low_note}"
         )
 
+    if low_planes:
+        lines.append(
+            "Low byte of the 16-bit value: 8 extra grayscale planes gray_low_bit_0..7 "
+            "(one image per bit; R, G and B would be identical)"
+        )
+
     lines.append("")
     lines.append("Bit-1 density per plane (bit 7 MSB -> bit 0 LSB):")
     lines.append("  Ch    b7     b6     b5     b4     b3     b2     b1     b0")
     for ch in CHANNELS:
         vals = "  ".join(f"{ones_ratio[f'{ch}_bit_{b}']:.2f}" for b in range(7, -1, -1))
         lines.append(f"  {ch.upper()}   {vals}")
+
+    if low_planes:
+        vals = "  ".join(f"{ones_ratio[f'gray_low_bit_{b}']:.2f}" for b in range(7, -1, -1))
+        lines.append(f"  LOW  {vals}   (low byte, bits 7..0 of the lower 8)")
 
     lines.append("")
     lines.append(f"Total PNG output size: {_format_bytes(total_bytes)} ({total_bytes:,} bytes)")
@@ -1010,6 +1125,11 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                     rgba, source_mode, sixteen_bit_info = normalize_to_rgba(
                         img, max_pixels=MAX_IMAGE_PIXELS
                     )
+                    low_byte = (
+                        extract_low_byte(img, max_pixels=MAX_IMAGE_PIXELS)
+                        if sixteen_bit_info is not None
+                        else None
+                    )
         except ImagePixelLimitError as exc:
             return AnalyzerResult(status="error", summary=str(exc))
         except Image.DecompressionBombError:
@@ -1040,6 +1160,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                         "bitplanes",
                         max_workers=max_workers,
                         compress_level=_DEFAULT_COMPRESS_LEVEL,
+                        low_byte=low_byte,
                     )
 
                     preview_paths: dict[str, str] = {}
@@ -1049,6 +1170,11 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                         sub_rgba, preview_dims = _subsample_rgba(
                             rgba, max_side=PREVIEW_MAX_SIDE
                         )
+                        sub_low = (
+                            _subsample_plane(low_byte, max_side=PREVIEW_MAX_SIDE)
+                            if low_byte is not None
+                            else None
+                        )
                         try:
                             preview_paths, _, preview_bytes = _write_view_set(
                                 sub_rgba,
@@ -1056,9 +1182,10 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                                 "bitplanes/previews",
                                 max_workers=max_workers,
                                 compress_level=_DEFAULT_COMPRESS_LEVEL,
+                                low_byte=sub_low,
                             )
                         finally:
-                            del sub_rgba
+                            del sub_rgba, sub_low
 
                     _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
                     published = True
@@ -1070,10 +1197,11 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                         final_bp_dir,
                         published=published,
                     )
-                del rgba
+                del rgba, low_byte
                 if pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
                     gc.collect()
 
+        has_low = any(k in full_paths for k in LOW_PLANE_KEYS)
         total_bytes = full_bytes + preview_bytes
         ordered_full = list(full_paths.values())
         ordered_previews = list(preview_paths.values())
@@ -1089,11 +1217,11 @@ class BitPlanesAnalyzer(BaseAnalyzer):
 
         if preview_dims is not None:
             summary = (
-                f"Generated 37 full-res bit-plane PNGs ({width}x{height} {source_mode}) "
-                f"and 37 previews ({preview_dims[0]}x{preview_dims[1]})"
+                f"Generated {len(full_paths)} full-res bit-plane PNGs ({width}x{height} {source_mode}) "
+                f"and {len(preview_paths)} previews ({preview_dims[0]}x{preview_dims[1]})"
             )
         else:
-            summary = f"Generated 37 bit-plane PNGs ({width}x{height} {source_mode})"
+            summary = f"Generated {len(full_paths)} bit-plane PNGs ({width}x{height} {source_mode})"
 
         output = _format_output(
             ctx.file_path.name,
@@ -1104,6 +1232,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
             total_bytes,
             preview_dims,
             sixteen_bit_info,
+            low_planes=has_low,
         )
 
         meta: dict[str, Any] = {
@@ -1123,6 +1252,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
             "views": views_meta,
             "plane_ones_ratio": ones_ratio,
             "sixteen_bit": sixteen_bit_info,
+            "low_bit_planes": [k for k in LOW_PLANE_KEYS if k in full_paths],
             "total_output_bytes": total_bytes,
         }
 
