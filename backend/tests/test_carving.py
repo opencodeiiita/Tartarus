@@ -393,6 +393,7 @@ def test_deduplication_preserves_provenance_and_metadata_agreement(
             (stage / "bw_flag.txt").write_bytes(shared_payload)
             return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
         out_dir = Path(argv[argv.index("-o") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "fm_flag.txt").write_bytes(shared_payload)
         return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
 
@@ -427,6 +428,7 @@ def test_partial_tool_failure_and_both_fail_and_timeout(
         if argv[0] == "binwalk":
             return RunResult(returncode=1, stdout="", stderr="boom", truncated=False, timed_out=False)
         out_dir = Path(argv[argv.index("-o") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "00000001.txt").write_bytes(b"carved")
         return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
 
@@ -618,6 +620,7 @@ def test_pre_copy_deduplication_avoids_duplicate_disk_writes(
             (stage / "bw.bin").write_bytes(payload)
             return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
         out_dir = Path(argv[argv.index("-o") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "fm.bin").write_bytes(payload)
         return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
 

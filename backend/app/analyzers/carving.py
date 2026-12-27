@@ -820,16 +820,17 @@ class CarvingAnalyzer(BaseAnalyzer):
                     binwalk_meta["signatures"] = signatures[:_MAX_SIGNATURES_IN_META]
 
                     if signatures:
+                        bw_ext_argv = [
+                            "binwalk",
+                            "-e",
+                            "-M",
+                            f"--depth={self.limits.max_recursion_depth}",
+                        ]
+                        if getattr(os, "geteuid", lambda: -1)() == 0:
+                            bw_ext_argv.append("--run-as=root")
+                        bw_ext_argv.extend(["-C", str(bw_stage), str(ctx.file_path)])
                         bw_ext, bw_ext_err = self._run_safe_tool(
-                            [
-                                "binwalk",
-                                "-e",
-                                "-M",
-                                f"--depth={self.limits.max_recursion_depth}",
-                                "-C",
-                                str(bw_stage),
-                                str(ctx.file_path),
-                            ],
+                            bw_ext_argv,
                             cwd=bw_stage,
                             timeout=per_step_timeout,
                             stage_dir=bw_stage,
@@ -862,11 +863,14 @@ class CarvingAnalyzer(BaseAnalyzer):
                         binwalk_meta["ignored_self_matches"] = bw_ignored
 
             # 2. Foremost carving (skip if live staging budget already tripped)
+            # Pass a non-existent child directory (fm_out) because Foremost 1.5.7
+            # exits with code 1 if the -o target directory already exists.
+            fm_out = fm_stage / "out"
             fm_proc: RunResult | None = None
             fm_err: str | None = None
             if budget.limit_exceeded is None:
                 fm_proc, fm_err = self._run_safe_tool(
-                    ["foremost", "-i", str(ctx.file_path), "-o", str(fm_stage), "-q"],
+                    ["foremost", "-i", str(ctx.file_path), "-o", str(fm_out), "-q"],
                     cwd=fm_stage,
                     timeout=per_step_timeout,
                     stage_dir=fm_stage,
@@ -886,9 +890,10 @@ class CarvingAnalyzer(BaseAnalyzer):
                     foremost_meta["status"] = "error"
                     foremost_meta["error"] = f"Foremost exited with code {fm_proc.returncode}"
                 else:
-                    audit_path = fm_stage / "audit.txt"
+                    fm_ingest_root = fm_out if fm_out.is_dir() else fm_stage
+                    audit_path = fm_ingest_root / "audit.txt"
                     audit_entries: list[dict[str, Any]] = []
-                    if _is_contained_regular_file(audit_path, fm_stage):
+                    if _is_contained_regular_file(audit_path, fm_ingest_root):
                         try:
                             audit_entries = parse_foremost_audit(
                                 _read_bounded_text(audit_path, _MAX_AUDIT_READ_BYTES)
@@ -899,7 +904,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                     audit_offsets = {e["filename"]: e["offset"] for e in audit_entries}
 
                     fm_count, fm_ignored = _ingest_staged_files(
-                        fm_stage,
+                        fm_ingest_root,
                         out_root / "foremost",
                         tool_name="foremost",
                         result_dir=ctx.result_dir,
