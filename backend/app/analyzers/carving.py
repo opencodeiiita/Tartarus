@@ -576,12 +576,12 @@ class _LiveQuotaWatchdog:
         *,
         max_bytes: int,
         max_files: int,
-        poll_interval: float = _WATCHDOG_POLL_INTERVAL,
+        poll_interval: float | None = None,
     ) -> None:
         self.watch_dir = watch_dir
         self.max_bytes = max_bytes
         self.max_files = max_files
-        self.poll_interval = poll_interval
+        self.poll_interval = _WATCHDOG_POLL_INTERVAL if poll_interval is None else poll_interval
         self.stop_event = threading.Event()
         self.cancel_event = threading.Event()
         self.abort_reason: str | None = None
@@ -638,9 +638,15 @@ class _LiveQuotaWatchdog:
     def start(self) -> None:
         self._thread.start()
 
+    def validate_final_usage(self) -> bool:
+        """Deterministically validate staging limits and final disk usage after child exit."""
+        exceeded = self._check_usage()
+        return exceeded or self.abort_reason is not None
+
     def stop(self) -> None:
         self.stop_event.set()
         self._thread.join(timeout=1.5)
+        self.validate_final_usage()
 
     def _run(self) -> None:
         watcher = _InotifyTreeWatcher(self.watch_dir)
@@ -1512,7 +1518,8 @@ class CarvingAnalyzer(BaseAnalyzer):
             watchdog.stop()
             security.sync_peak_disk_bytes(watchdog.peak_bytes)
 
-        if watchdog.abort_reason is not None:
+        if watchdog.validate_final_usage():
+            security.sync_peak_disk_bytes(watchdog.peak_bytes)
             shutil.rmtree(foremost_dir, ignore_errors=True)
             return proc, watchdog.abort_reason
         if proc.returncode not in (0, None) and not proc.timed_out:

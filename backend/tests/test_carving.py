@@ -32,12 +32,32 @@ from app.analyzers.registry import AnalyzerRegistry
 from app.utils.runner import RunResult, run_tool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ZIP_SAMPLES = [
-    REPO_ROOT / "samples" / "zip" / "sauravkrsingh19.png",
-    REPO_ROOT / "samples" / "zip" / "Taskmaster-afk.jpg",
-    REPO_ROOT / "samples" / "zip" / "tejasv01.png",
-    REPO_ROOT / "samples" / "appended-zip" / "s4meer-dev.png",
-]
+_SAMPLE_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+
+
+def _discover_zip_samples() -> list[Path]:
+    """Discover all repository zip/appended-zip samples from their JSON metadata entries."""
+    discovered: list[Path] = []
+    for folder in ("zip", "appended-zip"):
+        sample_dir = REPO_ROOT / "samples" / folder
+        if not sample_dir.is_dir():
+            continue
+        for json_path in sorted(sample_dir.glob("*.json")):
+            try:
+                meta = json.loads(json_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if "flag" not in meta:
+                continue
+            for ext in _SAMPLE_IMAGE_EXTENSIONS:
+                candidate = json_path.with_suffix(ext)
+                if candidate.is_file():
+                    discovered.append(candidate)
+                    break
+    return discovered
+
+
+ZIP_SAMPLES = _discover_zip_samples()
 
 
 def _make_clean_png(path: Path, size: tuple[int, int] = (32, 32)) -> Path:
@@ -94,12 +114,15 @@ def _simulate_carving_tools(monkeypatch, image_path: Path, *, zip_offset: int | 
             out_dir = Path(argv[out_idx])
             out_dir.mkdir(parents=True, exist_ok=True)
             data = image_path.read_bytes()
+            is_jpeg = image_path.suffix.lower() in (".jpg", ".jpeg")
+            img_ext = "jpg" if is_jpeg else "png"
+            img_name = f"00000000.{img_ext}"
             # Simulate foremost carving the container at offset 0.
-            png_dir = out_dir / "png"
-            png_dir.mkdir(exist_ok=True)
-            (png_dir / "00000000.png").write_bytes(data[:zip_offset] if zip_offset else data)
+            img_dir = out_dir / img_ext
+            img_dir.mkdir(exist_ok=True)
+            (img_dir / img_name).write_bytes(data[:zip_offset] if zip_offset else data)
             audit_lines = ["Foremost version 1.5.7\nNum\t Name (bs=512)\t       Size\t File Offset\t Comment\n\n"]
-            audit_lines.append("0:\t00000000.png \t       2 KB \t          0 \t \n")
+            audit_lines.append(f"0:\t{img_name} \t       2 KB \t          0 \t \n")
             if zip_offset is not None:
                 zip_dir = out_dir / "zip"
                 zip_dir.mkdir(exist_ok=True)
@@ -188,13 +211,14 @@ def test_repository_zip_samples_extract_flags(
 
     assert result.status == "found"
     assert len(result.files) >= 2
-    assert any(f.endswith("flag.txt") for f in result.files)
 
     extracted_flag_files = [
-        res_dir / rel for rel in result.files if rel.endswith("flag.txt")
+        res_dir / rel
+        for rel in result.files
+        if (res_dir / rel).is_file()
+        and expected_flag in (res_dir / rel).read_text(encoding="utf-8", errors="replace")
     ]
-    assert extracted_flag_files and extracted_flag_files[0].is_file()
-    assert expected_flag in extracted_flag_files[0].read_text(encoding="utf-8")
+    assert extracted_flag_files
 
     # Verify merged metadata contains tool, size, and SHA-256 for every listed file.
     for art in result.meta["extracted_files"]:
@@ -546,6 +570,95 @@ def test_atomic_publish_failure_preserves_existing_results(
     assert (final_dir / "new.bin").read_bytes() == b"NEW-PAYLOAD"
 
 
+def test_fast_exiting_tool_exceeding_quota_is_rejected_post_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ensure a fast writer that completes before the watchdog monitor wakes is caught post-exit.
+    class _DisabledInotify:
+        def __init__(self, _root: Path) -> None:
+            self.available = False
+            self.fd = -1
+
+        def sync_watches(self) -> None:
+            pass
+
+        def drain_events(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(carving_mod, "_InotifyTreeWatcher", _DisabledInotify)
+    monkeypatch.setattr(carving_mod, "_WATCHDOG_POLL_INTERVAL", 5.0)
+
+    # 1. Direct fast-exiting child process via run_tool() + _LiveQuotaWatchdog.
+    watch_dir = tmp_path / "fast_exit_watch"
+    watch_dir.mkdir()
+    fast_writer = (
+        f"from pathlib import Path; "
+        f"(Path({str(watch_dir)!r}) / 'burst.bin').write_bytes(b'X' * (300 * 1024))"
+    )
+    watchdog = _LiveQuotaWatchdog(
+        watch_dir,
+        max_bytes=128 * 1024,
+        max_files=10,
+        poll_interval=5.0,
+    )
+    watchdog.start()
+    try:
+        proc = run_tool(
+            [sys.executable, "-c", fast_writer],
+            cwd=tmp_path,
+            timeout=5.0,
+            on_spawn=watchdog.bind_pgid,
+            cancel_event=watchdog.cancel_event,
+        )
+    finally:
+        watchdog.stop()
+
+    assert proc.returncode == 0
+    assert watchdog.abort_reason is not None
+    assert "limit exceeded" in watchdog.abort_reason
+    assert watchdog.peak_bytes >= 300 * 1024
+
+    # 2. End-to-end CarvingAnalyzer.run() must reject oversized fast-exiting foremost output.
+    img = _make_clean_png(tmp_path / "fast_quota.png")
+    res_dir = tmp_path / "results_fast_quota"
+
+    def _fast_exiting_tools(argv: list[str], **_kw) -> RunResult:
+        tool = Path(argv[0]).name
+        if tool == "prlimit" and "--" in argv:
+            argv = argv[argv.index("--") + 1 :]
+            tool = Path(argv[0]).name
+        if tool == "binwalk":
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+        if tool == "foremost":
+            out_dir = Path(argv[argv.index("-o") + 1])
+            (out_dir / "zip").mkdir(parents=True, exist_ok=True)
+            (out_dir / "zip" / "oversized.bin").write_bytes(b"B" * (300 * 1024))
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+        raise AssertionError(f"Unexpected tool: {argv}")
+
+    monkeypatch.setattr(carving_mod, "run_tool", _fast_exiting_tools)
+    monkeypatch.setattr(carving_mod, "DEFAULT_MAX_EXTRACTED_BYTES", 128 * 1024)
+    result = CarvingAnalyzer().run(AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png"))
+
+    assert result.status == "found"
+    assert result.files == []
+    assert result.meta["security"]["live_quota_aborted"] is True
+    assert result.meta["security"]["zip_bomb_blocked"] is True
+    assert result.meta["security"]["peak_disk_bytes"] >= 300 * 1024
+    assert not (res_dir / "carving").exists()
+
+
+def test_zip_sample_discovery_includes_vyomvyas_and_all_json_entries() -> None:
+    names = {p.name for p in ZIP_SAMPLES}
+    assert "VyomVyas4765.jpg" in names
+    assert "s4meer-dev.png" in names
+    assert len(ZIP_SAMPLES) >= 5
+
+
 def test_invalid_path_and_timeout_handling(tmp_path: Path, monkeypatch) -> None:
     missing = CarvingAnalyzer().run(
         AnalyzerContext(file_path=tmp_path / "does_not_exist.png", result_dir=tmp_path, mime="image/png")
@@ -581,6 +694,10 @@ def test_real_binaries_against_repository_samples(sample_path: Path, tmp_path: P
 
     assert result.status == "found"
     assert len(result.meta["binwalk_signatures"]) >= 1
-    assert any(p.endswith("flag.txt") for p in result.files)
-    flag_paths = [res_dir / p for p in result.files if p.endswith("flag.txt")]
-    assert any(expected_flag in fp.read_text(encoding="utf-8") for fp in flag_paths)
+    flag_paths = [
+        res_dir / p
+        for p in result.files
+        if (res_dir / p).is_file()
+        and expected_flag in (res_dir / p).read_text(encoding="utf-8", errors="replace")
+    ]
+    assert flag_paths
