@@ -8,6 +8,7 @@ import selectors
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -29,6 +30,7 @@ class RunResult:
     stderr: str
     truncated: bool
     timed_out: bool
+    cancelled: bool = False
 
 
 @dataclass
@@ -98,6 +100,7 @@ def run_tool(
     cwd: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> RunResult:
     """Run an external CLI tool safely with shell=False, timeout kill, and output caps.
 
@@ -143,11 +146,22 @@ def run_tool(
             deadline = time.monotonic() + timeout
             cleanup_deadline: float | None = None
             timed_out = False
+            cancelled = False
 
             try:
                 while selector.get_map() or proc.poll() is None:
                     now = time.monotonic()
-                    if not timed_out and now >= deadline:
+                    if (
+                        not cancelled
+                        and not timed_out
+                        and cancel_event is not None
+                        and cancel_event.is_set()
+                    ):
+                        cancelled = True
+                        _kill_process_group(pgid, proc)
+                        logger.warning("Tool %s cancelled mid-execution", tool_name)
+                        cleanup_deadline = time.monotonic() + _KILL_GRACE_SECONDS
+                    elif not timed_out and not cancelled and now >= deadline:
                         timed_out = True
                         _kill_process_group(pgid, proc)
                         logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
@@ -202,4 +216,5 @@ def run_tool(
         stderr=err_buf.decode(),
         truncated=truncated,
         timed_out=timed_out,
+        cancelled=cancelled,
     )

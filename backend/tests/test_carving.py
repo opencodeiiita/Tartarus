@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import time
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -671,10 +672,12 @@ def test_live_staging_guard_enforces_limits_while_tool_writes(
     limits = CarvingLimits(max_total_bytes=4096, max_file_count=5)
     invocations: list[list[str]] = []
     purged_mid_run = False
+    cancelled_mid_run = False
 
-    def _fake_run_tool(argv: list[str], **_kwargs) -> RunResult:
-        nonlocal purged_mid_run
+    def _fake_run_tool(argv: list[str], **kwargs) -> RunResult:
+        nonlocal purged_mid_run, cancelled_mid_run
         invocations.append(argv)
+        cancel_ev = kwargs.get("cancel_event")
         if argv[0] == "binwalk" and "-e" not in argv:
             return RunResult(
                 returncode=0,
@@ -687,19 +690,29 @@ def test_live_staging_guard_enforces_limits_while_tool_writes(
             stage = Path(argv[argv.index("-C") + 1])
             first = stage / "blob_0.bin"
             first.write_bytes(b"\x00" * 16_384)
-            # Wait briefly so the live staging watcher detects and purges mid-run.
+            # Wait briefly so the live staging watcher cancels and purges mid-run.
             for _ in range(25):
-                if not first.exists():
+                if cancel_ev is not None and cancel_ev.is_set():
+                    cancelled_mid_run = True
+                if not first.exists() and cancelled_mid_run:
                     purged_mid_run = True
                     break
                 time.sleep(0.02)
-            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+            return RunResult(
+                returncode=None if cancelled_mid_run else 0,
+                stdout="",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+                cancelled=cancelled_mid_run,
+            )
         return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
 
     monkeypatch.setattr("app.analyzers.carving.run_tool", _fake_run_tool)
     res = CarvingAnalyzer(limits=limits).run(
         AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
     )
+    assert cancelled_mid_run is True
     assert purged_mid_run is True
     assert res.status == "error"
     assert "exceeded" in res.summary.lower()
@@ -765,3 +778,76 @@ def test_clean_image_with_offset_zero_container_signature_returns_nothing(
     assert "PNG image" in res.output
     assert res.meta["binwalk"]["signature_count"] == 1
     assert res.meta["binwalk"]["signatures"][0]["offset"] == 0
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="run_tool uses POSIX process groups (os.set_blocking / os.killpg)",
+)
+def test_live_staging_guard_terminates_real_writer_and_stops_open_inode_writes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify live monitor kills the real writer process so open unlinked files stop growing."""
+    from app.utils.runner import run_tool as real_run_tool
+
+    img = tmp_path / "bomb.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"Z" * 32)
+    res_dir = tmp_path / "res"
+    pid_file = tmp_path / "writer.pid"
+    bytes_log = tmp_path / "written.log"
+    limits = CarvingLimits(max_total_bytes=8192, max_file_count=5)
+
+    writer_script = tmp_path / "writer.py"
+    writer_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "stage = pathlib.Path(sys.argv[1])\n"
+        "pid_file = pathlib.Path(sys.argv[2])\n"
+        "bytes_log = pathlib.Path(sys.argv[3])\n"
+        "pid_file.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "target = stage / 'open_flood.bin'\n"
+        "fh = open(target, 'wb', buffering=0)\n"
+        "total = 0\n"
+        "for _ in range(200):\n"
+        "    fh.write(b'A' * 4096)\n"
+        "    total += 4096\n"
+        "    bytes_log.write_text(str(total), encoding='utf-8')\n"
+        "    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+
+    def _routed_run_tool(argv: list[str], **kwargs) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(
+                returncode=0,
+                stdout="32 0x20 Zip archive data\n",
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        if argv[0] == "binwalk" and "-e" in argv:
+            stage = Path(argv[argv.index("-C") + 1])
+            return real_run_tool(
+                [sys.executable, str(writer_script), str(stage), str(pid_file), str(bytes_log)],
+                cwd=kwargs["cwd"],
+                timeout=kwargs["timeout"],
+                cancel_event=kwargs.get("cancel_event"),
+            )
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", _routed_run_tool)
+    res = CarvingAnalyzer(limits=limits).run(
+        AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
+    )
+
+    assert res.status == "error"
+    assert "exceeded" in res.summary.lower()
+    writer_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(writer_pid, 0)
+
+    written_at_exit = int(bytes_log.read_text(encoding="utf-8").strip())
+    # Must be stopped well short of the full 800 KiB loop (200 * 4096).
+    assert written_at_exit < 128 * 1024
+    time.sleep(0.1)
+    assert int(bytes_log.read_text(encoding="utf-8").strip()) == written_at_exit
+    assert not list(res_dir.glob("carving-stage-*"))

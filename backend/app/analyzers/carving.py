@@ -32,7 +32,9 @@ Security model and resource-limit rationale
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import inspect
 import os
 import re
 import stat
@@ -457,65 +459,63 @@ def _watch_staging_budget(
     stage_dir: Path,
     budget: _ExtractionBudget,
     stop_event: threading.Event,
+    cancel_event: threading.Event,
     *,
     max_staging_bytes: int,
     max_staging_files: int,
 ) -> None:
-    """Monitor *stage_dir* while an external tool writes and enforce limits live."""
+    """Monitor *stage_dir* via ``os.scandir`` and terminate the writer on limit breach."""
     max_entries = budget.limits.max_traversal_entries
     while not stop_event.is_set():
         staged_bytes = 0
         staged_files = 0
         entries = 0
         breach_reason: str | None = None
+        stack: list[Path] = [stage_dir]
 
-        for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
-            current = Path(dirpath)
-            safe_dirs: list[str] = []
-            for dname in dirnames:
-                entries += 1
-                if entries > max_entries:
-                    breach_reason = (
-                        f"Maximum staging traversal entries ({max_entries}) exceeded"
-                    )
-                    break
-                if not (current / dname).is_symlink():
-                    safe_dirs.append(dname)
-            dirnames[:] = safe_dirs
-            if breach_reason is not None:
-                break
-
-            for fname in filenames:
-                entries += 1
-                if entries > max_entries:
-                    breach_reason = (
-                        f"Maximum staging traversal entries ({max_entries}) exceeded"
-                    )
-                    break
-                fpath = current / fname
-                try:
-                    st = fpath.lstat()
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    staged_files += 1
-                    staged_bytes += st.st_size
-                    if staged_files > max_staging_files:
+        while stack and breach_reason is None:
+            current = stack.pop()
+            try:
+                it = os.scandir(current)
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    entries += 1
+                    if entries > max_entries:
                         breach_reason = (
-                            f"Maximum extracted file count ({budget.limits.max_file_count}) exceeded during tool write"
+                            f"Maximum staging traversal entries ({max_entries}) exceeded"
                         )
                         break
-                    if staged_bytes > max_staging_bytes:
-                        breach_reason = (
-                            f"Maximum total extracted bytes ({budget.limits.max_total_bytes}) exceeded during tool write"
-                        )
-                        break
-            if breach_reason is not None:
-                break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            staged_files += 1
+                            staged_bytes += st.st_size
+                            if staged_files > max_staging_files:
+                                breach_reason = (
+                                    f"Maximum extracted file count ({budget.limits.max_file_count}) exceeded during tool write"
+                                )
+                                break
+                            if staged_bytes > max_staging_bytes:
+                                breach_reason = (
+                                    f"Maximum total extracted bytes ({budget.limits.max_total_bytes}) exceeded during tool write"
+                                )
+                                break
+                    except OSError:
+                        continue
 
         if breach_reason is not None:
             if budget.limit_exceeded is None:
                 budget.limit_exceeded = breach_reason
+            # Signal run_tool() to kill the external process group BEFORE unlinking files
+            # so open deleted inodes cannot keep growing.
+            cancel_event.set()
             _purge_staging_files(stage_dir)
             return
 
@@ -613,10 +613,27 @@ def _ingest_staged_files(
                     existing["tools"].append(tool_name)
                 continue
 
-            copied = _stream_copy_with_budget(src_path, target, budget)
-            if copied is None:
+            # Move atomically on the same filesystem after single-pass hashing and budget check
+            # to avoid a redundant second read/write pass; fall back to streaming copy on EXDEV.
+            if not budget.can_start_file():
                 break
-            copied_sha256, copied_size = copied
+            if not budget.reserve_bytes(src_size, src_size):
+                break
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(src_path, target)
+                budget.file_count += 1
+                copied_sha256, copied_size = src_sha256, src_size
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    budget.total_bytes -= src_size
+                    budget.rejected_paths.append(str(src_path))
+                    continue
+                budget.total_bytes -= src_size
+                copied = _stream_copy_with_budget(src_path, target, budget)
+                if copied is None:
+                    break
+                copied_sha256, copied_size = copied
             rel_result_path = target.relative_to(result_dir).as_posix()
             seen_hashes[copied_sha256] = {
                 "tool": tool_name,
@@ -679,6 +696,7 @@ class CarvingAnalyzer(BaseAnalyzer):
         orig_size: int = 0,
     ) -> tuple[RunResult | None, str | None]:
         stop_event = threading.Event()
+        cancel_event = threading.Event()
         watcher: threading.Thread | None = None
         if stage_dir is not None and budget is not None:
             remaining_bytes = max(
@@ -691,7 +709,7 @@ class CarvingAnalyzer(BaseAnalyzer):
             )
             watcher = threading.Thread(
                 target=_watch_staging_budget,
-                args=(stage_dir, budget, stop_event),
+                args=(stage_dir, budget, stop_event, cancel_event),
                 kwargs={
                     "max_staging_bytes": remaining_bytes,
                     "max_staging_files": remaining_files,
@@ -700,7 +718,13 @@ class CarvingAnalyzer(BaseAnalyzer):
             )
             watcher.start()
         try:
-            proc = run_tool(argv, cwd=cwd, timeout=timeout)
+            kwargs: dict[str, Any] = {"cwd": cwd, "timeout": timeout}
+            sig_params = inspect.signature(run_tool).parameters
+            if "cancel_event" in sig_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            ):
+                kwargs["cancel_event"] = cancel_event
+            proc = run_tool(argv, **kwargs)
             return proc, None
         except FileNotFoundError:
             return None, f"{argv[0]} binary is not installed"
