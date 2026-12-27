@@ -7,7 +7,8 @@ tags: [steganography, forensics, file-carving, beginner]
 # File Carving
 
 ## What Is File Carving?
-File carving is a technique used to recover files directly from raw binary data. Unlike conventional file recovery methods, it does not depend on filenames or filesystem metadata, it is commonly used in digital forensics, data recovery and Capture the Flag (CTF) challenges, it can also help identify files hidden inside other files that appear normal when opened
+
+File carving is a technique used to recover files directly from raw binary data. Unlike conventional file recovery methods, it does not depend on filenames or filesystem metadata. It is commonly used in digital forensics, data recovery and Capture the Flag (CTF) challenges. It can also help identify files hidden inside other files that appear normal when opened.
 
 ## How It Works
 different file formats have recognizable byte signatures, sometimes called magic bytes, a file carving tool scans binary data to identify these signatures
