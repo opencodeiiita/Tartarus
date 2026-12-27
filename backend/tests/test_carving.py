@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -361,46 +362,188 @@ def test_file_count_bomb_caps_extracted_files(tmp_path: Path) -> None:
     assert sec.zip_bomb_blocked is True
 
 
-def test_live_watchdog_aborts_fast_writer_during_execution(tmp_path: Path) -> None:
-    watch_dir = tmp_path / "foremost-live-abort-token"
-    watch_dir.mkdir()
-    token = watch_dir.name
+def test_live_watchdog_aborts_fast_writer_without_killing_unrelated_process(tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX process groups and inotify watchdog are Linux-specific")
 
-    # Fast-writing child simulating runaway extraction exceeding 256 KiB.
+    watch_dir = tmp_path / "foremost-live-abort"
+    watch_dir.mkdir()
+    shared_token = "unrelated-sibling-shared-token"
+
+    # Unrelated sibling holding the same CLI token must never be terminated.
+    sibling = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)", shared_token],
+        start_new_session=True,
+    )
+
+    # Unthrottled fast-writing child simulating runaway extraction exceeding 256 KiB.
     writer_code = (
-        "import time; from pathlib import Path; "
+        "from pathlib import Path; "
         f"out = Path({str(watch_dir)!r}); "
         "chunk = b'Z' * 65536\n"
         "for i in range(500):\n"
         "    (out / f'dump_{i}.bin').write_bytes(chunk * 4)\n"
-        "    time.sleep(0.02)\n"
     )
 
     watchdog = _LiveQuotaWatchdog(
         watch_dir,
-        token=token,
         max_bytes=256 * 1024,
         max_files=500,
-        poll_interval=0.015,
+        poll_interval=0.002,
     )
-    # Include the unique directory token in argv so _kill_process_by_token finds this exact child on Linux.
     watchdog.start()
     try:
         proc = run_tool(
-            [sys.executable, "-c", writer_code, token],
+            [sys.executable, "-c", writer_code, shared_token],
             cwd=tmp_path,
             timeout=5.0,
+            on_spawn=watchdog.bind_pgid,
+            cancel_event=watchdog.cancel_event,
         )
     finally:
         watchdog.stop()
+        sibling_alive_after = sibling.poll() is None
+        sibling.terminate()
+        try:
+            sibling.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            sibling.kill()
+            sibling.wait(timeout=3)
 
+    assert sibling_alive_after is True
     assert watchdog.abort_reason is not None
     assert "limit exceeded" in watchdog.abort_reason
-    # Watchdog must trigger cleanly before all 500 x 256 KiB (125 MiB) are written.
+    # Watchdog must abort cleanly well before the full 500 x 256 KiB (125 MiB) burst completes.
     total_written, _, _ = carving_mod._measure_dir_usage(watch_dir)
     assert total_written < 10 * 1024 * 1024
-    if os.name != "nt":
-        assert proc.returncode != 0
+    assert proc.returncode != 0
+
+
+def test_aggregate_write_limit_enforces_peak_disk_usage(tmp_path: Path) -> None:
+    src = tmp_path / "payload.zip"
+    # Two 220 KiB entries = 440 KiB uncompressed total.
+    with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("part1.bin", b"A" * (220 * 1024))
+        zf.writestr("part2.bin", b"B" * (220 * 1024))
+
+    max_budget = 300 * 1024
+    stage_dir = tmp_path / "stage" / "zip_0"
+    stage_dir.mkdir(parents=True)
+    security = carving_mod.ExtractionSecurityState(
+        max_bytes=max_budget,
+        max_single_bytes=max_budget,
+        max_files=10,
+        max_depth=3,
+    )
+
+    artifacts = carving_mod._extract_archive_recursive(
+        src,
+        stage_dir,
+        "carving/zip_0",
+        security,
+        tool_label="binwalk",
+        depth=1,
+        origin_name="payload.zip",
+    )
+
+    assert len(artifacts) <= 2
+    assert security.zip_bomb_blocked is True
+    assert security.peak_disk_bytes <= max_budget
+    assert security.bytes_used <= max_budget
+    disk_bytes, _, _ = carving_mod._measure_dir_usage(stage_dir)
+    assert disk_bytes <= max_budget
+
+
+def test_audit_txt_rejects_symlink_and_caps_oversized_reads(tmp_path: Path) -> None:
+    foremost_dir = tmp_path / "foremost"
+    foremost_dir.mkdir()
+
+    # Case 1: symlink audit.txt pointing outside foremost_dir must be rejected.
+    secret_file = tmp_path / "outside_secret.txt"
+    secret_file.write_text("SECRET DATA\n", encoding="utf-8")
+    audit_path = foremost_dir / "audit.txt"
+    try:
+        audit_path.symlink_to(secret_file)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks require elevated privileges on this filesystem")
+
+    content, note = carving_mod._read_foremost_audit_bounded(foremost_dir)
+    assert content is None
+    assert note is not None and "symlink rejected" in note
+
+    # Case 2: oversized audit.txt is bounded to max_bytes and flags truncation.
+    audit_path.unlink()
+    audit_path.write_bytes(b"X" * 2048)
+    content, note = carving_mod._read_foremost_audit_bounded(foremost_dir, max_bytes=1024)
+    assert content is not None
+    assert len(content) == 1024
+    assert note is not None and "truncated at 1,024-byte limit" in note
+
+    # Case 3: valid audit.txt within limit succeeds without truncation note.
+    audit_path.write_text("Foremost version 1.5.7\n0:\t00000000.png\t100 B\n", encoding="utf-8")
+    content, note = carving_mod._read_foremost_audit_bounded(foremost_dir, max_bytes=1024)
+    assert note is None
+    assert content is not None and "Foremost version 1.5.7" in content
+
+
+def test_atomic_publish_failure_preserves_existing_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analyzer = CarvingAnalyzer()
+    final_dir = tmp_path / "carving"
+    final_dir.mkdir()
+    existing_file = final_dir / "keep.txt"
+    existing_file.write_text("previous-results", encoding="utf-8")
+
+    # Stage new results cleanly.
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    staged_file = stage_dir / "new.bin"
+    staged_file.write_bytes(b"NEW-PAYLOAD")
+    entries = [
+        carving_mod.CarvedArtifact(
+            rel_path="carving/new.bin",
+            tool="binwalk",
+            size=11,
+            sha256="0" * 64,
+        )
+    ]
+
+    # Failure during staging copy into pending dir must leave existing results untouched.
+    def _boom_copy(*args, **kwargs):
+        raise OSError("simulated disk full during staging copy")
+
+    monkeypatch.setattr(carving_mod.shutil, "copy2", _boom_copy)
+    with pytest.raises(OSError, match="simulated disk full"):
+        analyzer._publish_results(stage_dir, final_dir, entries)
+
+    assert existing_file.exists()
+    assert existing_file.read_text(encoding="utf-8") == "previous-results"
+    assert not (final_dir / "new.bin").exists()
+    monkeypatch.undo()
+
+    # Failure when replacing pending dir into final dir must roll back existing results.
+    real_replace = carving_mod.os.replace
+
+    def _fail_second_replace(src: Path | str, dst: Path | str) -> None:
+        if "pending-" in str(src):
+            raise OSError("simulated atomic swap failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(carving_mod.os, "replace", _fail_second_replace)
+    with pytest.raises(OSError, match="simulated atomic swap failure"):
+        analyzer._publish_results(stage_dir, final_dir, entries)
+
+    assert existing_file.exists()
+    assert existing_file.read_text(encoding="utf-8") == "previous-results"
+    assert not (final_dir / "new.bin").exists()
+    monkeypatch.undo()
+
+    # Clean run atomically replaces existing results with the newly staged file.
+    analyzer._publish_results(stage_dir, final_dir, entries)
+    assert not existing_file.exists()
+    assert (final_dir / "new.bin").read_bytes() == b"NEW-PAYLOAD"
 
 
 def test_invalid_path_and_timeout_handling(tmp_path: Path, monkeypatch) -> None:

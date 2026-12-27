@@ -8,7 +8,9 @@ import selectors
 import signal
 import subprocess
 import tempfile
+import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -98,11 +100,16 @@ def run_tool(
     cwd: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    on_spawn: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> RunResult:
     """Run an external CLI tool safely with shell=False, timeout kill, and output caps.
 
     Passwords and other secrets should be passed as separate items in ``argv``.
     Only the executable name (``argv[0]``) is logged, never the full argument list.
+    When supplied, ``on_spawn`` receives the spawned process-group ID immediately
+    after launch and ``cancel_event`` requests early process-group termination.
     """
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
@@ -121,12 +128,16 @@ def run_tool(
             cwd=workdir,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=dict(env) if env is not None else None,
             shell=False,
             start_new_session=True,
         )
         pgid = proc.pid
 
         try:
+            if on_spawn is not None:
+                on_spawn(pgid)
+
             assert proc.stdout is not None
             assert proc.stderr is not None
 
@@ -143,14 +154,24 @@ def run_tool(
             deadline = time.monotonic() + timeout
             cleanup_deadline: float | None = None
             timed_out = False
+            cancelled = False
 
             try:
                 while selector.get_map() or proc.poll() is None:
                     now = time.monotonic()
-                    if not timed_out and now >= deadline:
+                    if not timed_out and not cancelled and now >= deadline:
                         timed_out = True
                         _kill_process_group(pgid, proc)
                         logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
+                        cleanup_deadline = time.monotonic() + _KILL_GRACE_SECONDS
+                    elif (
+                        not timed_out
+                        and not cancelled
+                        and cancel_event is not None
+                        and cancel_event.is_set()
+                    ):
+                        cancelled = True
+                        _kill_process_group(pgid, proc)
                         cleanup_deadline = time.monotonic() + _KILL_GRACE_SECONDS
                     elif cleanup_deadline is not None and now >= cleanup_deadline:
                         break

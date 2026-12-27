@@ -192,3 +192,45 @@ def test_password_not_logged(caplog: pytest.LogCaptureFixture) -> None:
 
     assert result.returncode == 0
     assert secret not in caplog.text
+
+
+def test_on_spawn_and_cancel_event_terminates_only_target_group(tmp_path: Path) -> None:
+    import subprocess
+
+    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)", "shared-token"])
+    cancel_event = threading.Event()
+    spawned_pgids: list[int] = []
+    ready_file = tmp_path / "ready"
+
+    def on_spawn(pgid: int) -> None:
+        spawned_pgids.append(pgid)
+
+    def trigger_cancel() -> None:
+        deadline = time.monotonic() + 3.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancel_event.set()
+
+    target_code = (
+        f"from pathlib import Path; import time; "
+        f"Path({str(ready_file)!r}).write_text('1'); "
+        "time.sleep(15)"
+    )
+    t = threading.Thread(target=trigger_cancel, daemon=True)
+    t.start()
+    try:
+        result = run_tool(
+            [sys.executable, "-c", target_code, "shared-token"],
+            timeout=10.0,
+            on_spawn=on_spawn,
+            cancel_event=cancel_event,
+        )
+        t.join(timeout=2.0)
+        assert len(spawned_pgids) == 1
+        assert spawned_pgids[0] != unrelated.pid
+        assert result.timed_out is False
+        assert result.returncode != 0
+        assert unrelated.poll() is None
+    finally:
+        unrelated.kill()
+        unrelated.wait(timeout=2.0)
