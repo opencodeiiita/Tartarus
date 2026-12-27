@@ -877,6 +877,54 @@ def test_deep_scan_processes_one_plane_at_a_time_and_large_image(
     assert open_plane_count == 0
     assert res.meta["reconstruction"]["exact_vs_normalized"] is True
     assert res.meta["reconstruction"]["mismatch_count"] == 0
+    assert res.meta["reconstruction"]["mismatched_pixels"] == 0
+
+
+def test_deep_scan_reports_unique_mismatched_pixels_and_channel_count(
+    tmp_path: Path,
+) -> None:
+    from app.analyzers.bitplanes import _verify_reconstruction_from_staged
+
+    arr = np.zeros((8, 8, 4), dtype=np.uint8)
+    arr[:, :, 3] = 255
+    img_path = tmp_path / "tamper.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    BitPlanesAnalyzer().run(ctx)
+    bp_dir = ctx.result_dir / "bitplanes"
+
+    # Flip bit 0 on R, G, and B at ONE pixel (0, 0): 3 channel mismatches, 1 unique pixel.
+    for ch in ("r", "g", "b"):
+        plane_path = bp_dir / f"{ch}_bit_0.png"
+        with Image.open(plane_path) as im:
+            p_arr = np.array(im, dtype=bool)
+        p_arr[0, 0] = not p_arr[0, 0]
+        Image.fromarray(p_arr).save(plane_path)
+
+    recon = _verify_reconstruction_from_staged(arr, bp_dir)
+    assert recon["exact_vs_normalized"] is False
+    assert recon["mismatch_count"] == 3
+    assert recon["mismatched_pixels"] == 1
+    assert recon["max_abs_diff"] == 1
+
+
+def test_total_output_bytes_includes_manifest_and_every_published_file(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    arr = np.full((12, 12, 4), 170, dtype=np.uint8)
+    img_path = tmp_path / "bytes.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    res = BitPlanesAnalyzer().run(ctx)
+    disk_total = sum((ctx.result_dir / rel).stat().st_size for rel in res.files)
+    manifest = json.loads((ctx.result_dir / "bitplanes" / "manifest.json").read_text(encoding="utf-8"))
+
+    assert res.meta["total_output_bytes"] == disk_total
+    assert manifest["total_output_bytes"] == disk_total
 
 
 def test_streaming_and_in_memory_match_reference_across_strips_and_odd_width(

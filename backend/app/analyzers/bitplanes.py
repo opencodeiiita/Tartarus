@@ -1003,6 +1003,7 @@ def _verify_reconstruction_from_staged(
     total_values = total_pixels * 4
     mismatch_count = 0
     max_abs_diff = 0
+    pixel_mismatch_mask = np.zeros((height, width), dtype=bool)
     per_channel: dict[str, dict[str, Any]] = {}
 
     for ch_idx, ch_name in enumerate(CHANNELS):
@@ -1023,7 +1024,9 @@ def _verify_reconstruction_from_staged(
                 reconstructed[y0:y1].astype(np.int16)
                 - rgba[y0:y1, :, ch_idx].astype(np.int16)
             )
-            ch_mismatches += int(np.count_nonzero(diff))
+            nonzero = diff != 0
+            ch_mismatches += int(np.count_nonzero(nonzero))
+            pixel_mismatch_mask[y0:y1] |= nonzero
             if total_pixels > 0:
                 ch_max_diff = max(ch_max_diff, int(diff.max()))
 
@@ -1039,10 +1042,14 @@ def _verify_reconstruction_from_staged(
             "exact": ch_mismatches == 0,
         }
 
+    mismatched_pixels = int(np.count_nonzero(pixel_mismatch_mask))
+    del pixel_mismatch_mask
+
     return {
         "target_representation": "normalized_8bit_rgba",
         "total_pixels_compared": total_pixels,
         "total_channel_values_compared": total_values,
+        "mismatched_pixels": mismatched_pixels,
         "mismatch_count": mismatch_count,
         "max_abs_diff": max_abs_diff,
         "exact_vs_normalized": mismatch_count == 0,
@@ -1116,7 +1123,8 @@ def _format_output(
         lines.append("")
         lines.append(
             f"Deep reconstruction: exact={reconstruction['exact_vs_normalized']} "
-            f"(mismatches={reconstruction['mismatch_count']}/{reconstruction['total_channel_values_compared']}, "
+            f"(mismatched_pixels={reconstruction['mismatched_pixels']}/{reconstruction['total_pixels_compared']}, "
+            f"channel_mismatches={reconstruction['mismatch_count']}/{reconstruction['total_channel_values_compared']}, "
             f"max_abs_diff={reconstruction['max_abs_diff']})"
         )
 
@@ -1380,7 +1388,7 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                             "16-bit source normalized to 8-bit RGBA (tRNS compared before >>8)"
                         )
 
-                    total_bytes = full_bytes + preview_bytes + contact_bytes
+                    base_bytes = full_bytes + preview_bytes + contact_bytes
                     manifest_payload: dict[str, Any] = {
                         "source_filename": ctx.file_path.name,
                         "dimensions": {"width": width, "height": height},
@@ -1402,12 +1410,22 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                         "channel_summaries": channel_summaries,
                         "contact_sheet": "bitplanes/contact_sheet.png",
                         "reconstruction": reconstruction,
-                        "total_output_bytes": total_bytes,
+                        "total_output_bytes": base_bytes,
                     }
+                    manifest_bytes = 0
+                    encoded_manifest = b""
+                    for _ in range(3):
+                        total_bytes = base_bytes + manifest_bytes
+                        manifest_payload["total_output_bytes"] = total_bytes
+                        encoded_manifest = json.dumps(manifest_payload, indent=2).encode("utf-8")
+                        if len(encoded_manifest) == manifest_bytes:
+                            break
+                        manifest_bytes = len(encoded_manifest)
+                    total_bytes = base_bytes + len(encoded_manifest)
+                    manifest_payload["total_output_bytes"] = total_bytes
+                    encoded_manifest = json.dumps(manifest_payload, indent=2).encode("utf-8")
                     manifest_path = staged_bp_dir / "manifest.json"
-                    manifest_path.write_text(
-                        json.dumps(manifest_payload, indent=2), encoding="utf-8"
-                    )
+                    manifest_path.write_bytes(encoded_manifest)
 
                     _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
                     published = True

@@ -7,6 +7,8 @@ import ctypes
 import ctypes.wintypes
 import gc
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import tracemalloc
@@ -56,8 +58,26 @@ def _get_rss_bytes() -> tuple[int, int]:
     import resource
 
     usage = resource.getrusage(resource.RUSAGE_SELF)
-    peak = int(usage.ru_maxrss) * 1024
-    return peak, peak
+    # Linux ru_maxrss is in KiB; macOS (darwin) ru_maxrss is already in bytes.
+    peak = int(usage.ru_maxrss) if sys.platform == "darwin" else int(usage.ru_maxrss) * 1024
+
+    current = 0
+    if sys.platform.startswith("linux"):
+        try:
+            statm = Path("/proc/self/statm").read_text(encoding="utf-8").split()
+            current = int(statm[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, IndexError):
+            current = 0
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(os.getpid())], text=True
+            )
+            current = int(out.strip()) * 1024
+        except (OSError, ValueError, subprocess.SubprocessError):
+            current = 0
+
+    return current, peak
 
 
 def _mib(n: int) -> str:
