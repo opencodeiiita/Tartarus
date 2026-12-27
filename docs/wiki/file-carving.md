@@ -11,9 +11,12 @@ tags: [steganography, forensics, file-carving, beginner]
 File carving is a technique used to recover files directly from raw binary data. Unlike conventional file recovery methods, it does not depend on filenames or filesystem metadata. It is commonly used in digital forensics, data recovery and Capture the Flag (CTF) challenges. It can also help identify files hidden inside other files that appear normal when opened.
 
 ## How It Works
-different file formats have recognizable byte signatures, sometimes called magic bytes, a file carving tool scans binary data to identify these signatures
 
-After finding a possible signature, the tool determines the candidate file boundaries using format-specific information, such as headers, file sizes or end markers, the identified data is then extracted and checked to determine whether it forms a valid file, for example, an image may contain an embedded ZIP archive that is not visible when the image is opened normally. File carving can help locate and recover this archive
+Different file formats have recognizable byte signatures, sometimes called magic bytes. A file carving tool scans binary data to identify these signatures. For example, `50 4B 03 04` is the hexadecimal signature of a ZIP local file header.
+
+After finding a possible signature, the tool determines the candidate file boundaries using format-specific information, such as headers, file sizes or end markers. The identified data is then extracted and checked to determine whether it forms a valid file.
+
+For example, an image may contain an embedded ZIP archive that is not visible when the image is opened normally. File carving can help locate and recover this archive, as illustrated below.
 
 ```text
         Image containing an embedded file
