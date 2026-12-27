@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import ctypes.wintypes
 import gc
@@ -14,7 +15,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from app.analyzers.bitplanes import decompose
+from app.analyzers.base import AnalyzerContext
+from app.analyzers.bitplanes import BitPlanesAnalyzer
 
 
 def _get_rss_bytes() -> tuple[int, int]:
@@ -63,52 +65,59 @@ def _mib(n: int) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="100 MP bit-plane RSS benchmark")
+    parser.add_argument("--deep", action="store_true", help="Enable ctx.deep reconstruction")
+    args = parser.parse_args()
+
     width, height = 10_000, 10_000
     pixels = width * height
-    max_workers = min(6, os.cpu_count() or 4)
-    max_outstanding = max(1, min(max_workers, 4))
 
     gc.collect()
     baseline_rss, _ = _get_rss_bytes()
 
     rng = np.random.default_rng(20261225)
     raw = rng.integers(0, 256, size=(height, width, 4), dtype=np.uint8)
-    img = Image.fromarray(raw, mode="RGBA")
-    del raw
-    gc.collect()
-
-    after_gen_rss, _ = _get_rss_bytes()
-
-    tracemalloc.start()
-    started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="tartarus-100mp-") as tmp:
-        res = decompose(
-            img,
-            Path(tmp),
-            filename="100mp_high_entropy.png",
-            max_outstanding_jobs=max_outstanding,
+        tmp_path = Path(tmp)
+        src_path = tmp_path / "100mp_high_entropy.png"
+        Image.fromarray(raw, mode="RGBA").save(src_path, format="PNG", compress_level=1)
+        del raw
+        gc.collect()
+
+        after_gen_rss, _ = _get_rss_bytes()
+        out_dir = tmp_path / "results"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ctx = AnalyzerContext(
+            file_path=src_path,
+            result_dir=out_dir,
+            mime="image/png",
+            deep=args.deep,
         )
+        analyzer = BitPlanesAnalyzer()
+
+        tracemalloc.start()
+        started = time.monotonic()
+        res = analyzer.run(ctx)
         duration = time.monotonic() - started
         _, peak_py = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+        tracemalloc.stop()
 
-    img.close()
-    del img
     gc.collect()
     after_rss, peak_rss = _get_rss_bytes()
+    recon = res.meta.get("reconstruction")
 
-    print("=== 100 MP High-Entropy RGBA Benchmark ===")
+    print(f"=== 100 MP High-Entropy RGBA Benchmark (deep={args.deep}) ===")
     print(f"Input dimensions       : {width}x{height} ({pixels:,} pixels)")
     print("Input mode & dtype     : RGBA uint8")
     print(f"Raw RGBA buffer size   : {_mib(pixels * 4)} ({pixels * 4:,} bytes)")
-    print(f"Workers / max outst.   : {max_workers} workers / {max_outstanding} max outstanding jobs")
     print(f"Baseline RSS           : {_mib(baseline_rss)}")
     print(f"RSS after image gen    : {_mib(after_gen_rss)}")
     print(f"Peak RSS (OS)          : {_mib(peak_rss)}")
     print(f"RSS after cleanup      : {_mib(after_rss)}")
     print(f"Peak Python tracemalloc: {_mib(peak_py)}")
     print(f"Duration               : {duration:.2f}s")
-    print(f"Outputs / exact        : {len(res['all_files'])} files | exact={res['reconstruction']['exact_vs_normalized']}")
+    print(f"Status / Outputs       : {res.status} | {len(res.files)} files ({res.meta.get('total_output_bytes', 0):,} bytes)")
+    print(f"Reconstruction         : {recon['exact_vs_normalized'] if recon is not None else 'skipped (deep=False)'}")
 
 
 if __name__ == "__main__":

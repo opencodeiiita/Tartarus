@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 from filelock import FileLock, Timeout
-from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
@@ -649,28 +649,8 @@ def _build_bounded_contact_sheet(
     *,
     seeds: tuple[int, ...] = REMAP_SEEDS,
 ) -> int:
-    """Build a 5x8 contact sheet using only bounded <=112px thumbnails (zero full-res copies)."""
-    thumb_rgba, _ = _subsample_rgba(rgba, max_side=_THUMB_MAX_SIDE)
-    planes, rgb_lsb, remaps = _build_in_memory_views(thumb_rgba, seeds=seeds)
-
-    thumbs: dict[str, Image.Image] = {}
-    for ch in CHANNELS:
-        for bit in range(NUM_BITS):
-            key = f"{ch}_bit_{bit}"
-            thumbs[f"{ch.upper()}{bit}"] = ImageOps.contain(
-                planes[key].convert("RGB"),
-                (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-                method=Image.Resampling.NEAREST,
-            )
-    thumbs["RGB_LSB"] = ImageOps.contain(
-        rgb_lsb, (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE), method=Image.Resampling.NEAREST
-    )
-    for idx in range(len(seeds)):
-        thumbs[f"REMAP_{idx}"] = ImageOps.contain(
-            remaps[f"remap_{idx}"],
-            (_THUMB_MAX_SIDE, _THUMB_MAX_SIDE),
-            method=Image.Resampling.NEAREST,
-        )
+    """Build a 5x8 contact sheet directly in a single NumPy canvas (<=112px tiles)."""
+    thumb_rgba, (tw, th) = _subsample_rgba(rgba, max_side=_THUMB_MAX_SIDE)
 
     cell_w, cell_h = _THUMB_MAX_SIDE, _THUMB_MAX_SIDE
     label_h = 20
@@ -679,25 +659,42 @@ def _build_bounded_contact_sheet(
     rows = 5
     sheet_w = cols * cell_w + (cols + 1) * pad
     sheet_h = rows * (cell_h + label_h) + (rows + 1) * pad
-    sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 22, 28))
+
+    canvas = np.empty((sheet_h, sheet_w, 3), dtype=np.uint8)
+    canvas[:, :] = (18, 22, 28)
+
+    tiles: list[tuple[str, np.ndarray]] = []
+    for ch_idx, ch_name in enumerate(CHANNELS):
+        ch_arr = thumb_rgba[:, :, ch_idx]
+        for bit in range(NUM_BITS):
+            plane_bw = ((ch_arr >> bit) & 1) * np.uint8(255)
+            tiles.append(
+                (f"{ch_name.upper()}{bit}", np.repeat(plane_bw[:, :, None], 3, axis=2))
+            )
+
+    tiles.append(("RGB_LSB", (thumb_rgba[:, :, :3] & 1) * np.uint8(255)))
+    for idx, seed in enumerate(seeds):
+        tables = _build_remap_tables(seed, idx)
+        tiles.append((f"REMAP_{idx}", _apply_remap_slice(thumb_rgba, tables)))
+
+    offset_x = (cell_w - tw) // 2
+    offset_y = label_h + (cell_h - th) // 2
+    for idx, (_label, tile) in enumerate(tiles):
+        row = idx // cols
+        col = idx % cols
+        x0 = pad + col * (cell_w + pad) + offset_x
+        y0 = pad + row * (cell_h + label_h + pad) + offset_y
+        canvas[y0 : y0 + th, x0 : x0 + tw] = tile
+
+    sheet = Image.fromarray(canvas, mode="RGB")
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.load_default()
-
-    ordered_keys = (
-        [f"{ch.upper()}{bit}" for ch in CHANNELS for bit in range(NUM_BITS)]
-        + ["RGB_LSB"]
-        + [f"REMAP_{idx}" for idx in range(len(seeds))]
-    )
-    for idx, label in enumerate(ordered_keys):
+    for idx, (label, _tile) in enumerate(tiles):
         row = idx // cols
         col = idx % cols
         x0 = pad + col * (cell_w + pad)
         y0 = pad + row * (cell_h + label_h + pad)
         draw.text((x0 + 2, y0 + 2), label, fill=(220, 228, 238), font=font)
-        thumb = thumbs[label]
-        paste_x = x0 + (cell_w - thumb.width) // 2
-        paste_y = y0 + label_h + (cell_h - thumb.height) // 2
-        sheet.paste(thumb, (paste_x, paste_y))
 
     sheet.save(dest_path, format="PNG", compress_level=_DEFAULT_COMPRESS_LEVEL)
     return dest_path.stat().st_size
@@ -707,7 +704,7 @@ def _verify_reconstruction_from_staged(
     rgba: np.ndarray,
     staged_bp_dir: Path,
 ) -> dict[str, Any]:
-    """Deep-scan-only verification reconstructing 8-bit RGBA from saved bit-plane PNGs."""
+    """Deep-scan-only verification processing one decoded bit plane at a time."""
     height, width, _ = rgba.shape
     total_pixels = width * height
     total_values = total_pixels * 4
@@ -716,31 +713,30 @@ def _verify_reconstruction_from_staged(
     per_channel: dict[str, dict[str, Any]] = {}
 
     for ch_idx, ch_name in enumerate(CHANNELS):
-        # Load the 8 bit-plane arrays one channel at a time and compare in strips
-        # to avoid allocating a second full (H, W, 4) array.
-        plane_imgs = [
-            Image.open(staged_bp_dir / f"{ch_name}_bit_{bit}.png")
-            for bit in range(NUM_BITS)
-        ]
-        try:
-            plane_arrs = [np.asarray(im, dtype=np.uint8) for im in plane_imgs]
-        finally:
-            for im in plane_imgs:
-                im.close()
+        # Accumulate one decoded plane at a time so at most one plane array and
+        # one single-channel accumulator exist in memory simultaneously.
+        reconstructed = np.zeros((height, width), dtype=np.uint8)
+        for bit in range(NUM_BITS):
+            with Image.open(staged_bp_dir / f"{ch_name}_bit_{bit}.png") as im:
+                plane_arr = np.asarray(im, dtype=np.uint8)
+            reconstructed |= (plane_arr & 1) << bit
+            del plane_arr
 
         ch_mismatches = 0
         ch_max_diff = 0
         for y0 in range(0, height, _STRIP_ROWS):
             y1 = min(y0 + _STRIP_ROWS, height)
-            reconstructed = np.zeros((y1 - y0, width), dtype=np.uint8)
-            for bit in range(NUM_BITS):
-                reconstructed |= (plane_arrs[bit][y0:y1] & 1) << bit
             diff = np.abs(
-                reconstructed.astype(np.int16) - rgba[y0:y1, :, ch_idx].astype(np.int16)
+                reconstructed[y0:y1].astype(np.int16)
+                - rgba[y0:y1, :, ch_idx].astype(np.int16)
             )
             ch_mismatches += int(np.count_nonzero(diff))
             if total_pixels > 0:
                 ch_max_diff = max(ch_max_diff, int(diff.max()))
+
+        del reconstructed
+        if total_pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
+            gc.collect()
 
         mismatch_count += ch_mismatches
         max_abs_diff = max(max_abs_diff, ch_max_diff)

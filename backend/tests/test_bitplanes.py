@@ -816,3 +816,64 @@ def test_deep_scan_runs_reconstruction_verification(tmp_path: Path) -> None:
     manifest = json.loads((res_dir / "bitplanes" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["reconstruction"] == recon
     assert "Deep reconstruction: exact=True" in res.output
+
+
+def test_deep_scan_processes_one_plane_at_a_time_and_large_image(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify Deep Scan opens at most one bit-plane PNG at a time, even on >4096px images."""
+    import app.analyzers.bitplanes as bp_mod
+
+    arr = np.zeros((4200, 128, 4), dtype=np.uint8)
+    arr[::2, ::2, 0] = 0xAB
+    arr[:, :, 1] = 0x55
+    arr[:, :, 3] = 255
+    img_path = tmp_path / "tall_deep.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path, compress_level=1)
+
+    open_plane_count = 0
+    max_open_planes = 0
+    orig_open = bp_mod.Image.open
+
+    def _tracked_open(fp, *args, **kwargs):
+        im = orig_open(fp, *args, **kwargs)
+        name = Path(fp).name if isinstance(fp, (str, Path)) else ""
+        if "_bit_" not in name:
+            return im
+
+        class _TrackedPlane:
+            def __enter__(self):
+                nonlocal open_plane_count, max_open_planes
+                open_plane_count += 1
+                max_open_planes = max(max_open_planes, open_plane_count)
+                return im.__enter__()
+
+            def __exit__(self, *exc):
+                nonlocal open_plane_count
+                try:
+                    return im.__exit__(*exc)
+                finally:
+                    open_plane_count -= 1
+
+            def __getattr__(self, item):
+                return getattr(im, item)
+
+        return _TrackedPlane()
+
+    monkeypatch.setattr(bp_mod.Image, "open", _tracked_open)
+
+    res_dir = tmp_path / "results_tall"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    ctx = AnalyzerContext(
+        file_path=img_path,
+        result_dir=res_dir,
+        mime="image/png",
+        deep=True,
+        submission_id="sub-deep-tall",
+    )
+    res = BitPlanesAnalyzer().run(ctx)
+
+    assert max_open_planes == 1
+    assert open_plane_count == 0
+    assert res.meta["reconstruction"]["exact_vs_normalized"] is True
+    assert res.meta["reconstruction"]["mismatch_count"] == 0

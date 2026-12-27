@@ -1,4 +1,4 @@
-"""Reproducible benchmark suite for the Tartarus bit-plane decomposition engine.
+"""Reproducible benchmark suite for the Tartarus bit-plane analyzer.
 
 Timing runs execute *without* ``tracemalloc`` enabled so allocation-tracing
 overhead never skews wall-clock measurements. Peak Python heap usage is
@@ -22,7 +22,8 @@ import numpy as np
 import PIL
 from PIL import Image
 
-from app.analyzers.bitplanes import decompose
+from app.analyzers.base import AnalyzerContext, AnalyzerResult
+from app.analyzers.bitplanes import BitPlanesAnalyzer
 
 
 def _make_smooth_rgb(width: int, height: int) -> Image.Image:
@@ -51,10 +52,12 @@ def benchmark_timing(
     image: Image.Image,
     *,
     runs: int,
+    deep: bool = False,
 ) -> dict[str, Any]:
-    """Run ``decompose()`` ``runs`` times *without* ``tracemalloc`` enabled."""
+    """Run ``BitPlanesAnalyzer().run(ctx)`` ``runs`` times *without* ``tracemalloc``."""
     durations: list[float] = []
-    last_out: dict[str, Any] = {}
+    last_res: AnalyzerResult | None = None
+    analyzer = BitPlanesAnalyzer()
 
     with tempfile.TemporaryDirectory(prefix="tartarus-bench-time-") as tmp:
         tmp_path = Path(tmp)
@@ -65,23 +68,30 @@ def benchmark_timing(
         # Warmup (not recorded)
         warm_dir = tmp_path / "warmup"
         warm_dir.mkdir(parents=True, exist_ok=True)
-        with Image.open(src_path) as loaded:
-            loaded.load()
-            decompose(loaded, warm_dir, filename=src_path.name)
+        analyzer.run(
+            AnalyzerContext(
+                file_path=src_path,
+                result_dir=warm_dir,
+                mime="image/png",
+                deep=deep,
+            )
+        )
 
         for idx in range(runs):
             out_dir = tmp_path / f"run_{idx}"
             out_dir.mkdir(parents=True, exist_ok=True)
+            ctx = AnalyzerContext(
+                file_path=src_path,
+                result_dir=out_dir,
+                mime="image/png",
+                deep=deep,
+            )
             t0 = time.perf_counter()
-            with Image.open(src_path) as loaded:
-                loaded.load()
-                last_out = decompose(loaded, out_dir, filename=src_path.name)
+            last_res = analyzer.run(ctx)
             durations.append(time.perf_counter() - t0)
 
-        output_bytes = sum(
-            item["size_bytes"] for item in last_out["manifest"]["output_inventory"]
-        )
-
+    assert last_res is not None
+    recon = last_res.meta.get("reconstruction")
     return {
         "name": name,
         "dimensions": f"{image.width}x{image.height}",
@@ -91,27 +101,37 @@ def benchmark_timing(
         "median_s": round(statistics.median(durations), 3),
         "min_s": round(min(durations), 3),
         "max_s": round(max(durations), 3),
-        "output_count": len(last_out["all_files"]),
-        "output_bytes": output_bytes,
-        "preview_generated": last_out["manifest"]["preview_generated"],
-        "reconstruction_exact": last_out["reconstruction"]["exact_vs_normalized"],
+        "output_count": len(last_res.files),
+        "output_bytes": int(last_res.meta.get("total_output_bytes", 0)),
+        "preview_generated": bool(last_res.meta.get("previews_downscaled", False)),
+        "reconstruction_exact": recon["exact_vs_normalized"] if recon is not None else None,
     }
 
 
-def benchmark_memory(name: str, image: Image.Image) -> dict[str, Any]:
+def benchmark_memory(
+    name: str,
+    image: Image.Image,
+    *,
+    deep: bool = False,
+) -> dict[str, Any]:
     """Measure peak Python heap allocation separately using ``tracemalloc``."""
     gc.collect()
+    analyzer = BitPlanesAnalyzer()
     with tempfile.TemporaryDirectory(prefix="tartarus-bench-mem-") as tmp:
         tmp_path = Path(tmp)
         src_path = tmp_path / "input.png"
         image.save(src_path, format="PNG", compress_level=1)
         out_dir = tmp_path / "mem_run"
         out_dir.mkdir(parents=True, exist_ok=True)
+        ctx = AnalyzerContext(
+            file_path=src_path,
+            result_dir=out_dir,
+            mime="image/png",
+            deep=deep,
+        )
 
         tracemalloc.start()
-        with Image.open(src_path) as loaded:
-            loaded.load()
-            decompose(loaded, out_dir, filename=src_path.name)
+        analyzer.run(ctx)
         _cur, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
@@ -123,8 +143,9 @@ def benchmark_memory(name: str, image: Image.Image) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark Tartarus bit-plane engine")
+    parser = argparse.ArgumentParser(description="Benchmark Tartarus bit-plane analyzer")
     parser.add_argument("--runs", type=int, default=3, help="Timing iterations per case")
+    parser.add_argument("--deep", action="store_true", help="Enable ctx.deep reconstruction")
     args = parser.parse_args()
 
     print("Environment:")
@@ -133,7 +154,7 @@ def main() -> None:
     print(f"  NumPy  : {np.__version__}")
     print(f"  OS     : {platform.platform()}")
     print(f"  CPU    : {platform.processor() or 'unknown'} ({os.cpu_count() or 1} logical cores)")
-    print(f"  Runs   : {args.runs} uninstrumented timing runs (+ separate tracemalloc pass)")
+    print(f"  Runs   : {args.runs} uninstrumented timing runs (+ separate tracemalloc pass), deep={args.deep}")
     print()
 
     cases = [
@@ -145,7 +166,7 @@ def main() -> None:
 
     print("=== Uninstrumented Timing Results (tracemalloc disabled) ===")
     for label, img in cases:
-        res = benchmark_timing(label, img, runs=args.runs)
+        res = benchmark_timing(label, img, runs=args.runs, deep=args.deep)
         print(
             f"- {res['name']}: median={res['median_s']:.3f}s "
             f"(range {res['min_s']:.3f}s..{res['max_s']:.3f}s) | "
@@ -155,7 +176,7 @@ def main() -> None:
 
     print("\n=== Separate Memory Profiling (tracemalloc enabled) ===")
     for label, img in cases:
-        mem = benchmark_memory(label, img)
+        mem = benchmark_memory(label, img, deep=args.deep)
         print(f"- {mem['name']} ({mem['dimensions']}): peak_py_mem={mem['peak_py_mem_mib']:.2f} MiB")
 
 
