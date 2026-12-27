@@ -101,6 +101,7 @@ def run_tool(
     timeout: float = DEFAULT_TIMEOUT,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     on_spawn: Callable[[int], None] | None = None,
+    on_exit: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
     env: Mapping[str, str] | None = None,
 ) -> RunResult:
@@ -109,7 +110,8 @@ def run_tool(
     Passwords and other secrets should be passed as separate items in ``argv``.
     Only the executable name (``argv[0]``) is logged, never the full argument list.
     When supplied, ``on_spawn`` receives the spawned process-group ID immediately
-    after launch and ``cancel_event`` requests early process-group termination.
+    after launch, ``on_exit`` runs once child execution ends, and ``cancel_event``
+    requests early process-group termination.
     """
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
@@ -203,6 +205,8 @@ def run_tool(
                 _kill_process_group(pgid, proc)
             raise
         finally:
+            if on_exit is not None:
+                on_exit(pgid)
             if proc.stdout is not None:
                 proc.stdout.close()
             if proc.stderr is not None:

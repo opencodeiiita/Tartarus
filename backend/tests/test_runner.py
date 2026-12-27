@@ -211,6 +211,8 @@ def test_on_spawn_and_cancel_event_terminates_only_target_group(tmp_path: Path) 
             time.sleep(0.01)
         cancel_event.set()
 
+    exited_pgids: list[int] = []
+
     target_code = (
         f"from pathlib import Path; import time; "
         f"Path({str(ready_file)!r}).write_text('1'); "
@@ -223,10 +225,12 @@ def test_on_spawn_and_cancel_event_terminates_only_target_group(tmp_path: Path) 
             [sys.executable, "-c", target_code, "shared-token"],
             timeout=10.0,
             on_spawn=on_spawn,
+            on_exit=exited_pgids.append,
             cancel_event=cancel_event,
         )
         t.join(timeout=2.0)
         assert len(spawned_pgids) == 1
+        assert exited_pgids == spawned_pgids
         assert spawned_pgids[0] != unrelated.pid
         assert result.timed_out is False
         assert result.returncode != 0

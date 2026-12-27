@@ -590,18 +590,30 @@ class _LiveQuotaWatchdog:
         self._lock = threading.Lock()
         self._pgid: int | None = None
         self._killed = False
+        self._exited = False
+        self._final_scan_done = False
+        self._final_exceeded = False
         self._thread = threading.Thread(target=self._run, name="carving-quota-watchdog", daemon=True)
 
     def bind_pgid(self, pgid: int) -> None:
-        """Bind the exact spawned process-group ID; terminate immediately if already aborted."""
+        """Bind the active spawned process-group ID; terminate immediately if already aborted."""
         should_kill = False
         with self._lock:
+            if self._exited:
+                return
             self._pgid = pgid
             if self.abort_reason is not None and not self._killed:
                 self._killed = True
+                self._pgid = None
                 should_kill = True
         if should_kill:
             _terminate_process_group(pgid)
+
+    def mark_exited(self, _pgid: int | None = None) -> None:
+        """Disarm process-group signaling once the spawned child process exits."""
+        with self._lock:
+            self._exited = True
+            self._pgid = None
 
     def _trigger_abort(self, reason: str) -> None:
         pgid_to_kill: int | None = None
@@ -609,44 +621,60 @@ class _LiveQuotaWatchdog:
             if self.abort_reason is None:
                 self.abort_reason = reason
             self.cancel_event.set()
-            if self._pgid is not None and not self._killed:
+            if not self._exited and self._pgid is not None and not self._killed:
                 self._killed = True
                 pgid_to_kill = self._pgid
+                self._pgid = None
         if pgid_to_kill is not None:
             _terminate_process_group(pgid_to_kill)
 
-    def _check_usage(self) -> bool:
+    def _scan_violation(self) -> str | None:
+        """Measure staging directory without signaling any process group."""
         total_bytes, file_count, unsafe_entry = _measure_dir_usage(self.watch_dir)
         self.peak_bytes = max(self.peak_bytes, total_bytes)
         self.peak_files = max(self.peak_files, file_count)
 
         if unsafe_entry:
-            self._trigger_abort("Tool produced unsafe symlink or special file")
-            return True
+            return "Tool produced unsafe symlink or special file"
         if total_bytes > self.max_bytes:
-            self._trigger_abort(
-                f"Tool disk write limit exceeded ({total_bytes:,} > {self.max_bytes:,} bytes)"
-            )
-            return True
+            return f"Tool disk write limit exceeded ({total_bytes:,} > {self.max_bytes:,} bytes)"
         if file_count > self.max_files:
-            self._trigger_abort(
-                f"Tool output file count exceeded ({file_count} > {self.max_files})"
-            )
-            return True
-        return False
+            return f"Tool output file count exceeded ({file_count} > {self.max_files})"
+        return None
+
+    def _enforce_live_usage(self) -> bool:
+        """Check staging usage during active execution and kill the live process group if over."""
+        reason = self._scan_violation()
+        if reason is None:
+            return False
+        self._trigger_abort(reason)
+        return True
 
     def start(self) -> None:
         self._thread.start()
 
     def validate_final_usage(self) -> bool:
-        """Deterministically validate staging limits and final disk usage after child exit."""
-        exceeded = self._check_usage()
-        return exceeded or self.abort_reason is not None
+        """Run a single post-exit validation scan without signaling any process group."""
+        self.mark_exited()
+        if self._final_scan_done:
+            return self._final_exceeded
+
+        reason = self._scan_violation()
+        if reason is not None:
+            with self._lock:
+                if self.abort_reason is None:
+                    self.abort_reason = reason
+                self.cancel_event.set()
+
+        self._final_exceeded = reason is not None or self.abort_reason is not None
+        self._final_scan_done = True
+        return self._final_exceeded
 
     def stop(self) -> None:
+        """Stop the background monitor and drop the process-group reference without validating."""
+        self.mark_exited()
         self.stop_event.set()
         self._thread.join(timeout=1.5)
-        self.validate_final_usage()
 
     def _run(self) -> None:
         watcher = _InotifyTreeWatcher(self.watch_dir)
@@ -664,7 +692,9 @@ class _LiveQuotaWatchdog:
                 else:
                     if self.stop_event.wait(self.poll_interval):
                         break
-                if self._check_usage():
+                if self.stop_event.is_set():
+                    break
+                if self._enforce_live_usage():
                     return
         finally:
             if selector is not None:
@@ -1499,6 +1529,7 @@ class CarvingAnalyzer(BaseAnalyzer):
         )
         single_cap = min(security.max_single_bytes, security.max_bytes)
         argv = _build_foremost_argv(file_path, foremost_dir, single_cap)
+        proc: RunResult | None = None
         watchdog.start()
         try:
             proc = run_tool(
@@ -1506,22 +1537,23 @@ class CarvingAnalyzer(BaseAnalyzer):
                 cwd=cwd,
                 timeout=min(self.timeout, 30.0),
                 on_spawn=watchdog.bind_pgid,
+                on_exit=watchdog.mark_exited,
                 cancel_event=watchdog.cancel_event,
             )
         except FileNotFoundError:
             notes.append("foremost binary is unavailable")
-            return None, watchdog.abort_reason
         except OSError as exc:
             notes.append(f"foremost execution failed ({type(exc).__name__})")
-            return None, watchdog.abort_reason
         finally:
             watchdog.stop()
-            security.sync_peak_disk_bytes(watchdog.peak_bytes)
 
-        if watchdog.validate_final_usage():
-            security.sync_peak_disk_bytes(watchdog.peak_bytes)
+        exceeded = watchdog.validate_final_usage()
+        security.sync_peak_disk_bytes(watchdog.peak_bytes)
+        if exceeded:
             shutil.rmtree(foremost_dir, ignore_errors=True)
             return proc, watchdog.abort_reason
+        if proc is None:
+            return None, None
         if proc.returncode not in (0, None) and not proc.timed_out:
             notes.append(f"foremost exited with code {proc.returncode}")
         return proc, None

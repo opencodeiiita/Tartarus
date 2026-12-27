@@ -574,7 +574,7 @@ def test_fast_exiting_tool_exceeding_quota_is_rejected_post_exit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Ensure a fast writer that completes before the watchdog monitor wakes is caught post-exit.
+    # Ensure a fast writer is checked cleanly once post-exit without signaling stale PGIDs.
     class _DisabledInotify:
         def __init__(self, _root: Path) -> None:
             self.available = False
@@ -592,7 +592,26 @@ def test_fast_exiting_tool_exceeding_quota_is_rejected_post_exit(
     monkeypatch.setattr(carving_mod, "_InotifyTreeWatcher", _DisabledInotify)
     monkeypatch.setattr(carving_mod, "_WATCHDOG_POLL_INTERVAL", 5.0)
 
-    # 1. Direct fast-exiting child process via run_tool() + _LiveQuotaWatchdog.
+    terminated_pgids: list[int] = []
+    real_terminate = carving_mod._terminate_process_group
+
+    def _spy_terminate(pgid: int) -> None:
+        terminated_pgids.append(pgid)
+        real_terminate(pgid)
+
+    monkeypatch.setattr(carving_mod, "_terminate_process_group", _spy_terminate)
+
+    scan_calls = 0
+    real_measure = carving_mod._measure_dir_usage
+
+    def _spy_measure(root: Path) -> tuple[int, int, bool]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_measure(root)
+
+    monkeypatch.setattr(carving_mod, "_measure_dir_usage", _spy_measure)
+
+    # 1. Direct fast-exiting child via run_tool() + _LiveQuotaWatchdog.
     watch_dir = tmp_path / "fast_exit_watch"
     watch_dir.mkdir()
     fast_writer = (
@@ -612,17 +631,30 @@ def test_fast_exiting_tool_exceeding_quota_is_rejected_post_exit(
             cwd=tmp_path,
             timeout=5.0,
             on_spawn=watchdog.bind_pgid,
+            on_exit=watchdog.mark_exited,
             cancel_event=watchdog.cancel_event,
         )
     finally:
         watchdog.stop()
 
+    # stop() clears PGID and does not perform post-exit validation itself.
     assert proc.returncode == 0
+    assert watchdog._pgid is None
+    assert watchdog._exited is True
+    assert scan_calls == 0
+
+    # Post-exit validation runs a single scan, reuses its result, and never signals any PGID.
+    assert watchdog.validate_final_usage() is True
+    assert scan_calls == 1
+    assert watchdog.validate_final_usage() is True
+    assert scan_calls == 1
+    assert terminated_pgids == []
     assert watchdog.abort_reason is not None
     assert "limit exceeded" in watchdog.abort_reason
     assert watchdog.peak_bytes >= 300 * 1024
 
-    # 2. End-to-end CarvingAnalyzer.run() must reject oversized fast-exiting foremost output.
+    # 2. End-to-end CarvingAnalyzer.run() performs only a single final scan and rejects output.
+    scan_calls = 0
     img = _make_clean_png(tmp_path / "fast_quota.png")
     res_dir = tmp_path / "results_fast_quota"
 
@@ -644,6 +676,7 @@ def test_fast_exiting_tool_exceeding_quota_is_rejected_post_exit(
     monkeypatch.setattr(carving_mod, "DEFAULT_MAX_EXTRACTED_BYTES", 128 * 1024)
     result = CarvingAnalyzer().run(AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png"))
 
+    assert scan_calls == 1
     assert result.status == "found"
     assert result.files == []
     assert result.meta["security"]["live_quota_aborted"] is True
