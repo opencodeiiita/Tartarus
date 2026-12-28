@@ -8,7 +8,7 @@ tags: [steganography, forensics, polyglot, zip, beginner]
 
 ## What Is a Polyglot File?
 
-A **polyglot file** is a single file that is simultaneously valid in two or more completely different file formats. For example, a single `sample.png` or `photo.jpg` can open normally in an image viewer **and** open cleanly in `unzip` as a valid ZIP archive. Unlike ordinary trailing garbage, a polyglot works because different file parsers read from opposite ends or look for their own magic bytes at different offsets.
+A **polyglot file** is a single file that is valid in two or more different file formats. For example, a single `sample.png` or `photo.jpg` can open normally in an image viewer while still letting a ZIP tool extract embedded files. Opening cleanly is not always guaranteed: tolerant readers like `unzip` recover the contents while warning about extra leading bytes before the ZIP header, whereas stricter readers may reject the prefix. Unlike ordinary trailing garbage, a polyglot works because different file parsers read from opposite ends or look for their own magic bytes at different offsets.
 
 ## How It Works
 
@@ -34,7 +34,7 @@ In some advanced polyglots, payload bytes can even sit inside legitimate metadat
 
 ## Which Tartarus Tool Finds It?
 
-Tartarus detects and extracts polyglot payloads using the **Binwalk + Foremost Carving** analyzer (`carving`), backed by `binwalk` and `foremost` in the backend container. When an image-archive polyglot is uploaded, `binwalk` locates the embedded archive signature and safely extracts its contents inside an isolated staging directory with zip-slip and size protections, while `pngcheck` (`png_chunks`) also flags trailing bytes after `IEND` on PNGs.
+Tartarus currently includes the **`png_chunks`** analyzer (backed by `pngcheck`), which detects trailing data appended after `IEND` in PNG files. Full **Binwalk + Foremost** signature scanning and safe extraction for polyglot archives is upcoming (under development in Issue #193).
 
 ## Sources
 
