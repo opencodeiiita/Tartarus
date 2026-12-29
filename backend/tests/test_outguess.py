@@ -17,6 +17,7 @@ from PIL import Image
 from app.analyzers import AnalyzerContext, get_default_registry
 from app.analyzers.outguess import (
     _MAX_PREVIEW_CHARS,
+    MAX_EXTRACTED_BYTES,
     PRINTABLE_THRESHOLD,
     OutGuessAnalyzer,
     assess_extracted_bytes,
@@ -33,6 +34,7 @@ def _make_ctx(
     filename: str = "sample.jpg",
     content: bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9",
 ) -> AnalyzerContext:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     img = tmp_path / filename
     img.write_bytes(content)
     res_dir = tmp_path / "results"
@@ -435,6 +437,152 @@ def test_missing_output_file_returns_error(
     assert not (ctx.result_dir / "outguess").exists()
 
 
+def test_symlink_output_rejected_via_lstat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import stat
+
+    target = tmp_path / "sensitive.txt"
+    target.write_text("TARTARUS{must_not_read_symlink_target}", encoding="utf-8")
+
+    # 1. Non-regular directory output must be rejected before reading.
+    ctx_dir = _make_ctx(tmp_path / "dir_case")
+    monkeypatch.setattr(
+        "app.analyzers.outguess.run_tool",
+        lambda argv, cwd=None, timeout=30.0: (
+            Path(argv[-1]).mkdir(),
+            _ok_result(),
+        )[1],
+    )
+    dir_result = OutGuessAnalyzer().run(ctx_dir)
+    assert dir_result.status == "error"
+    assert "symlink or non-regular" in dir_result.summary.lower()
+    assert dir_result.files == []
+    assert not (ctx_dir.result_dir / "outguess").exists()
+
+    # 2. lstat() returning a symlink mode must reject before opening the target.
+    ctx_lnk = _make_ctx(tmp_path / "lnk_case")
+    extracted_paths: list[Path] = []
+    opened_extracted = 0
+    real_os_open = os.open
+
+    def guarded_open(path_arg, *args, **kwargs):
+        if Path(path_arg) in extracted_paths:
+            nonlocal opened_extracted
+            opened_extracted += 1
+        return real_os_open(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr("app.analyzers.outguess.os.open", guarded_open)
+
+    def fake_run_with_symlink(
+        argv: list[str], cwd=None, timeout: float = 30.0
+    ) -> RunResult:
+        out_path = Path(argv[-1])
+        extracted_paths.append(out_path)
+        try:
+            out_path.symlink_to(target)
+        except OSError:
+            # Windows without Developer Mode may disallow os.symlink; emulate symlink lstat.
+            out_path.write_bytes(b"TARTARUS{should_never_be_read}")
+            real_lstat = Path.lstat
+
+            def fake_lstat(self: Path):
+                st = real_lstat(self)
+                if self == out_path:
+                    return os.stat_result(
+                        (
+                            stat.S_IFLNK | 0o777,
+                            st.st_ino,
+                            st.st_dev,
+                            st.st_nlink,
+                            st.st_uid,
+                            st.st_gid,
+                            len(str(target)),
+                            st.st_atime,
+                            st.st_mtime,
+                            st.st_ctime,
+                        )
+                    )
+                return st
+
+            monkeypatch.setattr(Path, "lstat", fake_lstat)
+        return _ok_result()
+
+    monkeypatch.setattr("app.analyzers.outguess.run_tool", fake_run_with_symlink)
+
+    lnk_result = OutGuessAnalyzer().run(ctx_lnk)
+    assert lnk_result.status == "error"
+    assert "symlink" in lnk_result.summary.lower()
+    assert lnk_result.files == []
+    assert "must_not_read_symlink_target" not in lnk_result.output
+    assert opened_extracted == 0
+    assert not (ctx_lnk.result_dir / "outguess").exists()
+    assert not _temp_entries(ctx_lnk.result_dir)
+
+
+def test_oversized_output_rejected_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    assert MAX_EXTRACTED_BYTES == 16 * 1024 * 1024
+    limit = 64
+    monkeypatch.setattr("app.analyzers.outguess.MAX_EXTRACTED_BYTES", limit)
+
+    # Exact limit succeeds.
+    ctx_ok = _make_ctx(tmp_path / "exact_limit")
+    exact_payload = b"A" * limit
+    monkeypatch.setattr(
+        "app.analyzers.outguess.run_tool",
+        lambda argv, cwd=None, timeout=30.0: (
+            Path(argv[-1]).write_bytes(exact_payload),
+            _ok_result(),
+        )[1],
+    )
+    ok_res = OutGuessAnalyzer().run(ctx_ok)
+    assert ok_res.status == "found"
+    assert ok_res.files == ["outguess/payload.txt"]
+    assert ok_res.meta["size_bytes"] == limit
+
+    # Over limit is rejected via lstat().st_size before opening/reading bytes.
+    ctx_big = _make_ctx(tmp_path / "over_limit")
+    extracted_paths: list[Path] = []
+    opened_extracted = 0
+    real_os_open = os.open
+
+    def guarded_open(path_arg, *args, **kwargs):
+        if Path(path_arg) in extracted_paths:
+            nonlocal opened_extracted
+            opened_extracted += 1
+        return real_os_open(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr("app.analyzers.outguess.os.open", guarded_open)
+
+    def fake_run_oversized(
+        argv: list[str], cwd=None, timeout: float = 30.0
+    ) -> RunResult:
+        out_path = Path(argv[-1])
+        out_path.write_bytes(b"B" * (limit + 1))
+        extracted_paths.append(out_path)
+        return _ok_result()
+
+    monkeypatch.setattr("app.analyzers.outguess.run_tool", fake_run_oversized)
+
+    big_res = OutGuessAnalyzer().run(ctx_big)
+    assert big_res.status == "error"
+    assert "limit" in big_res.summary.lower()
+    assert big_res.files == []
+    assert big_res.meta["reason"] == "output_too_large"
+    assert big_res.meta["size_bytes"] == limit + 1
+    assert big_res.meta["max_bytes"] == limit
+    assert opened_extracted == 0
+    assert not (ctx_big.result_dir / "outguess").exists()
+    assert not _temp_entries(ctx_big.result_dir)
+
+
 def test_timeout_returns_timeout_status(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -517,7 +665,9 @@ def test_password_is_redacted_from_output_errors_and_logs(
 # --- Real outguess binary integration tests (runs when outguess is installed) ---
 
 
-@pytest.mark.skipif(shutil.which("outguess") is None, reason="outguess is not installed")
+@pytest.mark.skipif(
+    shutil.which("outguess") is None, reason="outguess is not installed"
+)
 def test_real_outguess_text_with_and_without_password(tmp_path: Path) -> None:
     import subprocess
 
@@ -530,7 +680,15 @@ def test_real_outguess_text_with_and_without_password(tmp_path: Path) -> None:
 
     stego_pw = tmp_path / "stego_pw.jpg"
     proc_pw = subprocess.run(
-        ["outguess", "-k", "hunter2", "-d", str(payload_file), str(cover), str(stego_pw)],
+        [
+            "outguess",
+            "-k",
+            "hunter2",
+            "-d",
+            str(payload_file),
+            str(cover),
+            str(stego_pw),
+        ],
         capture_output=True,
         check=True,
     )
@@ -556,7 +714,9 @@ def test_real_outguess_text_with_and_without_password(tmp_path: Path) -> None:
     assert res_pw.files == ["outguess/payload.txt"]
     assert "hunter2" not in res_pw.summary
     assert "hunter2" not in res_pw.output
-    assert (tmp_path / "res_pw" / "outguess" / "payload.txt").read_bytes() == secret_text
+    assert (
+        tmp_path / "res_pw" / "outguess" / "payload.txt"
+    ).read_bytes() == secret_text
 
     res_nopw = OutGuessAnalyzer().run(
         AnalyzerContext(
@@ -568,7 +728,9 @@ def test_real_outguess_text_with_and_without_password(tmp_path: Path) -> None:
     )
     assert res_nopw.status == "found"
     assert res_nopw.files == ["outguess/payload.txt"]
-    assert (tmp_path / "res_nopw" / "outguess" / "payload.txt").read_bytes() == secret_text
+    assert (
+        tmp_path / "res_nopw" / "outguess" / "payload.txt"
+    ).read_bytes() == secret_text
 
     # Clean cover / wrong keys must never report found (even if outguess exits 0 with noise).
     for wrong_pw in (None, "wrong-key-1", "wrong-key-2"):
@@ -584,7 +746,9 @@ def test_real_outguess_text_with_and_without_password(tmp_path: Path) -> None:
         assert res_clean.files == []
 
 
-@pytest.mark.skipif(shutil.which("outguess") is None, reason="outguess is not installed")
+@pytest.mark.skipif(
+    shutil.which("outguess") is None, reason="outguess is not installed"
+)
 def test_real_outguess_binary_zip_and_corrupt_jpeg(tmp_path: Path) -> None:
     import subprocess
 

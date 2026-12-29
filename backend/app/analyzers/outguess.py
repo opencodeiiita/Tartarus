@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import codecs
+import errno
+import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISLNK, S_ISREG
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
@@ -17,6 +19,7 @@ from app.utils.runner import run_tool
 # Calibrated against OutGuess 0.4 rc=0 false extractions on random/wrong-key inputs
 # (~38.3% uniform ASCII density; observed max 39.6%) vs genuine text (95-100%).
 PRINTABLE_THRESHOLD = 0.85
+MAX_EXTRACTED_BYTES = 16 * 1024 * 1024
 _MIN_TEXT_BYTES = 4
 _MIN_NON_WHITESPACE_CHARS = 3
 _MIN_PRINTABLE_RUN = 3
@@ -253,16 +256,13 @@ def _is_no_payload_stderr(stderr: str) -> bool:
     return any(marker in lowered for marker in _NO_PAYLOAD_MARKERS)
 
 
-def _read_text_preview(path: Path, secret: str | None) -> str | None:
-    """Read a bounded UTF-8 text prefix, redacting secrets before truncation."""
+def _format_text_preview(data: bytes, secret: str | None) -> str | None:
+    """Decode a bounded UTF-8 text prefix, redacting secrets before truncation."""
     secret_bytes = secret.encode("utf-8") if secret else b""
-    max_read = (_MAX_PREVIEW_CHARS * 4) + len(secret_bytes)
+    max_slice = (_MAX_PREVIEW_CHARS * 4) + len(secret_bytes)
 
-    with path.open("rb") as handle:
-        raw_bytes = handle.read(max_read + 1)
-
-    truncated = len(raw_bytes) > max_read
-    raw_bytes = raw_bytes[:max_read]
+    truncated = len(data) > max_slice
+    raw_bytes = data[:max_slice]
     if b"\x00" in raw_bytes:
         return None
 
@@ -276,6 +276,87 @@ def _read_text_preview(path: Path, secret: str | None) -> str | None:
     if len(text) > _MAX_PREVIEW_CHARS or truncated:
         return f"{text[:_MAX_PREVIEW_CHARS]}\n... (truncated)"
     return text
+
+
+def _oversized_result(size_bytes: int, max_bytes: int) -> AnalyzerResult:
+    """Build a consistent error result when extracted output exceeds *max_bytes*."""
+    return AnalyzerResult(
+        status="error",
+        summary=(
+            f"OutGuess extracted output exceeded the {max_bytes:,}-byte limit "
+            f"({size_bytes:,} bytes)"
+        ),
+        meta={
+            "reason": "output_too_large",
+            "size_bytes": size_bytes,
+            "max_bytes": max_bytes,
+        },
+    )
+
+
+def _validate_and_read_extracted(
+    path: Path,
+    max_bytes: int,
+) -> tuple[bytes | None, AnalyzerResult | None]:
+    """Validate via lstat() and read a regular non-symlink file within *max_bytes*."""
+    try:
+        out_stat = path.lstat()
+    except FileNotFoundError:
+        return None, AnalyzerResult(
+            status="error",
+            summary="OutGuess reported success but produced no output file",
+        )
+    except OSError:
+        return None, AnalyzerResult(
+            status="error",
+            summary="Unable to inspect extracted outguess output",
+        )
+
+    if S_ISLNK(out_stat.st_mode) or not S_ISREG(out_stat.st_mode):
+        return None, AnalyzerResult(
+            status="error",
+            summary="OutGuess produced a symlink or non-regular output file",
+        )
+
+    if out_stat.st_size > max_bytes:
+        return None, _oversized_result(out_stat.st_size, max_bytes)
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, AnalyzerResult(
+                status="error",
+                summary="OutGuess produced a symlink or non-regular output file",
+            )
+        return None, AnalyzerResult(
+            status="error",
+            summary="Unable to open extracted outguess output",
+        )
+
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd_stat = os.fstat(handle.fileno())
+            if not S_ISREG(fd_stat.st_mode):
+                return None, AnalyzerResult(
+                    status="error",
+                    summary="OutGuess produced a symlink or non-regular output file",
+                )
+            if fd_stat.st_size > max_bytes:
+                return None, _oversized_result(fd_stat.st_size, max_bytes)
+
+            extracted = handle.read(max_bytes + 1)
+    except OSError:
+        return None, AnalyzerResult(
+            status="error",
+            summary="Unable to read extracted outguess output",
+        )
+
+    if len(extracted) > max_bytes:
+        return None, _oversized_result(len(extracted), max_bytes)
+
+    return extracted, None
 
 
 def _build_argv(input_path: str, output_path: str, password: str | None) -> list[str]:
@@ -353,19 +434,13 @@ class OutGuessAnalyzer(BaseAnalyzer):
                     output=_redact(proc.stderr or proc.stdout, ctx.password),
                 )
 
-            if not tmp_out.is_file():
-                return AnalyzerResult(
-                    status="error",
-                    summary="OutGuess reported success but produced no output file",
-                )
-
-            try:
-                extracted = tmp_out.read_bytes()
-            except OSError:
-                return AnalyzerResult(
-                    status="error",
-                    summary="Unable to read extracted outguess output",
-                )
+            extracted, read_error = _validate_and_read_extracted(
+                tmp_out,
+                max_bytes=MAX_EXTRACTED_BYTES,
+            )
+            if read_error is not None:
+                return read_error
+            assert extracted is not None
 
             assessment = assess_extracted_bytes(extracted)
             if not assessment.meaningful:
@@ -419,7 +494,7 @@ class OutGuessAnalyzer(BaseAnalyzer):
                 },
             )
 
-        preview = _read_text_preview(final_path, ctx.password)
+        preview = _format_text_preview(extracted, ctx.password)
         output_lines = [
             "Extracted text payload successfully.",
             "",
