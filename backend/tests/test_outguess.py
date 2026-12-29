@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import random
@@ -156,11 +157,15 @@ def test_extract_with_password_and_exact_argv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx = _make_ctx(tmp_path, password="my secret key")
+    ctx = _make_ctx(tmp_path, password="my secret key", filename="deadbeef.bin")
     captured_argv: list[str] = []
+    staged_bytes: bytes | None = None
 
     def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        nonlocal staged_bytes
         captured_argv.extend(argv)
+        staged_in = Path(argv[-2])
+        staged_bytes = staged_in.read_bytes()
         out_path = Path(argv[-1])
         out_path.write_bytes(b"TARTARUS{outguess_pw_ok}\n")
         return _ok_result()
@@ -171,8 +176,12 @@ def test_extract_with_password_and_exact_argv(
 
     assert captured_argv[0] == "outguess"
     assert captured_argv[1:4] == ["-k", "my secret key", "-r"]
-    assert captured_argv[4] == str(ctx.file_path.resolve())
-    assert Path(captured_argv[5]).parent.parent == ctx.result_dir
+    staged_path = Path(captured_argv[4])
+    out_path = Path(captured_argv[5])
+    assert staged_path.suffix == ".jpg"
+    assert staged_path.parent == out_path.parent
+    assert out_path.parent.parent == ctx.result_dir
+    assert staged_bytes == ctx.file_path.read_bytes()
     assert len(captured_argv) == 6
 
     assert result.status == "found"
@@ -204,10 +213,12 @@ def test_extract_without_password_omits_k_flag(
 
     assert "-k" not in captured_argv
     assert captured_argv[:2] == ["outguess", "-r"]
-    assert captured_argv[2] == str(ctx.file_path.resolve())
+    assert Path(captured_argv[2]).suffix == ".jpg"
+    assert Path(captured_argv[2]).parent == Path(captured_argv[3]).parent
     assert len(captured_argv) == 4
     assert result.status == "found"
     assert result.files == ["outguess/payload.txt"]
+    assert not _temp_entries(ctx.result_dir)
 
 
 # --- Printable, empty, and garbage detection ---
@@ -732,18 +743,120 @@ def test_real_outguess_text_with_and_without_password(tmp_path: Path) -> None:
         tmp_path / "res_nopw" / "outguess" / "payload.txt"
     ).read_bytes() == secret_text
 
-    # Clean cover / wrong keys must never report found (even if outguess exits 0 with noise).
+    # Wrong passwords or missing password against password-protected stego image.
     for wrong_pw in (None, "wrong-key-1", "wrong-key-2"):
-        res_clean = OutGuessAnalyzer().run(
+        res_dir = tmp_path / f"res_stego_wrong_{wrong_pw or 'none'}"
+        res_wrong = OutGuessAnalyzer().run(
             AnalyzerContext(
-                file_path=cover,
-                result_dir=tmp_path / f"res_clean_{wrong_pw or 'none'}",
+                file_path=stego_pw,
+                result_dir=res_dir,
                 mime="image/jpeg",
                 password=wrong_pw,
             )
         )
+        assert res_wrong.status == "nothing"
+        assert res_wrong.files == []
+        assert "TARTARUS{real_outguess_text_verified}" not in res_wrong.output
+        assert not _temp_entries(res_dir)
+
+    # Clean cover image with and without passwords must also report nothing.
+    for cover_pw in (None, "wrong-key-1"):
+        res_dir = tmp_path / f"res_cover_{cover_pw or 'none'}"
+        res_clean = OutGuessAnalyzer().run(
+            AnalyzerContext(
+                file_path=cover,
+                result_dir=res_dir,
+                mime="image/jpeg",
+                password=cover_pw,
+            )
+        )
         assert res_clean.status == "nothing"
         assert res_clean.files == []
+        assert not _temp_entries(res_dir)
+
+
+@pytest.mark.skipif(
+    shutil.which("outguess") is None, reason="outguess is not installed"
+)
+def test_real_outguess_extracts_worker_sha256_bin_uploads(tmp_path: Path) -> None:
+    import subprocess
+
+    cover = tmp_path / "cover.jpg"
+    _create_real_jpeg(cover)
+
+    secret_text = b"TARTARUS{worker_bin_upload_verified}\n"
+    payload_file = tmp_path / "secret.txt"
+    payload_file.write_bytes(secret_text)
+
+    stego_pw_jpg = tmp_path / "stego_pw.jpg"
+    subprocess.run(
+        [
+            "outguess",
+            "-k",
+            "hunter2",
+            "-d",
+            str(payload_file),
+            str(cover),
+            str(stego_pw_jpg),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    stego_pw_bytes = stego_pw_jpg.read_bytes()
+    stego_pw_bin = tmp_path / f"{hashlib.sha256(stego_pw_bytes).hexdigest()}.bin"
+    stego_pw_bin.write_bytes(stego_pw_bytes)
+
+    res_pw_dir = tmp_path / "res_pw_bin"
+    res_pw = OutGuessAnalyzer().run(
+        AnalyzerContext(
+            file_path=stego_pw_bin,
+            result_dir=res_pw_dir,
+            mime="image/jpeg",
+            password="hunter2",
+        )
+    )
+    assert res_pw.status == "found"
+    assert res_pw.files == ["outguess/payload.txt"]
+    assert (res_pw_dir / "outguess" / "payload.txt").read_bytes() == secret_text
+    assert not _temp_entries(res_pw_dir)
+
+    stego_nopw_jpg = tmp_path / "stego_nopw.jpg"
+    subprocess.run(
+        ["outguess", "-d", str(payload_file), str(cover), str(stego_nopw_jpg)],
+        capture_output=True,
+        check=True,
+    )
+    stego_nopw_bytes = stego_nopw_jpg.read_bytes()
+    stego_nopw_bin = tmp_path / f"{hashlib.sha256(stego_nopw_bytes).hexdigest()}.bin"
+    stego_nopw_bin.write_bytes(stego_nopw_bytes)
+
+    res_nopw_dir = tmp_path / "res_nopw_bin"
+    res_nopw = OutGuessAnalyzer().run(
+        AnalyzerContext(
+            file_path=stego_nopw_bin,
+            result_dir=res_nopw_dir,
+            mime="image/jpeg",
+            password=None,
+        )
+    )
+    assert res_nopw.status == "found"
+    assert res_nopw.files == ["outguess/payload.txt"]
+    assert (res_nopw_dir / "outguess" / "payload.txt").read_bytes() == secret_text
+    assert not _temp_entries(res_nopw_dir)
+
+    # Wrong password on passworded .bin upload must return nothing cleanly.
+    res_wrong_dir = tmp_path / "res_wrong_bin"
+    res_wrong = OutGuessAnalyzer().run(
+        AnalyzerContext(
+            file_path=stego_pw_bin,
+            result_dir=res_wrong_dir,
+            mime="image/jpeg",
+            password="wrong-key",
+        )
+    )
+    assert res_wrong.status == "nothing"
+    assert res_wrong.files == []
+    assert not _temp_entries(res_wrong_dir)
 
 
 @pytest.mark.skipif(

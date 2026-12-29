@@ -392,14 +392,29 @@ class OutGuessAnalyzer(BaseAnalyzer):
             )
 
         ctx.result_dir.mkdir(parents=True, exist_ok=True)
-        input_path = str(ctx.file_path.resolve())
 
         with tempfile.TemporaryDirectory(
             prefix="outguess-",
             dir=ctx.result_dir,
         ) as tmp_dir:
-            tmp_out = Path(tmp_dir) / "extracted"
-            argv = _build_argv(input_path, str(tmp_out.resolve()), ctx.password)
+            tmp_root = Path(tmp_dir)
+            # OutGuess 0.4 selects its JPEG decoder strictly by filename suffix (.jpg/.JPG),
+            # failing with "Unknown data type" on worker <sha256>.bin or .jpeg inputs.
+            staged_input = tmp_root / "input.jpg"
+            try:
+                shutil.copyfile(ctx.file_path, staged_input)
+            except OSError:
+                return AnalyzerResult(
+                    status="error",
+                    summary="Unable to stage uploaded JPEG file for outguess",
+                )
+
+            tmp_out = tmp_root / "extracted"
+            argv = _build_argv(
+                str(staged_input.resolve()),
+                str(tmp_out.resolve()),
+                ctx.password,
+            )
 
             try:
                 proc = run_tool(argv, cwd=ctx.result_dir, timeout=self.timeout)
