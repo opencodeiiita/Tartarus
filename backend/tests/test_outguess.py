@@ -301,6 +301,45 @@ def test_meaningful_utf8_and_threshold_boundaries(
     assert "Café résumé" in result.output
 
 
+def test_multibyte_utf8_and_nul_terminator_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 3-character / 9-byte UTF-8 payload satisfies _MIN_TEXT_BYTES=4 byte floor.
+    cjk_payload = "秘密鍵".encode()
+    assert len(cjk_payload) == 9
+    cjk_assessment = assess_extracted_bytes(cjk_payload)
+    assert cjk_assessment.meaningful is True
+    assert cjk_assessment.kind == "text"
+    assert cjk_assessment.size_bytes == 9
+
+    # Single trailing C NUL is accepted for text detection while embedded NULs fail.
+    nul_terminated = b"flag{hello}\x00"
+    nul_assessment = assess_extracted_bytes(nul_terminated)
+    assert nul_assessment.meaningful is True
+    assert nul_assessment.kind == "text"
+    assert nul_assessment.size_bytes == len(nul_terminated)
+
+    assert assess_extracted_bytes(b"flag\x00hello").meaningful is False
+    assert assess_extracted_bytes(b"flag{hello}\x00\x00").meaningful is False
+    assert assess_extracted_bytes(b"\x00").meaningful is False
+
+    # Preserves original trailing-NUL file bytes on disk while still showing preview.
+    ctx = _make_ctx(tmp_path)
+    monkeypatch.setattr(
+        "app.analyzers.outguess.run_tool",
+        lambda argv, cwd=None, timeout=30.0: (
+            Path(argv[-1]).write_bytes(nul_terminated),
+            _ok_result(),
+        )[1],
+    )
+    res = OutGuessAnalyzer().run(ctx)
+    assert res.status == "found"
+    assert res.files == ["outguess/payload.txt"]
+    assert "flag{hello}" in res.output
+    assert (ctx.result_dir / "outguess" / "payload.txt").read_bytes() == nul_terminated
+
+
 # --- Binary payload signatures ---
 
 

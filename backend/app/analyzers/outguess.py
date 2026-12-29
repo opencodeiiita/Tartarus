@@ -171,6 +171,11 @@ def _count_printable_units[T](
     return ratio, total, non_ws, max_run
 
 
+def _strip_trailing_nul(data: bytes) -> bytes:
+    """Ignore a single C-style trailing NUL terminator without masking embedded NULs."""
+    return data[:-1] if data.endswith(b"\x00") else data
+
+
 def _measure_printable_text(data: bytes) -> tuple[float, int, int, int]:
     """Measure printable proportion over decoded UTF-8 chars or raw bytes."""
     if b"\x00" not in data:
@@ -207,7 +212,8 @@ def assess_extracted_bytes(data: bytes) -> ExtractionAssessment:
         )
 
     signature = detect_binary_signature(data)
-    ratio, units, non_ws, max_run = _measure_printable_text(data)
+    text_data = _strip_trailing_nul(data)
+    ratio, _units, non_ws, max_run = _measure_printable_text(text_data)
 
     if signature is not None:
         return ExtractionAssessment(
@@ -220,8 +226,8 @@ def assess_extracted_bytes(data: bytes) -> ExtractionAssessment:
         )
 
     if (
-        b"\x00" not in data
-        and units >= _MIN_TEXT_BYTES
+        b"\x00" not in text_data
+        and len(text_data) >= _MIN_TEXT_BYTES
         and non_ws >= _MIN_NON_WHITESPACE_CHARS
         and max_run >= _MIN_PRINTABLE_RUN
         and ratio >= PRINTABLE_THRESHOLD
@@ -260,9 +266,10 @@ def _format_text_preview(data: bytes, secret: str | None) -> str | None:
     """Decode a bounded UTF-8 text prefix, redacting secrets before truncation."""
     secret_bytes = secret.encode("utf-8") if secret else b""
     max_slice = (_MAX_PREVIEW_CHARS * 4) + len(secret_bytes)
+    content_len = len(data) - 1 if data.endswith(b"\x00") else len(data)
 
-    truncated = len(data) > max_slice
-    raw_bytes = data[:max_slice]
+    truncated = content_len > max_slice
+    raw_bytes = data[: min(content_len, max_slice)]
     if b"\x00" in raw_bytes:
         return None
 
