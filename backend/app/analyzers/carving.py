@@ -45,9 +45,15 @@ DEFAULT_MAX_EXTRACTED_FILES = 100
 DEFAULT_MAX_RECURSION_DEPTH = 3
 DEFAULT_MAX_RAW_CARVED_FILES = 150
 DEFAULT_MAX_AUDIT_BYTES = 1024 * 1024  # 1 MiB cap for foremost audit.txt
+DEFAULT_MAX_COMPRESSION_RATIO = 100.0
+DEFAULT_COMPRESSION_RATIO_FLOOR_BYTES = 64 * 1024
+DEFAULT_MAX_ARCHIVE_SCAN_ENTRIES = 1000
+DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000
+MAX_OUTPUT_CHARS = 65_536
+MAX_META_LIST_ITEMS = 200
 _STREAM_CHUNK_BYTES = 65_536
 _WATCHDOG_POLL_INTERVAL = 0.002
-_MAX_SIGNATURES_SHOWN = 200
+_MAX_SIGNATURES_SHOWN = 2000
 _ZLIB_PROBE_MAX_BYTES = 65_536
 
 _BINWALK_LINE_RE = re.compile(r"^\s*(\d+)\s+(0x[0-9A-Fa-f]+)\s+(.+?)\s*$")
@@ -133,6 +139,7 @@ class ExtractionSecurityState:
     max_single_bytes: int
     max_files: int
     max_depth: int
+    max_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO
     bytes_used: int = 0
     live_disk_bytes: int = 0
     peak_disk_bytes: int = 0
@@ -708,8 +715,9 @@ def _stream_copy_bounded(
     security: ExtractionSecurityState,
     *,
     label: str,
+    compressed_size: int | None = None,
 ) -> tuple[int, str]:
-    """Stream *src* into *dest_path* checking aggregate write-time budgets per chunk."""
+    """Stream *src* into *dest_path* checking aggregate write-time budgets and ratio per chunk."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     digest = hashlib.sha256()
@@ -723,6 +731,17 @@ def _stream_copy_bounded(
                         f"{label}: single file exceeds {security.max_single_bytes:,}-byte limit"
                     )
                     raise _ExtractionBudgetError
+                if (
+                    compressed_size is not None
+                    and compressed_size > 0
+                    and next_written > DEFAULT_COMPRESSION_RATIO_FLOOR_BYTES
+                ):
+                    ratio = next_written / compressed_size
+                    if ratio > security.max_ratio:
+                        security.record_bomb_stop(
+                            f"{label}: compression ratio {ratio:.1f}:1 exceeds {security.max_ratio:.0f}:1 limit"
+                        )
+                        raise _ExtractionBudgetError
                 security.reserve_disk_bytes(len(chunk), label)
                 try:
                     out_fh.write(chunk)
@@ -877,7 +896,12 @@ def _extract_zip(
         return artifacts
 
     with zf:
-        for info in zf.infolist():
+        for scanned_entries, info in enumerate(zf.infolist(), start=1):
+            if scanned_entries > DEFAULT_MAX_ARCHIVE_SCAN_ENTRIES:
+                security.record_bomb_stop(
+                    f"{origin_name}: archive entry count exceeds {DEFAULT_MAX_ARCHIVE_SCAN_ENTRIES}"
+                )
+                break
             if info.is_dir():
                 continue
             if _is_zip_info_unsafe_link(info):
@@ -906,11 +930,25 @@ def _extract_zip(
                     f"{info.filename}: declared size exceeds remaining byte budget"
                 )
                 break
+            if (
+                info.compress_size > 0
+                and info.file_size > DEFAULT_COMPRESSION_RATIO_FLOOR_BYTES
+                and (info.file_size / info.compress_size) > security.max_ratio
+            ):
+                ratio = info.file_size / info.compress_size
+                security.record_bomb_stop(
+                    f"{info.filename}: declared compression ratio {ratio:.1f}:1 exceeds {security.max_ratio:.0f}:1 limit"
+                )
+                break
 
             try:
                 with zf.open(info, "r") as member_stream:
                     size, digest = _stream_copy_bounded(
-                        member_stream, target, security, label=info.filename
+                        member_stream,
+                        target,
+                        security,
+                        label=info.filename,
+                        compressed_size=info.compress_size,
                     )
             except _ExtractionBudgetError:
                 break
@@ -950,7 +988,14 @@ def _extract_tar(
     artifacts: list[CarvedArtifact] = []
     try:
         with tarfile.open(archive_path, "r:*") as tf:
-            for member in tf.getmembers():
+            scanned_entries = 0
+            while (member := tf.next()) is not None:
+                scanned_entries += 1
+                if scanned_entries > DEFAULT_MAX_ARCHIVE_SCAN_ENTRIES:
+                    security.record_bomb_stop(
+                        f"{origin_name}: tar entry count exceeds {DEFAULT_MAX_ARCHIVE_SCAN_ENTRIES}"
+                    )
+                    break
                 if member.isdir():
                     continue
                 if member.issym() or member.islnk() or not member.isreg():
@@ -1000,7 +1045,7 @@ def _extract_tar(
                 if _detect_archive_suffix(target) is not None:
                     sub = f"nested_{security.files_written}"
                     nested_queue.append((target, sub, member.name))
-    except (tarfile.TarError, OSError):
+    except (tarfile.TarError, OSError, EOFError, lzma.LZMAError, zlib.error):
         return artifacts
     return artifacts
 
@@ -1034,9 +1079,17 @@ def _extract_single_compressed(
 
     opener = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}[suffix]
     try:
+        comp_size = archive_path.stat().st_size
+    except OSError:
+        comp_size = None
+    try:
         with opener(archive_path, "rb") as stream:
             size, digest = _stream_copy_bounded(
-                stream, target, security, label=inner_name
+                stream,
+                target,
+                security,
+                label=inner_name,
+                compressed_size=comp_size,
             )
     except _ExtractionBudgetError:
         return []
@@ -1080,6 +1133,88 @@ def _png_iend_end_offset(file_path: Path) -> int | None:
     return None
 
 
+def _find_zip_exact_end(zip_path: Path) -> int | None:
+    """Locate the first valid ZIP End-of-Central-Directory boundary in *zip_path*."""
+    try:
+        file_size = zip_path.stat().st_size
+    except OSError:
+        return None
+    if file_size < 22:
+        return None
+
+    eocd_sig = b"PK\x05\x06"
+    overlap = b""
+    base_offset = 0
+    try:
+        with zip_path.open("rb") as fh:
+            while chunk := fh.read(_STREAM_CHUNK_BYTES):
+                window = overlap + chunk
+                start_idx = 0
+                while True:
+                    found = window.find(eocd_sig, start_idx)
+                    if found == -1:
+                        break
+                    pos = base_offset - len(overlap) + found
+                    if pos + 22 <= file_size:
+                        if found + 22 <= len(window):
+                            eocd = window[found : found + 22]
+                        else:
+                            cur = fh.tell()
+                            fh.seek(pos)
+                            eocd = fh.read(22)
+                            fh.seek(cur)
+                        if len(eocd) == 22:
+                            (
+                                disk_num,
+                                cd_disk,
+                                _disk_entries,
+                                total_entries,
+                                cd_size,
+                                cd_offset,
+                                comment_len,
+                            ) = struct.unpack("<HHHHIIH", eocd[4:22])
+                            end_pos = pos + 22 + comment_len
+                            if (
+                                disk_num == 0
+                                and cd_disk == 0
+                                and end_pos <= file_size
+                                and cd_offset + cd_size <= pos
+                            ):
+                                cd_ok = total_entries == 0
+                                if not cd_ok and cd_size >= 4:
+                                    cur = fh.tell()
+                                    fh.seek(cd_offset)
+                                    cd_magic = fh.read(4)
+                                    fh.seek(cur)
+                                    cd_ok = cd_magic == b"PK\x01\x02"
+                                if cd_ok:
+                                    return end_pos
+                    start_idx = found + 4
+                base_offset += len(chunk)
+                overlap = window[-21:]
+    except OSError:
+        return None
+    return None
+
+
+def _trim_zip_to_first_archive(
+    dest_path: Path,
+    size: int,
+    digest: str,
+    security: ExtractionSecurityState,
+) -> tuple[int, str]:
+    """Trim concatenated trailing data beyond the first valid ZIP EOCD boundary."""
+    exact_end = _find_zip_exact_end(dest_path)
+    if exact_end is None or exact_end >= size or exact_end <= 0:
+        return size, digest
+    with dest_path.open("r+b") as fh:
+        fh.truncate(exact_end)
+    surplus = size - exact_end
+    security.release_disk_bytes(surplus)
+    security.bytes_used = max(0, security.bytes_used - surplus)
+    return _sha256_file(dest_path)
+
+
 def _carve_binwalk_offset_stream(
     source_path: Path,
     sig: BinwalkSignature,
@@ -1111,7 +1246,7 @@ def _carve_binwalk_offset_stream(
         return None
 
     if is_zip:
-        # Locate actual Zip slice `[sig.offset:]` safely in bounded bytes.
+        # Locate actual Zip slice `[sig.offset:]` safely in bounded bytes, then trim beyond EOCD.
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with source_path.open("rb") as fh:
@@ -1121,6 +1256,7 @@ def _carve_binwalk_offset_stream(
                 )
         except _ExtractionBudgetError:
             return None
+        size, digest = _trim_zip_to_first_archive(dest_path, size, digest, security)
         try:
             with zipfile.ZipFile(dest_path, "r"):
                 pass
@@ -1140,23 +1276,40 @@ def _carve_binwalk_offset_stream(
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         decompressor = zlib.decompressobj()
         written = 0
+        comp_bytes = 0
         digest = hashlib.sha256()
         try:
             with source_path.open("rb") as src_fh, dest_path.open("wb") as out_fh:
                 src_fh.seek(sig.offset)
                 while not decompressor.eof:
-                    comp_chunk = src_fh.read(_STREAM_CHUNK_BYTES)
-                    if not comp_chunk:
-                        break
+                    if decompressor.unconsumed_tail:
+                        in_buf = decompressor.unconsumed_tail
+                    else:
+                        comp_chunk = src_fh.read(_STREAM_CHUNK_BYTES)
+                        if not comp_chunk:
+                            break
+                        comp_bytes += len(comp_chunk)
+                        in_buf = comp_chunk
                     max_step = min(
                         _ZLIB_PROBE_MAX_BYTES,
                         security.remaining_bytes + 1,
                         max(1, security.max_single_bytes - written + 1),
                     )
-                    plain = decompressor.decompress(comp_chunk, max_length=max_step)
-                    if written + len(plain) > security.max_single_bytes:
+                    plain = decompressor.decompress(in_buf, max_length=max_step)
+                    next_written = written + len(plain)
+                    if next_written > security.max_single_bytes:
                         security.record_bomb_stop(
                             f"zlib stream at offset {sig.offset} exceeds single-file cap"
+                        )
+                        raise _ExtractionBudgetError
+                    if (
+                        comp_bytes > 0
+                        and next_written > DEFAULT_COMPRESSION_RATIO_FLOOR_BYTES
+                        and (next_written / comp_bytes) > security.max_ratio
+                    ):
+                        ratio = next_written / comp_bytes
+                        security.record_bomb_stop(
+                            f"zlib stream at offset {sig.offset}: compression ratio {ratio:.1f}:1 exceeds {security.max_ratio:.0f}:1 limit"
                         )
                         raise _ExtractionBudgetError
                     if plain:
@@ -1167,7 +1320,7 @@ def _carve_binwalk_offset_stream(
                             security.release_disk_bytes(len(plain))
                             raise
                         digest.update(plain)
-                        written += len(plain)
+                        written = next_written
                         security.bytes_used += len(plain)
             if not decompressor.eof or written == 0:
                 dest_path.unlink(missing_ok=True)
@@ -1226,33 +1379,49 @@ def _format_carving_report(
     tool_notes: list[str],
 ) -> str:
     """Render readable signature table, audit notes, security status, and merged files."""
+    shown_sigs = signatures[:MAX_META_LIST_ITEMS]
+    shown_audit = audit_entries[:MAX_META_LIST_ITEMS]
+    shown_artifacts = artifacts[:MAX_META_LIST_ITEMS]
+
     lines = [
         f"File: {filename} ({orig_size:,} bytes, sha256={orig_sha256[:16]}...)",
         "",
         "=== Binwalk Signature Scan ===",
     ]
-    if signatures:
+    if shown_sigs:
         lines.append(f"{'DECIMAL':<12} {'HEXADECIMAL':<14} DESCRIPTION")
-        for sig in signatures:
+        for sig in shown_sigs:
             lines.append(f"{sig.offset:<12} {sig.hex_offset:<14} {sig.description}")
+        if len(signatures) > len(shown_sigs):
+            lines.append(
+                f"... ({len(signatures) - len(shown_sigs)} more binwalk signatures omitted)"
+            )
     else:
         lines.append("No signatures reported.")
 
     lines.extend(["", "=== Foremost Carving Audit ==="])
-    if audit_entries:
-        for entry in audit_entries:
+    if shown_audit:
+        for entry in shown_audit:
             suffix = " [ignored: container self-match]" if entry.filename in skipped_self_matches else ""
             lines.append(
                 f"#{entry.num} {entry.filename} | {entry.size_text} | offset={entry.offset}{suffix}"
+            )
+        if len(audit_entries) > len(shown_audit):
+            lines.append(
+                f"... ({len(audit_entries) - len(shown_audit)} more audit entries omitted)"
             )
     else:
         lines.append("No carved entries in audit.txt.")
 
     lines.extend(["", "=== Merged Carved & Extracted Files ==="])
-    if artifacts:
+    if shown_artifacts:
         lines.append(f"{'TOOL':<18} {'SIZE':>10} {'SHA-256':<64} PATH")
-        for art in artifacts:
+        for art in shown_artifacts:
             lines.append(f"{art.tool:<18} {art.size:>10} {art.sha256:<64} {art.rel_path}")
+        if len(artifacts) > len(shown_artifacts):
+            lines.append(
+                f"... ({len(artifacts) - len(shown_artifacts)} more files omitted)"
+            )
     else:
         lines.append("No embedded files carved.")
 
@@ -1261,7 +1430,8 @@ def _format_carving_report(
         f"Extracted bytes: {security.bytes_used:,} / {security.max_bytes:,} | "
         f"Peak disk: {security.peak_disk_bytes:,} / {security.max_bytes:,} | "
         f"Files: {len(artifacts)} / {security.max_files} | "
-        f"Max depth: {security.max_depth}"
+        f"Max depth: {security.max_depth} | "
+        f"Max ratio: {security.max_ratio:.0f}:1"
     )
     if security.zip_slip_blocked or security.symlink_blocked:
         lines.append(
@@ -1275,7 +1445,11 @@ def _format_carving_report(
     for note in tool_notes:
         lines.append(f"Note: {note}")
 
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    if len(text) > MAX_OUTPUT_CHARS:
+        marker = f"\n... [output truncated to {MAX_OUTPUT_CHARS} chars]\n"
+        return text[: MAX_OUTPUT_CHARS - len(marker)] + marker
+    return text
 
 
 @register_analyzer
@@ -1449,8 +1623,10 @@ class CarvingAnalyzer(BaseAnalyzer):
                     "hex_offset": s.hex_offset,
                     "description": s.description,
                 }
-                for s in signatures
+                for s in signatures[:MAX_META_LIST_ITEMS]
             ],
+            "binwalk_signatures_total": len(signatures),
+            "binwalk_signatures_truncated": len(signatures) > MAX_META_LIST_ITEMS,
             "foremost_audit": [
                 {
                     "num": e.num,
@@ -1459,9 +1635,12 @@ class CarvingAnalyzer(BaseAnalyzer):
                     "offset": e.offset,
                     "comment": e.comment,
                 }
-                for e in audit_entries
+                for e in audit_entries[:MAX_META_LIST_ITEMS]
             ],
-            "extracted_files": [art.to_meta() for art in merged],
+            "foremost_audit_total": len(audit_entries),
+            "foremost_audit_truncated": len(audit_entries) > MAX_META_LIST_ITEMS,
+            "extracted_files": [art.to_meta() for art in merged[:MAX_META_LIST_ITEMS]],
+            "output_truncated": len(output) >= MAX_OUTPUT_CHARS,
             "security": {
                 "max_extracted_bytes": security.max_bytes,
                 "extracted_bytes": security.bytes_used,
@@ -1469,6 +1648,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                 "max_files": security.max_files,
                 "file_count": len(merged),
                 "max_depth": security.max_depth,
+                "max_compression_ratio": security.max_ratio,
                 "zip_slip_blocked": security.zip_slip_blocked,
                 "symlink_blocked": security.symlink_blocked,
                 "zip_bomb_blocked": security.zip_bomb_blocked,
@@ -1603,9 +1783,42 @@ class CarvingAnalyzer(BaseAnalyzer):
         if not foremost_dir.exists() or foremost_dir.is_symlink() or not foremost_dir.is_dir():
             return
         foremost_resolved = foremost_dir.resolve()
-        candidates = sorted(
-            p for p in foremost_dir.rglob("*") if p.name != "audit.txt"
-        )
+        candidates: list[Path] = []
+        scanned_entries = 0
+        for root_str, dir_names, file_names in os.walk(foremost_dir, followlinks=False):
+            root_path = Path(root_str)
+            safe_dirs: list[str] = []
+            for dname in sorted(dir_names):
+                scanned_entries += 1
+                if scanned_entries > DEFAULT_MAX_TRAVERSAL_ENTRIES:
+                    security.record_bomb_stop(
+                        f"foremost traversal limit ({DEFAULT_MAX_TRAVERSAL_ENTRIES}) exceeded"
+                    )
+                    break
+                dpath = root_path / dname
+                try:
+                    dst_stat = dpath.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(dst_stat.st_mode):
+                    security.record_blocked("symlink", f"foremost directory symlink ignored: {dname}")
+                    continue
+                safe_dirs.append(dname)
+            dir_names[:] = safe_dirs
+            if scanned_entries > DEFAULT_MAX_TRAVERSAL_ENTRIES:
+                break
+            for fname in sorted(file_names):
+                if fname == "audit.txt":
+                    continue
+                scanned_entries += 1
+                if scanned_entries > DEFAULT_MAX_TRAVERSAL_ENTRIES:
+                    security.record_bomb_stop(
+                        f"foremost traversal limit ({DEFAULT_MAX_TRAVERSAL_ENTRIES}) exceeded"
+                    )
+                    break
+                candidates.append(root_path / fname)
+            if scanned_entries > DEFAULT_MAX_TRAVERSAL_ENTRIES:
+                break
         # Pass 1: move valid unique carved files into carved_stage and delete raw duplicates/self-matches
         # before archive inflation so foremost_dir cannot double workspace peak disk usage.
         staged_archives: list[tuple[Path, str, str]] = []
@@ -1672,6 +1885,8 @@ class CarvingAnalyzer(BaseAnalyzer):
 
             os.replace(cand, dest_path)
             security.bytes_used += size
+            if _detect_archive_suffix(dest_path) == ".zip":
+                size, digest = _trim_zip_to_first_archive(dest_path, size, digest, security)
             security.files_written += 1
             entry = audit_by_name.get(cand.name)
             if entry is not None:

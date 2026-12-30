@@ -685,11 +685,237 @@ def test_fast_exiting_tool_exceeding_quota_is_rejected_post_exit(
     assert not (res_dir / "carving").exists()
 
 
-def test_zip_sample_discovery_includes_vyomvyas_and_all_json_entries() -> None:
+def test_zip_sample_discovery_includes_all_json_entries() -> None:
     names = {p.name for p in ZIP_SAMPLES}
-    assert "VyomVyas4765.jpg" in names
-    assert "s4meer-dev.png" in names
-    assert len(ZIP_SAMPLES) >= 5
+    for expected in (
+        "Taskmaster-afk.jpg",
+        "sauravkrsingh19.png",
+        "tejasv01.png",
+        "SK-boolean.jpg",
+        "VyomVyas4765.jpg",
+        "riddhilahoti-12.png",
+        "s4meer-dev.png",
+    ):
+        assert expected in names
+    assert len(ZIP_SAMPLES) >= 7
+
+
+def test_consecutive_appended_zips_both_extract_without_skipping(
+    tmp_path: Path, monkeypatch
+) -> None:
+    host_png = _make_clean_png(tmp_path / "two_zips_host.png")
+    zip1 = _make_zip_bytes([("alpha.txt", b"TARTARUS{first_zip_alpha}", None)])
+    zip2 = _make_zip_bytes([("beta.txt", b"TARTARUS{second_zip_beta}", None)])
+    off1 = host_png.stat().st_size
+    off2 = off1 + len(zip1)
+
+    polyglot = tmp_path / "consecutive_zips.png"
+    polyglot.write_bytes(host_png.read_bytes() + zip1 + zip2)
+
+    def _dual_zip_tools(argv: list[str], **_kw) -> RunResult:
+        tool = Path(argv[0]).name
+        if tool == "prlimit" and "--" in argv:
+            argv = argv[argv.index("--") + 1 :]
+            tool = Path(argv[0]).name
+        if tool == "binwalk":
+            stdout = (
+                "\nDECIMAL       HEXADECIMAL     DESCRIPTION\n"
+                "--------------------------------------------------------------------------------\n"
+                "0             0x0             PNG image, 32 x 32, 8-bit/color RGBA\n"
+                f"{off1:<14}{hex(off1):<16}Zip archive data, at least v2.0 to extract, name: alpha.txt\n"
+                f"{off2:<14}{hex(off2):<16}Zip archive data, at least v2.0 to extract, name: beta.txt\n"
+            )
+            return RunResult(returncode=0, stdout=stdout, stderr="", truncated=False, timed_out=False)
+        if tool == "foremost":
+            out_dir = Path(argv[argv.index("-o") + 1])
+            (out_dir / "zip").mkdir(parents=True, exist_ok=True)
+            # Foremost commonly carves from the first ZIP header to EOF, swallowing the second ZIP.
+            (out_dir / "zip" / "00000001.zip").write_bytes(zip1 + zip2)
+            (out_dir / "audit.txt").write_text(
+                f"0:\t00000000.png\t1 KB\t0\t\n1:\t00000001.zip\t1 KB\t{off1}\t\n",
+                encoding="utf-8",
+            )
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+        raise AssertionError(f"Unexpected CLI invocation: {argv}")
+
+    monkeypatch.setattr(carving_mod, "run_tool", _dual_zip_tools)
+    res_dir = tmp_path / "results_dual_zip"
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=polyglot, result_dir=res_dir, mime="image/png")
+    )
+
+    assert result.status == "found"
+    extracted_texts = [
+        (res_dir / rel).read_text(encoding="utf-8", errors="replace")
+        for rel in result.files
+        if (res_dir / rel).is_file()
+    ]
+    assert any("TARTARUS{first_zip_alpha}" in t for t in extracted_texts)
+    assert any("TARTARUS{second_zip_beta}" in t for t in extracted_texts)
+
+
+def test_compression_ratio_bomb_blocked_within_byte_budget(tmp_path: Path) -> None:
+    import gzip
+
+    # Compress 512 KiB of zeroes (~600 bytes compressed => > 800:1 ratio, below 20 MiB cap).
+    bomb_zip = tmp_path / "ratio_bomb.zip"
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("zeros.bin", b"\x00" * (512 * 1024))
+
+    sec_zip = ExtractionSecurityState(
+        max_bytes=20 * 1024 * 1024,
+        max_single_bytes=10 * 1024 * 1024,
+        max_files=50,
+        max_depth=3,
+        max_ratio=100.0,
+    )
+    out_zip = tmp_path / "out_zip"
+    arts_zip = _extract_archive_recursive(
+        bomb_zip,
+        out_zip,
+        "carving/extracted",
+        sec_zip,
+        tool_label="zip",
+        depth=1,
+        origin_name="ratio_bomb.zip",
+    )
+    assert arts_zip == []
+    assert sec_zip.zip_bomb_blocked is True
+    assert any("compression ratio" in r for r in sec_zip.limit_reasons)
+    assert not (out_zip / "zeros.bin").exists()
+
+    # Same check for single-stream gzip ratio bomb.
+    bomb_gz = tmp_path / "zeros.txt.gz"
+    with gzip.open(bomb_gz, "wb") as gf:
+        gf.write(b"\x00" * (512 * 1024))
+
+    sec_gz = ExtractionSecurityState(
+        max_bytes=20 * 1024 * 1024,
+        max_single_bytes=10 * 1024 * 1024,
+        max_files=50,
+        max_depth=3,
+        max_ratio=100.0,
+    )
+    out_gz = tmp_path / "out_gz"
+    arts_gz = _extract_archive_recursive(
+        bomb_gz,
+        out_gz,
+        "carving/extracted",
+        sec_gz,
+        tool_label="gz",
+        depth=1,
+        origin_name="zeros.txt.gz",
+    )
+    assert arts_gz == []
+    assert sec_gz.zip_bomb_blocked is True
+    assert any("compression ratio" in r for r in sec_gz.limit_reasons)
+    assert not (out_gz / "zeros.txt").exists()
+
+
+def test_zlib_stream_compression_ratio_bomb_is_blocked(tmp_path: Path, monkeypatch) -> None:
+    import zlib
+
+    host_png = _make_clean_png(tmp_path / "zlib_bomb_host.png")
+    iend_end = host_png.stat().st_size
+    compressed_zeros = zlib.compress(b"\x00" * (512 * 1024), level=9)
+    polyglot = tmp_path / "zlib_bomb.png"
+    polyglot.write_bytes(host_png.read_bytes() + compressed_zeros)
+
+    def _zlib_tools(argv: list[str], **_kw) -> RunResult:
+        tool = Path(argv[0]).name
+        if tool == "binwalk":
+            stdout = (
+                "\nDECIMAL       HEXADECIMAL     DESCRIPTION\n"
+                "--------------------------------------------------------------------------------\n"
+                f"{iend_end:<14}{hex(iend_end):<16}Zlib compressed data, best compression\n"
+            )
+            return RunResult(returncode=0, stdout=stdout, stderr="", truncated=False, timed_out=False)
+        return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", _zlib_tools)
+    res_dir = tmp_path / "results_zlib_bomb"
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=polyglot, result_dir=res_dir, mime="image/png")
+    )
+
+    assert result.status == "found"
+    assert result.files == []
+    assert result.meta["security"]["zip_bomb_blocked"] is True
+    assert any("compression ratio" in r for r in result.meta["security"]["limit_reasons"])
+
+
+def test_entry_flood_archive_is_capped_before_exhaustion(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(carving_mod, "DEFAULT_MAX_ARCHIVE_SCAN_ENTRIES", 25)
+    flood_zip = tmp_path / "flood.zip"
+    with zipfile.ZipFile(flood_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for i in range(60):
+            zf.writestr(f"dir_{i}/", b"")
+
+    sec = ExtractionSecurityState(
+        max_bytes=5 * 1024 * 1024,
+        max_single_bytes=1024 * 1024,
+        max_files=100,
+        max_depth=3,
+    )
+    _extract_archive_recursive(
+        flood_zip,
+        tmp_path / "flood_out",
+        "carving/extracted",
+        sec,
+        tool_label="zip",
+        depth=1,
+        origin_name="flood.zip",
+    )
+    assert sec.zip_bomb_blocked is True
+    assert any("entry count exceeds" in r for r in sec.limit_reasons)
+
+
+def test_noisy_scans_bound_output_and_meta_lists(tmp_path: Path, monkeypatch) -> None:
+    img = _make_clean_png(tmp_path / "noisy.png")
+    binwalk_lines = [
+        "DECIMAL       HEXADECIMAL     DESCRIPTION",
+        "--------------------------------------------------------------------------------",
+    ] + [
+        f"{i * 32:<14}{hex(i * 32):<16}Zlib compressed data, default compression {'A' * 60}"
+        for i in range(500)
+    ]
+    audit_lines = [
+        f"{i}:\t0000{i:04d}.txt\t1 KB\t{i * 64}\t" for i in range(300)
+    ]
+
+    def _noisy_tools(argv: list[str], **_kw) -> RunResult:
+        tool = Path(argv[0]).name
+        if tool == "prlimit" and "--" in argv:
+            argv = argv[argv.index("--") + 1 :]
+            tool = Path(argv[0]).name
+        if tool == "binwalk":
+            return RunResult(
+                returncode=0,
+                stdout="\n".join(binwalk_lines),
+                stderr="",
+                truncated=False,
+                timed_out=False,
+            )
+        if tool == "foremost":
+            out_dir = Path(argv[argv.index("-o") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "audit.txt").write_text("\n".join(audit_lines), encoding="utf-8")
+            return RunResult(returncode=0, stdout="", stderr="", truncated=False, timed_out=False)
+        raise AssertionError(f"Unexpected tool: {argv}")
+
+    monkeypatch.setattr(carving_mod, "run_tool", _noisy_tools)
+    res_dir = tmp_path / "results_noisy"
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=img, result_dir=res_dir, mime="image/png")
+    )
+
+    assert len(result.output) <= carving_mod.MAX_OUTPUT_CHARS
+    assert len(result.meta["binwalk_signatures"]) == carving_mod.MAX_META_LIST_ITEMS
+    assert result.meta["binwalk_signatures_total"] == 500
+    assert result.meta["binwalk_signatures_truncated"] is True
+    assert len(result.meta["foremost_audit"]) == carving_mod.MAX_META_LIST_ITEMS
+    assert result.meta["foremost_audit_total"] == 300
+    assert result.meta["foremost_audit_truncated"] is True
 
 
 def test_invalid_path_and_timeout_handling(tmp_path: Path, monkeypatch) -> None:
