@@ -830,6 +830,11 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     body2 = r2.json()
     assert body2["status"] == "running"
     assert body2["progress"] == 50
+    assert body2["filename"] == sub.filename
+    assert body2["mime"] == sub.mime
+    assert body2["size"] == sub.size
+    assert body2["sha256"] == sub.sha256
+    assert "encrypted_password" not in body2
     assert body2["completed_tools"] == 1
     assert body2["total_tools"] == 2
     assert len(body2["results"]) == 1
@@ -851,6 +856,7 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body4["completed_tools"] == 0
     assert body4["total_tools"] == 0
     assert body4["results"] == []
+    assert not {"filename", "mime", "size", "sha256"}.intersection(body4)
 
 
 def test_process_submission_runs_merged_file_size_analyzer_end_to_end(
