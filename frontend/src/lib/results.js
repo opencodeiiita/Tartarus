@@ -30,6 +30,20 @@ export function artifactUrl(id, path) {
   return '/api/submissions/' + encodeURIComponent(id) + '/files/' + parts.map(encodeURIComponent).join('/');
 }
 
+export function r0Preview(id, bitplanes) {
+  const meta = bitplanes?.output?.meta;
+  const view = meta?.views?.r_bit_0;
+  const files = bitplanes?.files ?? [];
+  const url = path => typeof path === 'string' ? artifactUrl(id, path) : null;
+  const thumbnail = /^bitplanes\/previews?\/r(?:_bit_)?0\.png$/i;
+  const original = /^bitplanes\/r(?:_bit_)?0\.png$/i;
+  // Older submissions may only have file lists, with full-size planes first.
+  const preview = url(view?.preview) ?? url(meta?.preview_files?.find(path => thumbnail.test(path)))
+    ?? url(files.find(path => thumbnail.test(path)));
+  const full = url(view?.full) ?? url(files.find(path => original.test(path)));
+  return { src: preview ?? full, fallback: preview && preview !== full ? full : null };
+}
+
 export function fileSize(bytes) {
   if (bytes < 1024) return bytes + ' B';
   if (bytes < 1024 ** 2) return Math.round(bytes / 1024) + ' KB';

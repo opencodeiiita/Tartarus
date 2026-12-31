@@ -5,7 +5,7 @@ import { motion as Motion, useReducedMotion } from 'motion/react';
 import ToolCard from '../components/ToolCard';
 import CopyButton from '../components/CopyButton';
 import ResultFiles, { HexPanel } from '../components/ResultFiles';
-import { artifactUrl, fileSize, readResult } from '../lib/results';
+import { artifactUrl, fileSize, r0Preview, readResult } from '../lib/results';
 import { ROUTES } from '../lib/routes';
 import './result.css';
 
@@ -86,7 +86,14 @@ function Verdict({ tools, submission, onPlanes, preview }) {
             {incomplete && ' Check the errors or timeouts below.'}</p>}
       </div>
       {onPlanes && <aside>
-        {preview && <img src={preview} alt="Bit-plane preview" />}
+        {preview.src && <img key={preview.src} src={preview.src} alt="Bit-plane preview"
+          onError={({ currentTarget }) => {
+            if (preview.fallback && currentTarget.getAttribute('src') !== preview.fallback) {
+              currentTarget.src = preview.fallback;
+            } else {
+              currentTarget.hidden = true;
+            }
+          }} />}
         <strong>Bit planes</strong>
         <p>Check the low bits for shapes or text that tools may miss.</p>
         <button onClick={onPlanes}>Open bit planes <ArrowRight size={15} /></button>
@@ -106,7 +113,7 @@ export default function Result({ id, submission, planes }) {
   const meta = bitplanes?.output?.meta;
   const files = [...new Set(tools.flatMap(t => t.files ?? []))]
     .map(name => ({ name, url: artifactUrl(id, name) })).filter(file => file.url);
-  const preview = files.find(f => /^bitplanes\/(?:preview[s]?\/)?r(?:_bit_)?0\.png$/i.test(f.name));
+  const preview = r0Preview(id, bitplanes);
   const counts = [tools.length, meta?.full_res_files?.length, null, files.length];
 
   function select(next) {
@@ -133,7 +140,7 @@ export default function Result({ id, submission, planes }) {
   return (
     <section className="result">
       <Summary submission={submission} meta={meta} />
-      <Verdict tools={tools} submission={submission} preview={preview?.url}
+      <Verdict tools={tools} submission={submission} preview={preview}
         onPlanes={bitplanes?.status === 'ok' ? () => select(1) : null} />
       <div className="report-tabs" role="tablist" aria-label="Result views" onKeyDown={onKey}>
         {tabs.map(([key, name], i) => (
