@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import json
+import math
 import os
 import shutil
 import struct
@@ -20,7 +22,7 @@ from typing import Any
 
 import numpy as np
 from filelock import FileLock, Timeout
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
 from app.analyzers.registry import register_analyzer
@@ -37,6 +39,7 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _IDAT_CHUNK_LIMIT = 65536
 _STRIP_ROWS = 256
 _DEFAULT_COMPRESS_LEVEL = 1
+_THUMB_MAX_SIDE = 112
 _STAGE_PREFIX = ".bitplanes-stage-"
 _STAGE_REGISTRY_LOCK = threading.Lock()
 _ACTIVE_STAGE_DIRS: set[Path] = set()
@@ -899,6 +902,161 @@ def _write_view_set(
     return rel_paths, ordered_ratios, total_bytes
 
 
+def _compute_entropy_and_channel_summaries(
+    ones_ratio: dict[str, float],
+) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+    """Compute per-plane binary Shannon entropy and channel summaries from bit densities."""
+    plane_entropy: dict[str, float] = {}
+    channel_summaries: dict[str, dict[str, float]] = {}
+
+    for ch in CHANNELS:
+        entropies: list[float] = []
+        for bit in range(NUM_BITS):
+            key = f"{ch}_bit_{bit}"
+            p1 = min(1.0, max(0.0, ones_ratio[key]))
+            p0 = 1.0 - p1
+            if p0 <= 0.0 or p1 <= 0.0:
+                h_bits = 0.0
+            else:
+                h_bits = -(p0 * math.log2(p0) + p1 * math.log2(p1))
+            rounded = round(h_bits, 6)
+            plane_entropy[key] = rounded
+            entropies.append(rounded)
+
+        channel_summaries[ch] = {
+            "lsb_one_ratio": ones_ratio[f"{ch}_bit_0"],
+            "msb_one_ratio": ones_ratio[f"{ch}_bit_7"],
+            "lsb_one_pct": round(ones_ratio[f"{ch}_bit_0"] * 100.0, 4),
+            "msb_one_pct": round(ones_ratio[f"{ch}_bit_7"] * 100.0, 4),
+            "mean_plane_entropy_bits": round(sum(entropies) / len(entropies), 6),
+            "min_plane_entropy_bits": min(entropies),
+            "max_plane_entropy_bits": max(entropies),
+        }
+
+    return plane_entropy, channel_summaries
+
+
+def _build_bounded_contact_sheet(
+    rgba: np.ndarray,
+    dest_path: Path,
+    *,
+    seeds: tuple[int, ...] = REMAP_SEEDS,
+) -> int:
+    """Build a 5x8 contact sheet directly in a single NumPy canvas (<=112px tiles)."""
+    thumb_rgba, (tw, th) = _subsample_rgba(rgba, max_side=_THUMB_MAX_SIDE)
+
+    cell_w, cell_h = _THUMB_MAX_SIDE, _THUMB_MAX_SIDE
+    label_h = 20
+    pad = 8
+    cols = 8
+    rows = 5
+    sheet_w = cols * cell_w + (cols + 1) * pad
+    sheet_h = rows * (cell_h + label_h) + (rows + 1) * pad
+
+    canvas = np.empty((sheet_h, sheet_w, 3), dtype=np.uint8)
+    canvas[:, :] = (18, 22, 28)
+
+    tiles: list[tuple[str, np.ndarray]] = []
+    for ch_idx, ch_name in enumerate(CHANNELS):
+        ch_arr = thumb_rgba[:, :, ch_idx]
+        for bit in range(NUM_BITS):
+            plane_bw = ((ch_arr >> bit) & 1) * np.uint8(255)
+            tiles.append(
+                (f"{ch_name.upper()}{bit}", np.repeat(plane_bw[:, :, None], 3, axis=2))
+            )
+
+    tiles.append(("RGB_LSB", (thumb_rgba[:, :, :3] & 1) * np.uint8(255)))
+    for idx, seed in enumerate(seeds):
+        tables = _build_remap_tables(seed, idx)
+        tiles.append((f"REMAP_{idx}", _apply_remap_slice(thumb_rgba, tables)))
+
+    offset_x = (cell_w - tw) // 2
+    offset_y = label_h + (cell_h - th) // 2
+    for idx, (_label, tile) in enumerate(tiles):
+        row = idx // cols
+        col = idx % cols
+        x0 = pad + col * (cell_w + pad) + offset_x
+        y0 = pad + row * (cell_h + label_h + pad) + offset_y
+        canvas[y0 : y0 + th, x0 : x0 + tw] = tile
+
+    sheet = Image.fromarray(canvas, mode="RGB")
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    for idx, (label, _tile) in enumerate(tiles):
+        row = idx // cols
+        col = idx % cols
+        x0 = pad + col * (cell_w + pad)
+        y0 = pad + row * (cell_h + label_h + pad)
+        draw.text((x0 + 2, y0 + 2), label, fill=(220, 228, 238), font=font)
+
+    sheet.save(dest_path, format="PNG", compress_level=_DEFAULT_COMPRESS_LEVEL)
+    return dest_path.stat().st_size
+
+
+def _verify_reconstruction_from_staged(
+    rgba: np.ndarray,
+    staged_bp_dir: Path,
+) -> dict[str, Any]:
+    """Deep-scan-only verification processing one decoded bit plane at a time."""
+    height, width, _ = rgba.shape
+    total_pixels = width * height
+    total_values = total_pixels * 4
+    mismatch_count = 0
+    max_abs_diff = 0
+    pixel_mismatch_mask = np.zeros((height, width), dtype=bool)
+    per_channel: dict[str, dict[str, Any]] = {}
+
+    for ch_idx, ch_name in enumerate(CHANNELS):
+        # Accumulate one decoded plane at a time so at most one plane array and
+        # one single-channel accumulator exist in memory simultaneously.
+        reconstructed = np.zeros((height, width), dtype=np.uint8)
+        for bit in range(NUM_BITS):
+            with Image.open(staged_bp_dir / f"{ch_name}_bit_{bit}.png") as im:
+                plane_arr = np.asarray(im, dtype=np.uint8)
+            reconstructed |= (plane_arr & 1) << bit
+            del plane_arr
+
+        ch_mismatches = 0
+        ch_max_diff = 0
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            diff = np.abs(
+                reconstructed[y0:y1].astype(np.int16)
+                - rgba[y0:y1, :, ch_idx].astype(np.int16)
+            )
+            nonzero = diff != 0
+            ch_mismatches += int(np.count_nonzero(nonzero))
+            pixel_mismatch_mask[y0:y1] |= nonzero
+            if total_pixels > 0:
+                ch_max_diff = max(ch_max_diff, int(diff.max()))
+
+        del reconstructed
+        if total_pixels > PREVIEW_DIMENSION_THRESHOLD * PREVIEW_DIMENSION_THRESHOLD:
+            gc.collect()
+
+        mismatch_count += ch_mismatches
+        max_abs_diff = max(max_abs_diff, ch_max_diff)
+        per_channel[ch_name] = {
+            "mismatch_count": ch_mismatches,
+            "max_abs_diff": ch_max_diff,
+            "exact": ch_mismatches == 0,
+        }
+
+    mismatched_pixels = int(np.count_nonzero(pixel_mismatch_mask))
+    del pixel_mismatch_mask
+
+    return {
+        "target_representation": "normalized_8bit_rgba",
+        "total_pixels_compared": total_pixels,
+        "total_channel_values_compared": total_values,
+        "mismatched_pixels": mismatched_pixels,
+        "mismatch_count": mismatch_count,
+        "max_abs_diff": max_abs_diff,
+        "exact_vs_normalized": mismatch_count == 0,
+        "per_channel": per_channel,
+    }
+
+
 def _format_bytes(num_bytes: int) -> str:
     """Format byte count into human-readable units."""
     size = float(num_bytes)
@@ -915,9 +1073,11 @@ def _format_output(
     height: int,
     source_mode: str,
     ones_ratio: dict[str, float],
+    channel_summaries: dict[str, dict[str, float]],
     total_bytes: int,
     preview_dims: tuple[int, int] | None,
     sixteen_bit_info: dict[str, Any] | None,
+    reconstruction: dict[str, Any] | None,
     *,
     low_planes: bool = False,
 ) -> str:
@@ -954,7 +1114,19 @@ def _format_output(
     lines.append("  Ch    b7     b6     b5     b4     b3     b2     b1     b0")
     for ch in CHANNELS:
         vals = "  ".join(f"{ones_ratio[f'{ch}_bit_{b}']:.2f}" for b in range(7, -1, -1))
-        lines.append(f"  {ch.upper()}   {vals}")
+        cs = channel_summaries[ch]
+        lines.append(
+            f"  {ch.upper()}   {vals}  | mean_H={cs['mean_plane_entropy_bits']:.4f}b"
+        )
+
+    if reconstruction is not None:
+        lines.append("")
+        lines.append(
+            f"Deep reconstruction: exact={reconstruction['exact_vs_normalized']} "
+            f"(mismatched_pixels={reconstruction['mismatched_pixels']}/{reconstruction['total_pixels_compared']}, "
+            f"channel_mismatches={reconstruction['mismatch_count']}/{reconstruction['total_channel_values_compared']}, "
+            f"max_abs_diff={reconstruction['max_abs_diff']})"
+        )
 
     if low_planes:
         vals = "  ".join(f"{ones_ratio[f'gray_low_bit_{b}']:.2f}" for b in range(7, -1, -1))
@@ -1187,6 +1359,74 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                         finally:
                             del sub_rgba, sub_low
 
+                    plane_entropy, channel_summaries = (
+                        _compute_entropy_and_channel_summaries(ones_ratio)
+                    )
+                    contact_bytes = _build_bounded_contact_sheet(
+                        rgba, staged_bp_dir / "contact_sheet.png"
+                    )
+                    reconstruction: dict[str, Any] | None = None
+                    if ctx.deep:
+                        reconstruction = _verify_reconstruction_from_staged(
+                            rgba, staged_bp_dir
+                        )
+
+                    views_meta = {
+                        key: {
+                            "full": full_path,
+                            "preview": preview_paths.get(key, full_path),
+                        }
+                        for key, full_path in full_paths.items()
+                    }
+                    conversion_warnings: list[str] = []
+                    if frames > 1:
+                        conversion_warnings.append(
+                            f"Animated/multi-frame image ({frames} frames): analyzed frame 0 only"
+                        )
+                    if sixteen_bit_info is not None:
+                        conversion_warnings.append(
+                            "16-bit source normalized to 8-bit RGBA (tRNS compared before >>8)"
+                        )
+
+                    base_bytes = full_bytes + preview_bytes + contact_bytes
+                    manifest_payload: dict[str, Any] = {
+                        "source_filename": ctx.file_path.name,
+                        "dimensions": {"width": width, "height": height},
+                        "pixels": pixels,
+                        "source_mode": source_mode,
+                        "frames": frames,
+                        "conversion_policy": f"{source_mode} -> normalized_8bit_rgba",
+                        "warnings": conversion_warnings,
+                        "previews_downscaled": preview_dims is not None,
+                        "preview_dimensions": (
+                            {"width": preview_dims[0], "height": preview_dims[1]}
+                            if preview_dims is not None
+                            else None
+                        ),
+                        "views": views_meta,
+                        "sixteen_bit": sixteen_bit_info,
+                        "plane_ones_ratio": ones_ratio,
+                        "plane_entropy_bits": plane_entropy,
+                        "channel_summaries": channel_summaries,
+                        "contact_sheet": "bitplanes/contact_sheet.png",
+                        "reconstruction": reconstruction,
+                        "total_output_bytes": base_bytes,
+                    }
+                    manifest_bytes = 0
+                    encoded_manifest = b""
+                    for _ in range(3):
+                        total_bytes = base_bytes + manifest_bytes
+                        manifest_payload["total_output_bytes"] = total_bytes
+                        encoded_manifest = json.dumps(manifest_payload, indent=2).encode("utf-8")
+                        if len(encoded_manifest) == manifest_bytes:
+                            break
+                        manifest_bytes = len(encoded_manifest)
+                    total_bytes = base_bytes + len(encoded_manifest)
+                    manifest_payload["total_output_bytes"] = total_bytes
+                    encoded_manifest = json.dumps(manifest_payload, indent=2).encode("utf-8")
+                    manifest_path = staged_bp_dir / "manifest.json"
+                    manifest_path.write_bytes(encoded_manifest)
+
                     _publish_staged_results(staged_bp_dir, final_bp_dir, stage_root)
                     published = True
             finally:
@@ -1202,18 +1442,13 @@ class BitPlanesAnalyzer(BaseAnalyzer):
                     gc.collect()
 
         has_low = any(k in full_paths for k in LOW_PLANE_KEYS)
-        total_bytes = full_bytes + preview_bytes
         ordered_full = list(full_paths.values())
         ordered_previews = list(preview_paths.values())
-        all_files = ordered_full + ordered_previews
-
-        views_meta = {
-            key: {
-                "full": full_path,
-                "preview": preview_paths.get(key, full_path),
-            }
-            for key, full_path in full_paths.items()
-        }
+        all_files = (
+            ordered_full
+            + ordered_previews
+            + ["bitplanes/contact_sheet.png", "bitplanes/manifest.json"]
+        )
 
         if preview_dims is not None:
             summary = (
@@ -1229,9 +1464,11 @@ class BitPlanesAnalyzer(BaseAnalyzer):
             height,
             source_mode,
             ones_ratio,
+            channel_summaries,
             total_bytes,
             preview_dims,
             sixteen_bit_info,
+            reconstruction,
             low_planes=has_low,
         )
 
@@ -1251,6 +1488,11 @@ class BitPlanesAnalyzer(BaseAnalyzer):
             "preview_files": ordered_previews,
             "views": views_meta,
             "plane_ones_ratio": ones_ratio,
+            "plane_entropy_bits": plane_entropy,
+            "channel_summaries": channel_summaries,
+            "contact_sheet_path": "bitplanes/contact_sheet.png",
+            "manifest_path": "bitplanes/manifest.json",
+            "reconstruction": reconstruction,
             "sixteen_bit": sixteen_bit_info,
             "low_bit_planes": [k for k in LOW_PLANE_KEYS if k in full_paths],
             "total_output_bytes": total_bytes,

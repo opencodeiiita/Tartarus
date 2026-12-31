@@ -1,0 +1,1 @@
+Took this picture of my husky. Put the flag in a text file called flag.txt, zipped it, and appended it to the end of the JPG. The ZIP bytes sit right after the JPEG's end marker, so the picture still opens normally. Recover it using unzip -p.

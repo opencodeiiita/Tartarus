@@ -106,7 +106,7 @@ def test_synthetic_bit_planes_and_rgb_lsb_exact_match(tmp_path: Path) -> None:
     ctx = _make_ctx(src_path, tmp_path)
     result = BitPlanesAnalyzer().run(ctx)
     assert result.status == "nothing"
-    assert len(result.files) == 37
+    assert len(result.files) == 39
     assert len(result.meta["full_res_files"]) == 37
     assert result.meta["preview_files"] == []
     assert result.meta["previews_downscaled"] is False
@@ -137,7 +137,7 @@ def test_synthetic_bit_planes_and_rgb_lsb_exact_match(tmp_path: Path) -> None:
 
     tool_res = result.to_tool_result(submission_id="sub-161", tool="bitplanes", duration_ms=12)
     assert tool_res.status == "ok"
-    assert len(tool_res.files) == 37
+    assert len(tool_res.files) == 39
 
 
 def test_all_four_remaps_preserve_24bit_rgb_distinctness(tmp_path: Path) -> None:
@@ -248,12 +248,12 @@ def test_palette_and_trns_modes_preserve_transparency(tmp_path: Path) -> None:
     mono = Image.new("1", (4, 2), 1)
     mono_path = tmp_path / "mono.png"
     mono.save(mono_path)
-    assert len(BitPlanesAnalyzer().run(_make_ctx(mono_path, tmp_path / "mono_out")).files) == 37
+    assert len(BitPlanesAnalyzer().run(_make_ctx(mono_path, tmp_path / "mono_out")).files) == 39
 
     cmyk = Image.new("CMYK", (4, 2), (0, 255, 255, 0))
     cmyk_path = tmp_path / "cmyk.tiff"
     cmyk.save(cmyk_path)
-    assert len(BitPlanesAnalyzer().run(_make_ctx(cmyk_path, tmp_path / "cmyk_out"), ).files) == 37
+    assert len(BitPlanesAnalyzer().run(_make_ctx(cmyk_path, tmp_path / "cmyk_out"), ).files) == 39
 
 
 def test_oversized_image_rejected_before_load_is_called(
@@ -306,7 +306,7 @@ def test_large_image_generates_downscaled_previews_and_full_res_via_registry(
     assert result.meta["preview_dimensions"] == {"width": PREVIEW_MAX_SIDE, "height": 8}
     assert len(result.meta["full_res_files"]) == 37
     assert len(result.meta["preview_files"]) == 37
-    assert len(result.files) == 74
+    assert len(result.files) == 76
 
     # Full resolution PNG remains 4100x32; preview PNG is downscaled to 1024x8.
     with Image.open(ctx.result_dir / "bitplanes" / "r_bit_0.png") as full_im:
@@ -316,7 +316,7 @@ def test_large_image_generates_downscaled_previews_and_full_res_via_registry(
 
     tool_res = result.to_tool_result(submission_id="sub-161", tool="bitplanes", duration_ms=100)
     assert tool_res.status == "ok"
-    assert len(tool_res.files) == 74
+    assert len(tool_res.files) == 76
     for rel in tool_res.files:
         assert (ctx.result_dir / rel).is_file()
 
@@ -368,7 +368,7 @@ def test_repo_bitplane_sample_end_to_end(tmp_path: Path) -> None:
         ctx = _make_ctx(sample_path, tmp_path / f"s_{idx}")
         result = BitPlanesAnalyzer().run(ctx)
         assert result.status == "nothing"
-        assert len(result.files) == 37
+        assert len(result.files) == 39
         if (
             result.meta["plane_ones_ratio"]["r_bit_0"] > 0.1
             and result.meta["plane_ones_ratio"]["g_bit_0"] == 0.0
@@ -508,7 +508,7 @@ def test_registry_timeout_preserves_previous_results_and_cleans_staging(
     timed_out = run_analyzer(_SlowTimeoutBitPlanesAnalyzer(), ctx)
     assert timed_out.status == "timeout"
     assert sentinel.read_text(encoding="utf-8") == "prior-good-output"
-    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
 
     # On POSIX SIGTERM runs finally so stage dir is already gone; on Windows
     # TerminateProcess leaves stage dir behind, and the next run sweeps it cleanly.
@@ -563,7 +563,7 @@ def test_forcible_kill_preserves_previous_results_and_sweeps_on_next_run(
 
     # Previous results must stay untouched and no partial PNGs leak into bitplanes/.
     assert sentinel.read_text(encoding="utf-8") == "survives-sigkill"
-    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
     # Hard kill bypasses finally, leaving an orphaned hidden staging folder until next run.
     assert len(list(ctx.result_dir.glob(".bitplanes-stage-*"))) == 1
 
@@ -710,7 +710,7 @@ def test_concurrent_recovery_skips_active_stage_and_serializes_runs(
         run1_result = fut1.result(timeout=10.0)
 
     assert run1_result.status == "nothing"
-    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
     assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
 
     # Now verify concurrent BitPlanesAnalyzer.run() calls on the same result_dir serialize cleanly.
@@ -740,8 +740,191 @@ def test_concurrent_recovery_skips_active_stage_and_serializes_runs(
     assert len(results) == 3
     assert all(r.status == "nothing" for r in results)
     assert max_active == 1
-    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
+    assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 38
     assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_default_analysis_produces_contact_sheet_entropy_summaries_and_manifest(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    arr = np.zeros((16, 16, 4), dtype=np.uint8)
+    # R bit 0 alternates 0/1 equally (entropy = 1.0 bit); R bit 7 is all 0 (entropy = 0.0)
+    arr[:, ::2, 0] = 1
+    arr[:, :, 3] = 255
+    img_path = tmp_path / "diag.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    assert ctx.deep is False
+    res = BitPlanesAnalyzer().run(ctx)
+
+    assert res.status == "nothing"
+    assert "bitplanes/contact_sheet.png" in res.files
+    assert "bitplanes/manifest.json" in res.files
+    assert (ctx.result_dir / "bitplanes" / "contact_sheet.png").is_file()
+    manifest_file = ctx.result_dir / "bitplanes" / "manifest.json"
+    assert manifest_file.is_file()
+
+    # Default mode must NOT run deep reconstruction verification.
+    assert res.meta["reconstruction"] is None
+    assert res.meta["plane_entropy_bits"]["r_bit_0"] == pytest.approx(1.0, abs=1e-6)
+    assert res.meta["plane_entropy_bits"]["r_bit_7"] == 0.0
+    assert res.meta["channel_summaries"]["r"]["lsb_one_pct"] == pytest.approx(50.0, abs=1e-4)
+    assert res.meta["channel_summaries"]["a"]["lsb_one_pct"] == pytest.approx(100.0, abs=1e-4)
+
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert manifest["source_filename"] == "diag.png"
+    assert manifest["conversion_policy"] == "RGBA -> normalized_8bit_rgba"
+    assert manifest["plane_entropy_bits"]["r_bit_0"] == pytest.approx(1.0, abs=1e-6)
+    assert manifest["channel_summaries"]["r"]["mean_plane_entropy_bits"] == pytest.approx(0.125, abs=1e-6)
+    assert manifest["reconstruction"] is None
+    assert "views" in manifest
+
+
+def test_deep_scan_runs_reconstruction_verification(tmp_path: Path) -> None:
+    import json
+
+    ys, xs = np.indices((24, 24))
+    arr = np.zeros((24, 24, 4), dtype=np.uint8)
+    arr[:, :, 0] = (xs * 11 + ys * 5) & 0xFF
+    arr[:, :, 1] = (ys * 13 ^ 0x5A) & 0xFF
+    arr[:, :, 2] = ((xs + ys) * 7) & 0xFF
+    arr[:, :, 3] = 200
+    img_path = tmp_path / "deep.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    res_dir = tmp_path / "results_deep"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    ctx = AnalyzerContext(
+        file_path=img_path,
+        result_dir=res_dir,
+        mime="image/png",
+        deep=True,
+        submission_id="sub-deep",
+    )
+    res = BitPlanesAnalyzer().run(ctx)
+
+    recon = res.meta["reconstruction"]
+    assert recon is not None
+    assert recon["exact_vs_normalized"] is True
+    assert recon["mismatch_count"] == 0
+    assert recon["max_abs_diff"] == 0
+    assert all(ch_info["exact"] for ch_info in recon["per_channel"].values())
+
+    manifest = json.loads((res_dir / "bitplanes" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["reconstruction"] == recon
+    assert "Deep reconstruction: exact=True" in res.output
+
+
+def test_deep_scan_processes_one_plane_at_a_time_and_large_image(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify Deep Scan opens at most one bit-plane PNG at a time, even on >4096px images."""
+    import app.analyzers.bitplanes as bp_mod
+
+    arr = np.zeros((4200, 128, 4), dtype=np.uint8)
+    arr[::2, ::2, 0] = 0xAB
+    arr[:, :, 1] = 0x55
+    arr[:, :, 3] = 255
+    img_path = tmp_path / "tall_deep.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path, compress_level=1)
+
+    open_plane_count = 0
+    max_open_planes = 0
+    orig_open = bp_mod.Image.open
+
+    def _tracked_open(fp, *args, **kwargs):
+        im = orig_open(fp, *args, **kwargs)
+        name = Path(fp).name if isinstance(fp, (str, Path)) else ""
+        if "_bit_" not in name:
+            return im
+
+        class _TrackedPlane:
+            def __enter__(self):
+                nonlocal open_plane_count, max_open_planes
+                open_plane_count += 1
+                max_open_planes = max(max_open_planes, open_plane_count)
+                return im.__enter__()
+
+            def __exit__(self, *exc):
+                nonlocal open_plane_count
+                try:
+                    return im.__exit__(*exc)
+                finally:
+                    open_plane_count -= 1
+
+            def __getattr__(self, item):
+                return getattr(im, item)
+
+        return _TrackedPlane()
+
+    monkeypatch.setattr(bp_mod.Image, "open", _tracked_open)
+
+    res_dir = tmp_path / "results_tall"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    ctx = AnalyzerContext(
+        file_path=img_path,
+        result_dir=res_dir,
+        mime="image/png",
+        deep=True,
+        submission_id="sub-deep-tall",
+    )
+    res = BitPlanesAnalyzer().run(ctx)
+
+    assert max_open_planes == 1
+    assert open_plane_count == 0
+    assert res.meta["reconstruction"]["exact_vs_normalized"] is True
+    assert res.meta["reconstruction"]["mismatch_count"] == 0
+    assert res.meta["reconstruction"]["mismatched_pixels"] == 0
+
+
+def test_deep_scan_reports_unique_mismatched_pixels_and_channel_count(
+    tmp_path: Path,
+) -> None:
+    from app.analyzers.bitplanes import _verify_reconstruction_from_staged
+
+    arr = np.zeros((8, 8, 4), dtype=np.uint8)
+    arr[:, :, 3] = 255
+    img_path = tmp_path / "tamper.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    BitPlanesAnalyzer().run(ctx)
+    bp_dir = ctx.result_dir / "bitplanes"
+
+    # Flip bit 0 on R, G, and B at ONE pixel (0, 0): 3 channel mismatches, 1 unique pixel.
+    for ch in ("r", "g", "b"):
+        plane_path = bp_dir / f"{ch}_bit_0.png"
+        with Image.open(plane_path) as im:
+            p_arr = np.array(im, dtype=bool)
+        p_arr[0, 0] = not p_arr[0, 0]
+        Image.fromarray(p_arr).save(plane_path)
+
+    recon = _verify_reconstruction_from_staged(arr, bp_dir)
+    assert recon["exact_vs_normalized"] is False
+    assert recon["mismatch_count"] == 3
+    assert recon["mismatched_pixels"] == 1
+    assert recon["max_abs_diff"] == 1
+
+
+def test_total_output_bytes_includes_manifest_and_every_published_file(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    arr = np.full((12, 12, 4), 170, dtype=np.uint8)
+    img_path = tmp_path / "bytes.png"
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    ctx = _make_ctx(img_path, tmp_path)
+    res = BitPlanesAnalyzer().run(ctx)
+    disk_total = sum((ctx.result_dir / rel).stat().st_size for rel in res.files)
+    manifest = json.loads((ctx.result_dir / "bitplanes" / "manifest.json").read_text(encoding="utf-8"))
+
+    assert res.meta["total_output_bytes"] == disk_total
+    assert manifest["total_output_bytes"] == disk_total
 
 
 def test_streaming_and_in_memory_match_reference_across_strips_and_odd_width(
@@ -763,7 +946,7 @@ def test_streaming_and_in_memory_match_reference_across_strips_and_odd_width(
     ctx = _make_ctx(rgba_path, tmp_path / "rgba_run")
     res = BitPlanesAnalyzer().run(ctx)
     assert res.status == "nothing"
-    assert len(res.files) == 37
+    assert len(res.files) == 39
 
     # Verify all 32 bit planes against direct bit shifts.
     for ch_idx, ch_name in enumerate(("r", "g", "b", "a")):
@@ -971,7 +1154,7 @@ def test_16bit_low_planes_get_full_res_and_preview_files(
 
     assert len(result.meta["full_res_files"]) == 45
     assert len(result.meta["preview_files"]) == 45
-    assert len(result.files) == 90
+    assert len(result.files) == 92
     full = _plane(ctx.result_dir, "gray_low_bit_3")
     assert full.shape == (30, 60)
     small = _plane(ctx.result_dir, "gray_low_bit_3", "previews")

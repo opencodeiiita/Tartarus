@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -75,8 +76,12 @@ def success(stdout: str = "") -> RunResult:
 class MockCommands:
     """Simulate precisely the runner protocol, not the actual CLI binaries."""
 
-    def __init__(self, files: list[tuple[str, int, bytes]] | None = None):
+    def __init__(
+        self, files: list[tuple[str, int, bytes]] | None = None,
+        zip_offsets: list[int] | None = None,
+    ):
         self.files = files or []
+        self.zip_offsets = zip_offsets
         self.calls = []
 
     def __call__(self, argv, cwd, timeout, **kwargs):
@@ -84,7 +89,10 @@ class MockCommands:
         if argv[0] == "binwalk":
             self_data = Path(argv[1]).read_bytes()
             rows = ["DECIMAL HEXADECIMAL DESCRIPTION", "0 0x0 PNG image"]
-            rows.extend(f"{start} 0x{start:X} Zip archive data" for start, _ in zip_ranges(self_data))
+            offsets = self.zip_offsets
+            if offsets is None:
+                offsets = [match.start() for match in re.finditer(rb"PK\x03\x04", self_data)]
+            rows.extend(f"{offset} 0x{offset:X} Zip archive data" for offset in offsets)
             return success("\n".join(rows))
         if argv[0] != "prlimit" or "foremost" not in argv:
             raise AssertionError(f"Unexpected command {argv}")
@@ -210,6 +218,49 @@ class CarvingTests(unittest.TestCase):
         result = self.run_mocked(data)
         self.assertEqual(result.status, "found")
         self.assertEqual(len(result.files), 4)
+
+    def test_append_mode_zip_recovers_exact_member_bytes(self):
+        prefix = make_png()
+        expected = b"append-mode flag"
+        buffer = io.BytesIO(prefix)
+        with zipfile.ZipFile(buffer, "a") as archive:
+            archive.writestr("flag.txt", expected)
+        data = buffer.getvalue()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.read("flag.txt"), expected)
+        self.assertEqual(list(zip_ranges(data)), [(len(prefix), len(data))])
+        result = self.run_mocked(data, MockCommands(zip_offsets=[len(prefix)]))
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertIn(expected, [(self.results / path).read_bytes() for path in result.files])
+
+    def test_stored_nested_zip_expanded_only_through_parent(self):
+        prefix = make_png()
+        entries = [(f"{n}.txt", f"distinct-{n}".encode()) for n in range(50)]
+        inner = make_zip(entries)
+        info = zipfile.ZipInfo("inner.zip")
+        info.compress_type = zipfile.ZIP_STORED
+        outer = make_zip([(info, inner)])
+        data = prefix + outer
+        inner_offset = len(prefix) + outer.index(inner)
+        self.assertEqual(list(zip_ranges(data)), [(len(prefix), len(data))])
+        result = self.run_mocked(data, MockCommands(zip_offsets=[len(prefix), inner_offset]))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = [(self.results / path).read_bytes() for path in result.files]
+        self.assertCountEqual(recovered, [outer, inner, *(value for _, value in entries)])
+        self.assertEqual(result.meta["processed_bytes"],
+                         len(outer) + len(inner) + sum(len(value) for _, value in entries))
+
+    def test_consecutive_independent_zips_with_explicit_signatures(self):
+        prefix = make_png()
+        first = make_zip([("a.txt", b"first")])
+        second = make_zip([("b.txt", b"second")])
+        data = prefix + first + second
+        offsets = [len(prefix), len(prefix) + len(first)]
+        self.assertEqual(list(zip_ranges(data)), [(offsets[0], offsets[1]), (offsets[1], len(data))])
+        result = self.run_mocked(data, MockCommands(zip_offsets=offsets))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = [(self.results / path).read_bytes() for path in result.files]
+        self.assertCountEqual(recovered, [first, second, b"first", b"second"])
 
     def test_zip_slip_is_rejected(self):
         data = make_png() + make_zip([("safe.txt", b"safe"), ("../outside.txt", b"blocked")])

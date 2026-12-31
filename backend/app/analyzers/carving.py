@@ -174,15 +174,47 @@ def safe_member(name: str) -> bool:
     )
 
 
-def zip_ranges(data: bytes):
-    """Locate complete ordinary ZIP archives, even with an image prefix.
+def first_zip_header(data: bytes, central: int, end: int, base: int, entries: int) -> int | None:
+    """Validate central records and their corresponding physical local headers."""
+    pos = central
+    first = central
+    seen_offsets = set()
+    for _ in range(entries):
+        if pos + 46 > end or data[pos:pos + 4] != _ZIP_CENTRAL:
+            return None
+        name, extra, comment, disk = struct.unpack_from("<4H", data, pos + 28)
+        compressed = struct.unpack_from("<I", data, pos + 20)[0]
+        relative = struct.unpack_from("<I", data, pos + 42)[0]
+        next_pos = pos + 46 + name + extra + comment
+        local = base + relative
+        if (
+            disk or next_pos > end or local in seen_offsets
+            or local < base or local + 30 > central
+            or data[local:local + 4] != _ZIP_START
+        ):
+            return None
+        local_name, local_extra = struct.unpack_from("<2H", data, local + 26)
+        payload = local + 30 + local_name + local_extra
+        if (
+            payload + compressed > central or local_name != name
+            or data[local + 30:local + 30 + local_name] != data[pos + 46:pos + 46 + name]
+        ):
+            return None
+        seen_offsets.add(local)
+        first = min(first, local)
+        pos = next_pos
+    return first if pos == end else None
 
-    The EOCD central-directory fields identify exact slices, avoiding duplicate
-    local-header signatures and unrelated data after the archive. ZIP64 and
-    multi-volume archives are outside the bounded local extraction contract.
+
+def zip_ranges(data: bytes):
+    """Locate complete non-nested ordinary ZIP archives with validated offsets.
+
+    EOCD and central-directory records locate physical local headers for both
+    concatenated ZIPs and archives appended with prefix-relative offsets.
+    Contained ranges are expanded through their outer archive, not separately.
     """
     cursor = 0
-    seen = set()
+    ranges = set()
     attempts = 0
     while (end := data.find(_ZIP_END, cursor)) != -1:
         cursor = end + len(_ZIP_END)
@@ -195,18 +227,31 @@ def zip_ranges(data: bytes):
             "<4H2IH", data, end + 4
         )
         finish = end + 22 + comment
-        start = end - size - offset
-        if disk or central_disk or disk_entries != entries or finish > len(data) or start < 0:
+        central = end - size
+        base = central - offset
+        if (
+            disk or central_disk or disk_entries != entries or finish > len(data)
+            or base < 0 or entries == 0 or central + 46 > end
+            or data[central:central + 4] != _ZIP_CENTRAL
+        ):
             continue
-        if entries == 0:
+        # Bound work before iterating over attacker-controlled central records.
+        if entries > _MAX_FILES or size > _MAX_CENTRAL_DIRECTORY:
+            raise UnsafeCarving("ZIP central directory exceeds metadata limits")
+        start = first_zip_header(data, central, end, base, entries)
+        if start is not None:
+            ranges.add((start, finish))
+
+    # A stored inner ZIP appears in the raw image as well as within its parent.
+    # Keep just outer ranges; consecutive independent archives remain separate.
+    outer_end = -1
+    for start, finish in sorted(ranges, key=lambda item: (item[0], -item[1])):
+        if finish <= outer_end:
             continue
-        if data[start:start + 4] != _ZIP_START:
-            continue
-        if data[end - size:end - size + 4] != _ZIP_CENTRAL:
-            continue
-        if (start, finish) not in seen:
-            seen.add((start, finish))
-            yield start, finish
+        if start < outer_end:
+            raise UnsafeCarving("Overlapping ZIP archive ranges")
+        yield start, finish
+        outer_end = finish
 
 
 def check_zip_directory(source: Path, budget: Budget) -> None:
