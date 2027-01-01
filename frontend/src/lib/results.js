@@ -24,6 +24,35 @@ export function readResult(result) {
   };
 }
 
+// The progress counters describe planned work, but only persisted result rows
+// can justify a verdict. A terminal status alone does not imply full coverage.
+export function summarizeVerdict(tools, submission) {
+  const flags = [...new Set(tools.flatMap(tool => tool.flags))];
+  const found = tools.filter(tool => tool.state === 'found');
+  const errors = tools.some(tool => ['timeout', 'error'].includes(tool.state));
+  const total = Number.isSafeInteger(submission.total_tools) && submission.total_tools >= 0
+    ? Math.max(submission.total_tools, tools.length) : tools.length;
+  const missing = total - tools.length;
+  const skipped = tools.length > 0 && missing === 0 &&
+    tools.every(tool => tool.state === 'skipped');
+  const pending = ['queued', 'running'].includes(submission.status);
+  const failed = submission.status === 'failed';
+  const incomplete = errors || missing > 0;
+
+  let title = incomplete ? 'Analysis incomplete' : 'No findings';
+  if (!tools.length && !missing) title = 'No results';
+  if (skipped) title = 'All tools skipped';
+  if (found.length) title = 'Findings detected';
+  if (flags.length) title = flags.length === 1 ? 'Flag found' : 'Flags found';
+  if (failed) title = 'Analysis failed';
+  if (pending) title = submission.status === 'queued' ? 'Queued' : 'Analyzing…';
+  const seal = pending ? 'Running' : failed ? 'Failed' : flags.length ? 'Captured' :
+    found.length ? 'Found' : incomplete || skipped || !tools.length ? 'Review' : 'Nothing';
+  const count = found.length + ' of ' + total + (total === 1 ? ' tool' : ' tools');
+
+  return { flags, found, errors, total, missing, pending, count, title, seal };
+}
+
 export function artifactUrl(id, path) {
   const parts = path.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || part.includes('\\'))) return null;

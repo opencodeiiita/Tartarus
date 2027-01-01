@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import BitPlaneViewer from '../components/BitPlaneViewer';
 import BrushProgressLoader from '../components/BrushProgressLoader';
+import RateLimitedPage from './RateLimitedPage';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { POLL_INTERVAL_MS, useSubmission } from '../hooks/useSubmission';
 import { ROUTES } from '../lib/routes';
@@ -34,8 +35,9 @@ function SubmissionPage() {
 
   const demoMode = searchParams.get('demo') === '1';
 
-  const { submission, fetchState, connectionMode, errorDetail, transientNotice, retry } =
-    useSubmission(id, { enabled: !demoMode });
+  const {
+    submission, fetchState, connectionMode, errorDetail, transientNotice, rateLimit, reportReadLimit, retry,
+  } = useSubmission(id, { enabled: !demoMode });
 
   const bitPlanesResult = useMemo(() => {
     const results = submission?.results;
@@ -54,6 +56,9 @@ function SubmissionPage() {
     setSearchParams(next, { replace: true });
   };
 
+  if (rateLimit && !rateLimit.retryArtifact) {
+    return <RateLimitedPage limit={rateLimit} onRetry={retry} />;
+  }
   const isPending =
     !demoMode &&
     fetchState === 'loaded' &&
@@ -222,14 +227,22 @@ function SubmissionPage() {
       );
     }
 
-    return <BitPlaneViewer toolResult={bitPlanesResult} submissionId={id} />;
+    return (
+      <BitPlaneViewer
+        key={id}
+        toolResult={bitPlanesResult}
+        submissionId={id}
+        onRateLimit={reportReadLimit}
+        suspended={Boolean(rateLimit)}
+      />
+    );
   };
 
   const showResults = !demoMode && fetchState === 'loaded' &&
     submission && submission.status !== 'expired';
 
-  return (
-    <div className="space-y-4">
+  const result = (
+    <div className="space-y-4" hidden={Boolean(rateLimit)}>
       {/* Transient Network / Reconnect / Fallback Banner */}
       {!demoMode && transientNotice && (
         <div
@@ -292,5 +305,12 @@ function SubmissionPage() {
         ? <Result id={id} submission={submission} planes={renderBitPlanesContent()} />
         : renderBitPlanesContent()}
     </div>
+  );
+
+  return (
+    <>
+      {rateLimit?.retryArtifact && <RateLimitedPage limit={rateLimit} onRetry={retry} />}
+      {result}
+    </>
   );
 }

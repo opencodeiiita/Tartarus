@@ -5,7 +5,7 @@ import { motion as Motion, useReducedMotion } from 'motion/react';
 import ToolCard from '../components/ToolCard';
 import CopyButton from '../components/CopyButton';
 import ResultFiles, { HexPanel } from '../components/ResultFiles';
-import { artifactUrl, fileSize, r0Preview, readResult } from '../lib/results';
+import { artifactUrl, fileSize, r0Preview, readResult, summarizeVerdict } from '../lib/results';
 import { ROUTES } from '../lib/routes';
 import './result.css';
 
@@ -53,22 +53,8 @@ function Summary({ submission, meta }) {
 }
 
 function Verdict({ tools, submission, onPlanes, preview }) {
-  const flags = [...new Set(tools.flatMap(tool => tool.flags))];
-  const found = tools.filter(tool => tool.state === 'found');
-  const incomplete = tools.some(tool => ['timeout', 'error'].includes(tool.state));
-  const skipped = tools.length > 0 && tools.every(tool => tool.state === 'skipped');
-  const pending = ['queued', 'running'].includes(submission.status);
-  const failed = submission.status === 'failed';
-  const count = found.length + ' of ' + tools.length + (tools.length === 1 ? ' tool' : ' tools');
-  let title = incomplete ? 'Analysis incomplete' : 'No findings';
-  if (!tools.length) title = 'No results';
-  if (skipped) title = 'All tools skipped';
-  if (found.length) title = 'Findings detected';
-  if (flags.length) title = flags.length === 1 ? 'Flag found' : 'Flags found';
-  if (failed) title = 'Analysis failed';
-  if (pending) title = submission.status === 'queued' ? 'Queued' : 'Analyzing…';
-  const seal = pending ? 'Running' : failed ? 'Failed' : flags.length ? 'Captured' :
-    found.length ? 'Found' : incomplete || skipped || !tools.length ? 'Review' : 'Nothing';
+  const { flags, found, errors, total, missing, pending, count, title, seal } =
+    summarizeVerdict(tools, submission);
   return (
     <section className="verdict" aria-label="Overall verdict">
       <div className="seal" aria-hidden>{seal}<small>{count}</small></div>
@@ -82,8 +68,10 @@ function Verdict({ tools, submission, onPlanes, preview }) {
         </div>}
         {pending ? <p>{submission.completed_tools} of {submission.total_tools} tools finished · {submission.progress}%</p>
           : <p>{found.length ? count + ' reported findings. ' + found.map(t => t.tool).join(', ') + '.' :
-            tools.length ? 'No tool reported a finding.' : 'No analyzer output is available.'}
-            {incomplete && ' Check the errors or timeouts below.'}</p>}
+            tools.length ? 'No returned tool reported a finding.' : 'No analyzer output is available.'}
+            {missing > 0 && (' ' + tools.length + ' of ' + total + ' planned tool results received; ' +
+              missing + (missing === 1 ? ' result missing.' : ' results missing.'))}
+            {errors && ' Check the errors or timeouts below.'}</p>}
       </div>
       {onPlanes && <aside>
         {preview.src && <img key={preview.src} src={preview.src} alt="Bit-plane preview"
