@@ -76,6 +76,8 @@ class Artifacts:
     budget: Budget = field(default_factory=Budget)
     items: list[dict] = field(default_factory=list)
     by_hash: dict[str, dict] = field(default_factory=dict)
+    # Successful archive expansions, keyed by digest, with their subtree height.
+    expanded: dict[str, int] = field(default_factory=dict)
 
     def add(self, stream, name: str, tool: str, *, count: bool = True) -> Path:
         """Write a bounded stream under an internally generated filename."""
@@ -303,11 +305,21 @@ def validate_members(archive: zipfile.ZipFile, budget: Budget) -> list[zipfile.Z
     return infos
 
 
-def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> None:
-    """Stream ZIP contents with a shared byte, count and recursion budget."""
+def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
+    """Expand each ZIP digest once; return its maximum archive subtree height."""
     if depth > _MAX_DEPTH:
         raise UnsafeCarving("ZIP nesting depth limit exceeded")
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    cached_height = artifacts.expanded.get(digest)
+    if cached_height is not None:
+        # A previously expanded archive may now occur deeper in another ZIP.
+        if depth + cached_height - 1 > _MAX_DEPTH:
+            raise UnsafeCarving("ZIP nesting depth limit exceeded")
+        return cached_height
+
     check_zip_directory(source, artifacts.budget)
+    height = 1
     with zipfile.ZipFile(source) as archive:
         members = validate_members(archive, artifacts.budget)
         for info in members:
@@ -316,9 +328,12 @@ def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> None:
                 continue
             with archive.open(info) as stream:
                 path = artifacts.add(stream, info.filename, "zipfile", count=False)
-            # ZIPs nested in ZIPs are analyzed, never blindly expanded.
+            # ZIPs nested in ZIPs share the same deduplication and resource budget.
             if zipfile.is_zipfile(path):
-                extract_zip(path, artifacts, depth + 1)
+                height = max(height, 1 + extract_zip(path, artifacts, depth + 1))
+    # Cache only after validation and all recursive extraction have succeeded.
+    artifacts.expanded[digest] = height
+    return height
 
 
 def inspect_foremost(directory: Path, expected: dict[str, int]) -> list[tuple[Path, int]]:
@@ -450,17 +465,13 @@ class CarvingAnalyzer(BaseAnalyzer):
                     for row in signatures
                 )
                 artifacts = Artifacts(stage)
-                expanded = set()
                 zip_offsets = {
                     row["offset"] for row in signatures if "zip archive" in row["description"].lower()
                 }
                 for start, end in zip_ranges(data):
                     tool = "binwalk" if start in zip_offsets else "zip-range"
                     path = artifacts.add(io.BytesIO(data[start:end]), f"zip-{start}.zip", tool)
-                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                    if digest not in expanded:
-                        extract_zip(path, artifacts)
-                        expanded.add(digest)
+                    extract_zip(path, artifacts)
 
                 for path, offset in foremost_scan(source, work, 15.0):
                     if is_image_self_match(path, offset, data):
@@ -468,10 +479,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                     with path.open("rb") as stream:
                         saved = artifacts.add(stream, path.name, "foremost")
                     if zipfile.is_zipfile(saved):
-                        digest = hashlib.sha256(saved.read_bytes()).hexdigest()
-                        if digest not in expanded:
-                            extract_zip(saved, artifacts)
-                            expanded.add(digest)
+                        extract_zip(saved, artifacts)
 
                 # No partial results are visible if anything is rejected.
                 if artifacts.items:

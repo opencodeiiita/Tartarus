@@ -250,6 +250,50 @@ class CarvingTests(unittest.TestCase):
         self.assertEqual(result.meta["processed_bytes"],
                          len(outer) + len(inner) + sum(len(value) for _, value in entries))
 
+    def test_foremost_recovers_already_expanded_stored_inner_zip(self):
+        prefix = make_png()
+        entries = [(f"{n}.txt", f"distinct-{n}".encode()) for n in range(50)]
+        inner = make_zip(entries)
+        info = zipfile.ZipInfo("inner.zip")
+        info.compress_type = zipfile.ZIP_STORED
+        outer = make_zip([(info, inner)])
+        inner_offset = len(prefix) + outer.index(inner)
+        commands = MockCommands(
+            [("00000001.zip", inner_offset, inner)],
+            zip_offsets=[len(prefix), inner_offset],
+        )
+        result = self.run_mocked(prefix + outer, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = [(self.results / path).read_bytes() for path in result.files]
+        self.assertCountEqual(recovered, [outer, inner, *(value for _, value in entries)])
+        inner_item = next(item for item in result.meta["files"]
+                          if item["sha256"] == hashlib.sha256(inner).hexdigest())
+        self.assertEqual(set(inner_item["tools"]), {"zipfile", "foremost"})
+        # Charge both raw copies, but never expand the same archive twice.
+        self.assertEqual(result.meta["processed_bytes"],
+                         len(outer) + 2 * len(inner) + sum(len(v) for _, v in entries))
+
+    def test_identical_nested_zip_members_expand_once(self):
+        entries = [(f"{n}.txt", f"distinct-{n}".encode()) for n in range(50)]
+        inner = make_zip(entries)
+        outer = make_zip([("first.zip", inner), ("second.zip", inner)])
+        result = self.run_mocked(make_png() + outer)
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = [(self.results / path).read_bytes() for path in result.files]
+        self.assertCountEqual(recovered, [outer, inner, *(value for _, value in entries)])
+        self.assertEqual(result.meta["processed_bytes"],
+                         len(outer) + 2 * len(inner) + sum(len(v) for _, v in entries))
+
+    def test_cached_zip_cannot_bypass_nesting_limit(self):
+        leaf = make_zip([("flag.txt", b"small")])
+        child = make_zip([("leaf.zip", leaf)])
+        # First expand child at depth one; then encounter it at depth three.
+        deep = make_zip([("middle.zip", make_zip([("child.zip", child)]))])
+        result = self.run_mocked(make_png() + child + deep)
+        self.assertEqual(result.status, "error", result.summary)
+        self.assertIn("nesting depth", result.summary)
+        self.assert_no_artifacts()
+
     def test_consecutive_independent_zips_with_explicit_signatures(self):
         prefix = make_png()
         first = make_zip([("a.txt", b"first")])
