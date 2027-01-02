@@ -119,6 +119,8 @@ class Artifacts:
     used_names: set[str] = field(default_factory=set)
     # Successful archive expansions, keyed by digest, with their subtree height.
     expanded: dict[str, int] = field(default_factory=dict)
+    # (kind, tool, header prefix) -> consumed length -> digest -> subtree height.
+    compressed_spans: dict[tuple[str, str, bytes], dict[int, dict[str, int]]] = field(default_factory=dict)
 
     def add(self, stream, name: str, tool: str, *, count: bool = True) -> Path:
         """Write a bounded stream under an internally generated filename."""
@@ -1107,6 +1109,46 @@ def _xz_padding_end(raw_stream, pos: int, budget: Budget) -> int:
     return pos if (pos - start) % 4 == 0 else start
 
 
+def _cached_compressed_span(
+    raw_stream, start: int, kind: str, known: dict[int, dict[str, int]],
+    budget: Budget, depth: int,
+) -> tuple[int, int] | None:
+    """Match only exact, complete compressed runs, independent of sibling bytes."""
+    if not known:
+        return None
+    raw_stream.seek(0, io.SEEK_END)
+    available = int(raw_stream.tell()) - start
+    digest = hashlib.sha256()
+    hashed = 0
+    for length in sorted(known):
+        if length > available:
+            break
+        raw_stream.seek(start + hashed)
+        # Hash each prefix incrementally, rather than rereading it for each length.
+        while hashed < length:
+            budget.check_deadline()
+            chunk = raw_stream.read(min(_CHUNK, length - hashed))
+            if not chunk:
+                return None
+            digest.update(chunk)
+            hashed += len(chunk)
+        height = known[length].get(digest.hexdigest())
+        if height is None:
+            continue
+        end = start + length
+        continuation = _xz_padding_end(raw_stream, end, budget) if kind == "xz" else end
+        raw_stream.seek(continuation)
+        if validate_stream_magic(raw_stream.read(12), 0, kind):
+            # A matching prefix can be part of a longer concatenated run.
+            # Leave possible continuations (even corrupt ones) to the decoder.
+            continue
+        if depth + height - 1 > _MAX_DEPTH:
+            raise UnsafeCarving("Archive nesting depth limit exceeded")
+        raw_stream.seek(end)
+        return height, length
+    return None
+
+
 def extract_compressed_stream(
     raw_stream,
     kind: str,
@@ -1124,6 +1166,14 @@ def extract_compressed_stream(
     if depth > _MAX_DEPTH:
         raise UnsafeCarving("Archive nesting depth limit exceeded")
     start_pos = int(raw_stream.tell())
+    artifacts.budget.check_deadline()
+    cache_key = (kind, tool, raw_stream.read(10))
+    cached = _cached_compressed_span(
+        raw_stream, start_pos, kind, artifacts.compressed_spans.get(cache_key, {}),
+        artifacts.budget, depth,
+    )
+    if cached is not None:
+        return cached
     pos = start_pos
     member_paths: list[Path] = []
     while True:
@@ -1155,7 +1205,12 @@ def extract_compressed_stream(
     # enclosing archive first, even when one member is a valid archive alone.
     with _ConcatStream(member_paths, artifacts.budget) as combined:
         height = _scan_members(combined, artifacts, depth, output_name)
-    return height, pos - start_pos
+    consumed = pos - start_pos
+    if consumed > 0:
+        span = _SubStream(raw_stream, start_pos, consumed, artifacts.budget)
+        digest = _stream_sha256(span, artifacts.budget)
+        artifacts.compressed_spans.setdefault(cache_key, {}).setdefault(consumed, {})[digest] = height
+    return height, consumed
 
 
 def _zip_candidate(data: bytes, offset: int) -> bool:

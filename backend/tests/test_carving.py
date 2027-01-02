@@ -1734,6 +1734,80 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                     self.assertIn("Too many possible gzip headers", result.summary)
                     self.assert_no_artifacts()
 
+    def test_nested_compressed_cache_preserves_following_siblings(self):
+        prefix = make_png()
+        payload = b"A" * (16 * 1024 * 1024)
+        inner = gzip.compress(payload, mtime=0)
+        first = gzip.compress(inner + make_zip([("one.txt", b"first")]))
+        second = bz2.compress(inner + make_zip([("two.txt", b"second")]))
+        commands = MockCommands(extra_signatures=[
+            (len(prefix), "gzip compressed data"),
+            (len(prefix) + len(first), "bzip2 compressed data"),
+        ])
+        result = self.run_mocked(prefix + first + second, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        files = self.recovered_bytes(result)
+        for expected in (payload, b"first", b"second"):
+            self.assertEqual(files.count(expected), 1)
+
+    def test_compressed_cache_checks_exact_span_and_continuation(self):
+        from app.analyzers import carving as carving_mod
+
+        for kind, compress in (("gzip", gzip.compress), ("bz2", bz2.compress), ("xz", lzma.compress)):
+            with self.subTest(kind=kind):
+                stage = self.root / kind
+                stage.mkdir()
+                budget = Budget(byte_limit=10000)
+                artifacts = Artifacts(stage, budget)
+                first = compress(b"A" * 1000)
+                different = compress(b"B" * 1000)
+
+                def expand(data, kind=kind, artifacts=artifacts):
+                    return carving_mod.extract_compressed_stream(
+                        io.BytesIO(data), kind, artifacts, output_name="file.bin",
+                        tool=kind, scan_tail=True,
+                    )
+
+                self.assertEqual(expand(first + b"first sibling"), (1, len(first)))
+                self.assertEqual(budget.consumed, 1000)
+                self.assertEqual(expand(first + b"another sibling"), (1, len(first)))
+                self.assertEqual(budget.consumed, 1000)
+                self.assertEqual(expand(different), (1, len(different)))
+                self.assertEqual(budget.consumed, 2000)
+                # The cached first member is now followed by a valid continuation.
+                # It must not hide the continuation or skip its validation.
+                padding = bytes(4) if kind == "xz" else b""
+                later = compress(b"C" * 500)
+                joined = first + padding + later
+                self.assertEqual(expand(joined), (1, len(joined)))
+                self.assertEqual(budget.consumed, 3500)
+                self.assertEqual(expand(joined + b"last sibling"), (1, len(joined)))
+                self.assertEqual(budget.consumed, 3500)
+                self.assertIn(b"C" * 500, [path.read_bytes() for path in stage.iterdir()])
+                with self.assertRaisesRegex(UnsafeCarving, "Truncated"):
+                    expand(first + padding + later[:-3])
+
+    def test_compressed_span_cache_cannot_bypass_depth(self):
+        from app.analyzers import carving as carving_mod
+
+        stage = self.root / "depth-cache"
+        stage.mkdir()
+        artifacts = Artifacts(stage)
+        inner = gzip.compress(make_zip([("flag.txt", b"flag")]))
+        for depth in (1, 3):
+            raw = io.BytesIO(inner + b"following bytes")
+            if depth == 1:
+                self.assertEqual(carving_mod.extract_compressed_stream(
+                    raw, "gzip", artifacts, output_name="data.bin", tool="gzip",
+                    depth=depth, scan_tail=True,
+                ), (2, len(inner)))
+            else:
+                with self.assertRaisesRegex(UnsafeCarving, "nesting depth limit"):
+                    carving_mod.extract_compressed_stream(
+                        raw, "gzip", artifacts, output_name="data.bin", tool="gzip",
+                        depth=depth, scan_tail=True,
+                    )
+
     def test_gzip_continuation_probes_count_once(self):
         prefix = make_png()
         noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
