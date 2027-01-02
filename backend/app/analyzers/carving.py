@@ -78,6 +78,13 @@ class Budget:
     entries: int = 0
     deadline: float | None = None
     fragment_candidates: int = 0
+    gzip_probes: int = 0
+
+    def count_gzip_probe(self) -> None:
+        self.check_deadline()
+        self.gzip_probes += 1
+        if self.gzip_probes > _MAX_CANDIDATES:
+            raise UnsafeCarving("Too many possible gzip headers")
 
     def count_fragment_candidate(self) -> None:
         """Share the scan limit across fragment runs, including empty archives."""
@@ -1092,6 +1099,7 @@ def extract_compressed_stream(
     output_name: str,
     tool: str,
     depth: int = 1,
+    scan_tail: bool = False,
 ) -> tuple[int, int]:
     """Decompress one or more concatenated gzip/bzip2/xz members with strict bounds.
 
@@ -1114,7 +1122,12 @@ def extract_compressed_stream(
         pos = member_end
         raw_stream.seek(pos)
         peek = raw_stream.read(512 if kind == "gzip" else 12)
-        if not _stream_candidate(peek, 0, kind):
+        # Only the logical archive scanner revisits rejected bytes. Elsewhere
+        # let the decoder report a corrupt continuation instead of losing it.
+        if scan_tail:
+            if not _stream_candidate(peek, 0, kind, artifacts.budget):
+                break
+        elif not validate_stream_magic(peek, 0, kind):
             break
 
     # Compression boundaries can coincide with a nested file. Resolve the
@@ -1139,12 +1152,13 @@ def _zip_candidate(data: bytes, offset: int) -> bool:
     return False
 
 
-def _stream_candidate(data: bytes, offset: int, kind: str) -> bool:
+def _stream_candidate(data: bytes, offset: int, kind: str, budget: Budget) -> bool:
     """Apply the same bounded check at boundaries and inside unstructured data."""
     if not validate_stream_magic(data, offset, kind):
         return False
     if kind != "gzip":
         return True
+    budget.count_gzip_probe()
     try:
         if not data[offset + 3] & 0x1E:
             # No optional fields. Probe raw DEFLATE so checksum failures
@@ -1162,7 +1176,7 @@ def _stream_candidate(data: bytes, offset: int, kind: str) -> bool:
     return True
 
 
-def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget, probes: int = 0) -> int:
+def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
     """Search the logical bytes, independent of the compressor's split points."""
     while pos < stream.total_size:
         budget.check_deadline()
@@ -1185,14 +1199,10 @@ def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget, probes:
         ):
             offset = data.find(marker)
             while 0 <= offset < best:
-                if kind == "gzip" and validate_stream_magic(data, offset, kind):
-                    budget.check_deadline()
-                    probes += 1
-                    if probes > _MAX_CANDIDATES:
-                        raise UnsafeCarving("Too many possible gzip headers")
+                # Leave the DEFLATE probe and its accounting to _scan_members.
                 valid = (
                     _zip_candidate(data, offset) if kind == "zip"
-                    else _stream_candidate(data, offset, kind)
+                    else validate_stream_magic(data, offset, kind)
                 )
                 if valid:
                     best = offset
@@ -1214,6 +1224,7 @@ def _scan_members(
 ) -> int:
     """Expand consecutive archives in logical byte order without restaging."""
     cursor = 0
+    checked_gzip_at = -1
     max_sub_height = 1
     while cursor < combined.total_size:
         artifacts.budget.check_deadline()
@@ -1279,14 +1290,13 @@ def _scan_members(
         else:
             sub_kind = None
             for candidate_kind in ("xz", "gzip", "bz2"):
-                if _stream_candidate(head, 0, candidate_kind):
+                if candidate_kind == "gzip" and cursor == checked_gzip_at:
+                    continue
+                if _stream_candidate(head, 0, candidate_kind, artifacts.budget):
                     sub_kind = candidate_kind
                     break
             if sub_kind is None:
-                cursor = _next_archive_start(
-                    combined, cursor + 1, artifacts.budget,
-                    probes=int(validate_stream_magic(head, 0, "gzip")),
-                )
+                cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
                 continue
             artifacts.budget.count_fragment_candidate()
             sub = _SubStream(
@@ -1299,11 +1309,15 @@ def _scan_members(
                 output_name=_decompressed_name(output_name or "archive", sub_kind),
                 tool=sub_kind,
                 depth=depth + 1,
+                scan_tail=True,
             )
             if consumed <= 0:
                 break
             max_sub_height = max(max_sub_height, 1 + sub_height)
             cursor += consumed
+            if sub_kind == "gzip":
+                # The continuation check already ruled out gzip at this byte.
+                checked_gzip_at = cursor
 
     # A recognized header without an exact boundary still needs the
     # standard decoder's validation (including truncation and CRC checks).

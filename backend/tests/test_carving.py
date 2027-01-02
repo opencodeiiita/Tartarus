@@ -1658,6 +1658,60 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                     for value in (b"first", b"last"):
                         self.assertEqual(files.count(value), 1)
 
+    def test_corrupt_middle_gzip_member_rolls_back(self):
+        prefix = make_png()
+        first, middle, last = map(gzip.compress, (b"first", b"middle", b"last"))
+        # Reserved DEFLATE block type after an intact gzip header.
+        broken = first + middle[:10] + bytes([middle[10] | 6]) + middle[11:] + last
+        nested = make_tar([("report.gz", broken)])
+        for label, kind, payload in (
+            ("direct", "gzip", broken),
+            ("tar-gz", "gzip", gzip.compress(nested)),
+            ("tar-bz", "bzip2", bz2.compress(nested)),
+            ("tar-xz", "xz", lzma.compress(nested)),
+        ):
+            with self.subTest(case=label):
+                self.results = self.root / label
+                commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                result = self.run_mocked(prefix + payload, commands)
+                self.assertEqual(result.status, "error", result.summary)
+                self.assert_no_artifacts()
+
+    def test_gzip_probe_limit_spans_archive_gaps(self):
+        prefix = make_png()
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        archive = make_zip([("middle.txt", b"middle")])
+        for left, right in ((50, 50), (50, 51), (60, 60)):
+            with self.subTest(left=left, right=right):
+                self.results = self.root / f"gap-{left}-{right}"
+                commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
+                payload = gzip.compress(noise * left + archive + noise * right)
+                result = self.run_mocked(prefix + payload, commands)
+                if left + right == 100:
+                    self.assertEqual(result.status, "found", result.summary)
+                    self.assertIn(b"middle", self.recovered_bytes(result))
+                else:
+                    self.assertEqual(result.status, "error", result.summary)
+                    self.assertIn("Too many possible gzip headers", result.summary)
+                    self.assert_no_artifacts()
+
+    def test_gzip_continuation_probes_count_once(self):
+        prefix = make_png()
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        pair = gzip.compress(b"first") + gzip.compress(b"last")
+        for count in (98, 99):
+            with self.subTest(count=count):
+                self.results = self.root / f"pair-{count}"
+                commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
+                result = self.run_mocked(prefix + gzip.compress(pair + noise * count), commands)
+                if count == 98:
+                    self.assertEqual(result.status, "found", result.summary)
+                    self.assertIn(b"last", self.recovered_bytes(result))
+                else:
+                    self.assertEqual(result.status, "error", result.summary)
+                    self.assertIn("Too many possible gzip headers", result.summary)
+                    self.assert_no_artifacts()
+
     def test_gzip_probe_limit_still_applies_to_unstructured_input(self):
         prefix = make_png()
         noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
