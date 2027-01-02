@@ -57,7 +57,9 @@ export default function HexViewer({ groups, flags, onRateLimit }) {
   const rows = shown
     ? toHexRows(shown.bytes, { base: span.from, start: span.start, end: span.end, flags, perRow })
     : [];
-  const total = shown?.total ?? 0;
+  const total = shown ? shown.total : 0;
+  const sizeKnown = total !== null;
+  const paged = !sizeKnown || total > PAGE_BYTES;
 
   const chooseFile = (event) => {
     setChosenPath(event.target.value);
@@ -83,15 +85,16 @@ export default function HexViewer({ groups, flags, onRateLimit }) {
         </select>
         <span role="status" className="result-note">
           {busy && 'Reading bytes…'}
-          {!busy && shown && total > PAGE_BYTES && (
+          {!busy && shown && paged && (
             <>
               <code>{formatOffset(span.start)}</code> to{' '}
-              <code>{formatOffset(Math.min(span.end, total) - 1)}</code> of {formatBytes(total)}
+              <code>{formatOffset(Math.min(span.end, total ?? span.end) - 1)}</code>
+              {sizeKnown && ` of ${formatBytes(total)}`}
             </>
           )}
-          {!busy && shown && total <= PAGE_BYTES && formatBytes(total)}
+          {!busy && shown && !paged && formatBytes(total)}
         </span>
-        {total > PAGE_BYTES && (
+        {paged && (
           <div className="result-hex-pages">
             <button
               type="button"
@@ -104,7 +107,7 @@ export default function HexViewer({ groups, flags, onRateLimit }) {
             </button>
             <button
               type="button"
-              disabled={busy || span.end >= total}
+              disabled={busy || (sizeKnown && span.end >= total)}
               onClick={() => setPage(page + 1)}
               className="btn btn-outline btn-sm"
             >
