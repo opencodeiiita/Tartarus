@@ -30,6 +30,9 @@ class SubmissionStatusResponse(BaseModel):
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
     results: list[ToolResult]
+    mime: str | None = None
+    size: int | None = None
+    sha256: str | None = None
 
 
 def _is_expired(status: str, expires_at: datetime) -> bool:
@@ -99,7 +102,11 @@ def _collect_allowed_artifacts(results: list[ToolResult]) -> set[str]:
     return allowed
 
 
-@router.get("/submissions/{submission_id}", response_model=SubmissionStatusResponse)
+@router.get(
+    "/submissions/{submission_id}",
+    response_model=SubmissionStatusResponse,
+    response_model_exclude_unset=True,
+)
 async def get_submission_status(
     submission_id: str,
     submissions: Annotated[SubmissionRepository, Depends(get_submission_repository)],
@@ -124,23 +131,18 @@ async def get_submission_status(
     finished_tools = len({result.tool for result in results})
     total_tools = max(submission.planned_analyzers, finished_tools)
 
-    if submission.status == "completed":
-        return SubmissionStatusResponse(
-            submission_id=submission.id,
-            status="done",
-            progress=100,
-            completed_tools=finished_tools,
-            total_tools=total_tools,
-            results=results,
-        )
-
-    progress = 0
+    completed = submission.status == "completed"
+    progress = 100 if completed else 0
     if submission.status == "running" and submission.planned_analyzers > 0:
         progress = min(99, (100 * finished_tools) // submission.planned_analyzers)
 
     return SubmissionStatusResponse(
         submission_id=submission.id,
-        status=submission.status,
+        status="done" if completed else submission.status,
+        # Legacy records may contain another uploader’s name. Never serialize it.
+        mime=submission.mime,
+        size=submission.size,
+        sha256=submission.sha256,
         progress=progress,
         completed_tools=finished_tools,
         total_tools=total_tools,
