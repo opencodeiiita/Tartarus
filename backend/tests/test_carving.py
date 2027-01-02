@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import shutil
 import stat
 import sys
+import tarfile
 import tempfile
+import time
 import unittest
 import warnings
 import zipfile
@@ -21,14 +26,18 @@ from PIL import Image
 
 from app.analyzers.base import AnalyzerContext
 from app.analyzers.carving import (
+    _LZMA_MEMLIMIT,
     Artifacts,
     Budget,
     CarvingAnalyzer,
     UnsafeCarving,
+    binwalk_archive_offsets,
     inspect_foremost,
+    is_valid_tar_header,
     parse_audit,
     parse_signatures,
     safe_member,
+    validate_stream_magic,
     zip_ranges,
 )
 from app.analyzers.registry import get_default_registry, run_analyzer
@@ -62,6 +71,26 @@ def make_zip(entries: list[tuple[str | zipfile.ZipInfo, bytes]]) -> bytes:
     return buffer.getvalue()
 
 
+def make_tar(
+    entries: list[tuple[str | tarfile.TarInfo, bytes]],
+    *, fmt: int = tarfile.USTAR_FORMAT,
+) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:", format=fmt) as archive:
+        for entry, data in entries:
+            if isinstance(entry, tarfile.TarInfo):
+                info = entry
+            else:
+                info = tarfile.TarInfo(name=entry)
+                info.size = len(data)
+            if info.isfile():
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+            else:
+                archive.addfile(info)
+    return buffer.getvalue()
+
+
 def audit_text(rows: list[tuple[str, int]]) -> str:
     text = "Num Name (bs=512) Size File Offset Comment\n"
     for i, (name, offset) in enumerate(rows):
@@ -79,9 +108,11 @@ class MockCommands:
     def __init__(
         self, files: list[tuple[str, int, bytes]] | None = None,
         zip_offsets: list[int] | None = None,
+        extra_signatures: list[tuple[int, str]] | None = None,
     ):
         self.files = files or []
         self.zip_offsets = zip_offsets
+        self.extra_signatures = extra_signatures or []
         self.calls = []
 
     def __call__(self, argv, cwd, timeout, **kwargs):
@@ -93,6 +124,7 @@ class MockCommands:
             if offsets is None:
                 offsets = [match.start() for match in re.finditer(rb"PK\x03\x04", self_data)]
             rows.extend(f"{offset} 0x{offset:X} Zip archive data" for offset in offsets)
+            rows.extend(f"{offset} 0x{offset:X} {desc}" for offset, desc in self.extra_signatures)
             return success("\n".join(rows))
         if argv[0] != "prlimit" or "foremost" not in argv:
             raise AssertionError(f"Unexpected command {argv}")
@@ -538,6 +570,787 @@ class RealBinaryTests(unittest.TestCase):
             total += exercised
             print(f"Real sample fixtures: {folder}: {exercised}/{len(fixtures)} exercised")
         print(f"Real sample fixtures: {total} total exercised")
+
+
+class ArchiveAndStreamCarvingTests(unittest.TestCase):
+    """Tests for TAR, gzip, bzip2, xz, mixed nesting, collisions and deadlines."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "input.png"
+        self.results = self.root / "results"
+
+    def context(self, data: bytes, mime: str = "image/png") -> AnalyzerContext:
+        self.source.write_bytes(data)
+        return AnalyzerContext(self.source, self.results, mime)
+
+    def run_mocked(self, data: bytes, commands: MockCommands | None = None):
+        with patch("app.analyzers.carving.run_tool", side_effect=commands or MockCommands()):
+            return CarvingAnalyzer().run(self.context(data))
+
+    def assert_no_artifacts(self):
+        self.assertFalse((self.results / "carving").exists())
+        if self.results.exists():
+            self.assertEqual(list(self.results.iterdir()), [])
+
+    def recovered_bytes(self, result) -> list[bytes]:
+        return [(self.results / path).read_bytes() for path in result.files]
+
+    def test_binwalk_carves_tar_gzip_bzip2_and_xz(self):
+        prefix = make_png()
+        tar_data = make_tar([("dir/from_tar.txt", b"tar-flag")])
+        gz_data = gzip.compress(b"gzip-flag")
+        bz2_data = bz2.compress(b"bzip2-flag")
+        xz_data = lzma.compress(b"xz-flag", format=lzma.FORMAT_XZ)
+        payload = prefix + tar_data + gz_data + bz2_data + xz_data
+        off_tar = len(prefix)
+        off_gz = off_tar + len(tar_data)
+        off_bz2 = off_gz + len(gz_data)
+        off_xz = off_bz2 + len(bz2_data)
+        sigs = [
+            (off_tar, "POSIX tar archive (GNU)"),
+            (off_gz, "gzip compressed data, from Unix"),
+            (off_bz2, "bzip2 compressed data, block size = 900k"),
+            (off_xz, "xz compressed data"),
+        ]
+        result = self.run_mocked(payload, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        for expected in (b"tar-flag", b"gzip-flag", b"bzip2-flag", b"xz-flag"):
+            self.assertIn(expected, recovered)
+
+    def test_binwalk_invalid_and_spoofed_offsets_ignored(self):
+        prefix = make_png()
+        bad_tar = bytearray(make_tar([("ok.txt", b"hello")]))
+        bad_tar[148:156] = b"0000000\x00"  # corrupt checksum
+        data = prefix + bytes(bad_tar) + b"not-a-gzip" + b"BZh0badlevel" + b"\xfd7zXZ\x01"
+        off_tar = len(prefix)
+        off_gz = off_tar + len(bad_tar)
+        off_bz2 = off_gz + len(b"not-a-gzip")
+        off_xz = off_bz2 + len(b"BZh0badlevel")
+        self.assertFalse(is_valid_tar_header(data, off_tar))
+        self.assertFalse(validate_stream_magic(data, off_gz, "gzip"))
+        self.assertFalse(validate_stream_magic(data, off_bz2, "bz2"))
+        self.assertFalse(validate_stream_magic(data, off_xz, "xz"))
+        sigs = [
+            (off_tar, "POSIX tar archive"),
+            (off_gz, "gzip compressed data"),
+            (off_bz2, "bzip2 compressed data"),
+            (off_xz, "xz compressed data"),
+        ]
+        result = self.run_mocked(data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "nothing", result.summary)
+        self.assert_no_artifacts()
+
+    def test_binwalk_candidate_limit_enforced(self):
+        gz_chunk = gzip.compress(b"x")
+        data = gz_chunk * 101
+        sigs = [
+            {"offset": i * len(gz_chunk), "description": "gzip compressed data"}
+            for i in range(101)
+        ]
+        with self.assertRaises(UnsafeCarving):
+            binwalk_archive_offsets(sigs, data, [])
+
+    def test_mixed_nested_targz_containing_zip(self):
+        prefix = make_png()
+        inner_zip = make_zip([("nested/flag.txt", b"TARTARUS{targz_zip}")])
+        tar_bytes = make_tar([("bundle.zip", inner_zip)])
+        targz = gzip.compress(tar_bytes)
+        data = prefix + targz
+        sigs = [(len(prefix), "gzip compressed data")]
+        result = self.run_mocked(data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertIn(b"TARTARUS{targz_zip}", self.recovered_bytes(result))
+
+    def test_mixed_nested_zip_containing_tarbz2(self):
+        prefix = make_png()
+        tar_bytes = make_tar([("inner/secret.txt", b"TARTARUS{zip_tarbz2}")])
+        tarbz2 = bz2.compress(tar_bytes)
+        outer_zip = make_zip([("payload.tar.bz2", tarbz2)])
+        result = self.run_mocked(prefix + outer_zip)
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertIn(b"TARTARUS{zip_tarbz2}", self.recovered_bytes(result))
+
+    def test_mixed_nested_tarxz_and_foremost_targz(self):
+        prefix = make_png()
+        tar_xz = lzma.compress(
+            make_tar([("deep.txt", b"TARTARUS{tarxz}")]),
+            format=lzma.FORMAT_XZ,
+        )
+        foremost_targz = gzip.compress(make_tar([("from_foremost.txt", b"TARTARUS{fm_targz}")]))
+        data = prefix + tar_xz
+        commands = MockCommands(
+            files=[("00000001.gz", len(prefix), foremost_targz)],
+            extra_signatures=[(len(prefix), "xz compressed data")],
+        )
+        result = self.run_mocked(data, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(b"TARTARUS{tarxz}", recovered)
+        self.assertIn(b"TARTARUS{fm_targz}", recovered)
+
+    def test_stored_nested_tar_inside_tar_respects_outer_span(self):
+        prefix = make_png()
+        inner_tar = make_tar([("leaf.txt", b"inner-tar-payload")])
+        outer_tar = make_tar([("inner.tar", inner_tar)])
+        outer_offset = len(prefix)
+        inner_offset = outer_offset + outer_tar.index(inner_tar)
+        sigs = [
+            (outer_offset, "POSIX tar archive"),
+            (inner_offset, "POSIX tar archive"),
+        ]
+        result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertCountEqual(recovered, [inner_tar, b"inner-tar-payload"])
+
+    def test_mixed_nesting_depth_limit_rejected(self):
+        # depth 1: zip -> depth 2: gzip -> depth 3: tar -> depth 4: zip (exceeds _MAX_DEPTH=3)
+        depth4_zip = make_zip([("flag.txt", b"too-deep")])
+        depth3_tar = make_tar([("level4.zip", depth4_zip)])
+        depth2_gz = gzip.compress(depth3_tar)
+        depth1_zip = make_zip([("level2.tar.gz", depth2_gz)])
+        result = self.run_mocked(make_png() + depth1_zip)
+        self.assertEqual(result.status, "error", result.summary)
+        self.assertIn("nesting depth", result.summary)
+        self.assert_no_artifacts()
+
+    def test_cached_tar_cannot_bypass_nesting_limit(self):
+        prefix = make_png()
+        leaf_zip = make_zip([("flag.txt", b"small")])
+        child_tar = make_tar([("leaf.zip", leaf_zip)])
+        deep_zip = make_zip([("mid.zip", make_zip([("child.tar", child_tar)]))])
+        data = prefix + child_tar + deep_zip
+        sigs = [(len(prefix), "POSIX tar archive")]
+        result = self.run_mocked(data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "error", result.summary)
+        self.assertIn("nesting depth", result.summary)
+        self.assert_no_artifacts()
+
+    def test_tar_filename_collisions_disambiguated_without_overwrite(self):
+        prefix = make_png()
+        tar_data = make_tar([
+            ("dir/note.txt", b"first-version"),
+            ("dir/note__2.txt", b"explicit-second"),
+            ("dir/note.txt", b"second-version"),
+        ])
+        sigs = [(len(prefix), "POSIX tar archive")]
+        result = self.run_mocked(prefix + tar_data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertCountEqual(recovered, [b"first-version", b"second-version", b"explicit-second"])
+        names = [item["name"] for item in result.meta["files"]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(names), {"dir/note.txt", "dir/note__2.txt", "dir/note__3.txt"})
+
+    def test_tar_traversal_and_unsafe_paths_rejected(self):
+        prefix = make_png()
+        for bad_name in ("../outside.txt", "/etc/passwd", "a/../b.txt", "./hidden.txt"):
+            with self.subTest(name=bad_name):
+                self.results = self.root / f"res-{hashlib.md5(bad_name.encode()).hexdigest()[:8]}"
+                tar_data = make_tar([("safe.txt", b"ok"), (bad_name, b"evil")])
+                sigs = [(len(prefix), "POSIX tar archive")]
+                result = self.run_mocked(prefix + tar_data, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "error", result.summary)
+                self.assertFalse((self.root / "outside.txt").exists())
+                self.assert_no_artifacts()
+
+    def test_tar_links_special_files_and_type_mismatch_rejected(self):
+        prefix = make_png()
+        cases = []
+
+        sym = tarfile.TarInfo("link.txt")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "../outside.txt"
+        cases.append(("symlink", sym))
+
+        hard = tarfile.TarInfo("hard.txt")
+        hard.type = tarfile.LNKTYPE
+        hard.linkname = "safe.txt"
+        cases.append(("hardlink", hard))
+
+        fifo = tarfile.TarInfo("pipe")
+        fifo.type = tarfile.FIFOTYPE
+        cases.append(("fifo", fifo))
+
+        dev = tarfile.TarInfo("null")
+        dev.type = tarfile.CHRTYPE
+        dev.devmajor = 1
+        dev.devminor = 3
+        cases.append(("chrdev", dev))
+
+        mismatch = tarfile.TarInfo("dir/file.txt/")
+        mismatch.type = tarfile.REGTYPE
+        cases.append(("type_mismatch", mismatch))
+
+        for label, info in cases:
+            with self.subTest(kind=label):
+                self.results = self.root / f"special-{label}"
+                tar_data = make_tar([(info, b"payload" if info.isfile() else b"")])
+                sigs = [(len(prefix), "POSIX tar archive")]
+                result = self.run_mocked(prefix + tar_data, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "error", result.summary)
+                self.assert_no_artifacts()
+
+    def test_tar_entry_flood_rejected_lazily(self):
+        prefix = make_png()
+        entries = [(f"f{i}.txt", b"x") for i in range(160)]
+        tar_data = make_tar(entries)
+        sigs = [(len(prefix), "POSIX tar archive")]
+        next_calls = 0
+        orig_next = tarfile.TarFile.next
+
+        def counted_next(tar_self):
+            nonlocal next_calls
+            next_calls += 1
+            return orig_next(tar_self)
+
+        with patch.object(tarfile.TarFile, "next", counted_next):
+            result = self.run_mocked(prefix + tar_data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "error", result.summary)
+        self.assertIn("File count limit", result.summary)
+        self.assertLessEqual(next_calls, 102)
+        self.assert_no_artifacts()
+
+    def test_oversized_compressed_streams_rejected(self):
+        prefix = make_png()
+        big = b"A" * (128 * 1024)
+        cases = [
+            ("gzip", gzip.compress(big), "gzip compressed data"),
+            ("bz2", bz2.compress(big), "bzip2 compressed data"),
+            ("xz", lzma.compress(big, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+        for kind, compressed, desc in cases:
+            with self.subTest(kind=kind):
+                self.results = self.root / f"oversized-{kind}"
+                sigs = [(len(prefix), desc)]
+                with patch("app.analyzers.carving._MAX_FILE", 64 * 1024):
+                    result = self.run_mocked(
+                        prefix + compressed, MockCommands(extra_signatures=sigs)
+                    )
+                self.assertEqual(result.status, "error", result.summary)
+                self.assertIn("byte limit", result.summary)
+                self.assert_no_artifacts()
+
+    def test_truncated_compressed_streams_rejected(self):
+        prefix = make_png()
+        payload = b"hello world " * 500
+        cases = [
+            ("gzip", gzip.compress(payload)[:-8], "gzip compressed data"),
+            ("bz2", bz2.compress(payload)[:-8], "bzip2 compressed data"),
+            ("xz", lzma.compress(payload, format=lzma.FORMAT_XZ)[:-16], "xz compressed data"),
+        ]
+        for kind, truncated, desc in cases:
+            with self.subTest(kind=kind):
+                self.results = self.root / f"truncated-{kind}"
+                sigs = [(len(prefix), desc)]
+                result = self.run_mocked(prefix + truncated, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "error", result.summary)
+                self.assert_no_artifacts()
+
+    def test_xz_memlimit_enforced_and_caught(self):
+        prefix = make_png()
+        xz_data = lzma.compress(b"bounded-xz-data" * 100, format=lzma.FORMAT_XZ)
+        sigs = [(len(prefix), "xz compressed data")]
+        seen_kwargs = []
+        real_decompressor = lzma.LZMADecompressor
+
+        def spy_decompressor(*args, **kwargs):
+            seen_kwargs.append(kwargs)
+            return real_decompressor(*args, **kwargs)
+
+        with patch("app.analyzers.carving.lzma.LZMADecompressor", side_effect=spy_decompressor):
+            result = self.run_mocked(prefix + xz_data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(seen_kwargs[0].get("format"), lzma.FORMAT_XZ)
+        self.assertEqual(seen_kwargs[0].get("memlimit"), _LZMA_MEMLIMIT)
+
+        # When the decoder rejects a stream for exceeding memlimit, fail closed.
+        self.results = self.root / "xz-memlimit-exceeded"
+        with patch("app.analyzers.carving._LZMA_MEMLIMIT", 1):
+            result = self.run_mocked(prefix + xz_data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "error", result.summary)
+        self.assert_no_artifacts()
+
+    def test_deadline_exceeded_during_tar_compressed_and_zip_extraction(self):
+        prefix = make_png()
+        cases = [
+            (
+                "tar",
+                prefix + make_tar([(f"f{i}.txt", b"data") for i in range(5)]),
+                MockCommands(extra_signatures=[(len(prefix), "POSIX tar archive")]),
+            ),
+            (
+                "gzip",
+                prefix + gzip.compress(b"Z" * (200 * 1024)),
+                MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")]),
+            ),
+            (
+                "zip",
+                prefix + make_zip([(f"f{i}.txt", b"data") for i in range(5)]),
+                MockCommands(),
+            ),
+        ]
+        for label, payload, commands in cases:
+            with self.subTest(kind=label):
+                self.results = self.root / f"deadline-{label}"
+                clock = iter([100.0, 100.0, 200.0, 200.0, 200.0, 200.0])
+                with patch(
+                    "app.analyzers.carving.time.monotonic",
+                    side_effect=lambda c=clock: next(c, 200.0),
+                ):
+                    result = self.run_mocked(payload, commands)
+                self.assertEqual(result.status, "timeout", result.summary)
+                self.assert_no_artifacts()
+
+    def test_budget_check_deadline_raises_timeout(self):
+        budget = Budget(deadline=time.monotonic() - 1.0)
+        with self.assertRaises(TimeoutError):
+            budget.entry()
+        with self.assertRaises(TimeoutError):
+            budget.reserve(10, 0)
+
+    def test_large_gzip_over_chunk_with_trailing_bytes_and_second_stream(self):
+        prefix = make_png()
+        first_payload = b"G" * 80_000
+        first_gz = gzip.compress(first_payload)
+
+        # Case 1: >64 KiB gzip followed by trailing garbage and an independent ZIP.
+        after_zip = make_zip([("after.txt", b"after-trailing")])
+        data_trailing = prefix + first_gz + b"trailing-garbage-bytes" + after_zip
+        sigs_trailing = [(len(prefix), "gzip compressed data")]
+        result = self.run_mocked(data_trailing, MockCommands(extra_signatures=sigs_trailing))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(first_payload, recovered)
+        self.assertIn(b"after-trailing", recovered)
+
+        # Case 2: >64 KiB gzip followed immediately by a second gzip member.
+        self.results = self.root / "gzip-second-stream"
+        second_payload = b"second-member-flag"
+        second_gz = gzip.compress(second_payload)
+        data_concat = prefix + first_gz + second_gz
+        sigs_concat = [
+            (len(prefix), "gzip compressed data"),
+            (len(prefix) + len(first_gz), "gzip compressed data"),
+        ]
+        result = self.run_mocked(data_concat, MockCommands(extra_signatures=sigs_concat))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(first_payload, recovered)
+        self.assertIn(second_payload, recovered)
+
+    def test_tar_containing_99_file_zip_counts_once_and_consecutive_archives_work(self):
+        prefix = make_png()
+        entries = [(f"f{i}.txt", f"tiny-{i}".encode()) for i in range(99)]
+        inner_zip = make_zip(entries)
+        outer_tar = make_tar([("inner.zip", inner_zip)])
+        tar_offset = len(prefix)
+        zip_offset = tar_offset + outer_tar.index(inner_zip)
+        commands = MockCommands(
+            zip_offsets=[zip_offset],
+            extra_signatures=[(tar_offset, "POSIX tar archive")],
+        )
+        result = self.run_mocked(prefix + outer_tar, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertEqual(len(result.files), 100)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(b"tiny-0", recovered)
+        self.assertIn(b"tiny-98", recovered)
+
+        # Consecutive independent archives across formats still extract independently.
+        self.results = self.root / "consecutive-mixed"
+        indep_tar = make_tar([("t.txt", b"from-tar")])
+        indep_zip = make_zip([("z.txt", b"from-zip")])
+        indep_gz = gzip.compress(b"from-gz")
+        combined = prefix + indep_tar + indep_zip + indep_gz
+        off_tar = len(prefix)
+        off_zip = off_tar + len(indep_tar)
+        off_gz = off_zip + len(indep_zip)
+        commands = MockCommands(
+            zip_offsets=[off_zip],
+            extra_signatures=[
+                (off_tar, "POSIX tar archive"),
+                (off_gz, "gzip compressed data"),
+            ],
+        )
+        result = self.run_mocked(combined, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        for expected in (b"from-tar", b"from-zip", b"from-gz"):
+            self.assertIn(expected, recovered)
+
+    def test_concatenated_compressed_streams_inside_tar_gzip_bz2_and_xz(self):
+        prefix = make_png()
+        multi_gz = gzip.compress(b"gz-first") + gzip.compress(b"gz-second")
+        multi_bz2 = bz2.compress(b"bz2-first") + bz2.compress(b"bz2-second")
+        multi_xz = (
+            lzma.compress(b"xz-first", format=lzma.FORMAT_XZ)
+            + lzma.compress(b"xz-second", format=lzma.FORMAT_XZ)
+        )
+        outer_tar = make_tar([
+            ("multi.gz", multi_gz),
+            ("multi.bz2", multi_bz2),
+            ("multi.xz", multi_xz),
+        ])
+        sigs = [(len(prefix), "POSIX tar archive")]
+        result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        for expected in (
+            b"gz-first",
+            b"gz-second",
+            b"bz2-first",
+            b"bz2-second",
+            b"xz-first",
+            b"xz-second",
+        ):
+            self.assertIn(expected, recovered)
+
+    def test_long_200_char_tar_filename_collisions_preserve_unique_names(self):
+        prefix = make_png()
+        long_no_ext = "a" * 200
+        long_with_ext = ("b" * 196) + ".txt"
+        self.assertEqual(len(long_no_ext), 200)
+        self.assertEqual(len(long_with_ext), 200)
+        tar_data = make_tar(
+            [
+                (long_no_ext, b"no-ext-1"),
+                (long_no_ext, b"no-ext-2"),
+                (long_with_ext, b"with-ext-1"),
+                (long_with_ext, b"with-ext-2"),
+            ],
+            fmt=tarfile.PAX_FORMAT,
+        )
+        sigs = [(len(prefix), "POSIX tar archive")]
+        result = self.run_mocked(prefix + tar_data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertCountEqual(recovered, [b"no-ext-1", b"no-ext-2", b"with-ext-1", b"with-ext-2"])
+        names = [item["name"] for item in result.meta["files"]]
+        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), len(set(names)))
+        for name in names:
+            self.assertLessEqual(len(name), 200)
+
+    def test_gzip_64k_boundary_preserves_second_member_without_second_signature(self):
+        prefix = make_png()
+        second = b"second-member-payload"
+        for first_len in (65_536, 65_537, 80_000):
+            first = b"A" * first_len
+            concat_gz = gzip.compress(first) + gzip.compress(second)
+
+            with self.subTest(mode="nested_in_tar", first_len=first_len):
+                self.results = self.root / f"gz-tar-{first_len}"
+                outer_tar = make_tar([("multi.gz", concat_gz)])
+                sigs = [(len(prefix), "POSIX tar archive")]
+                result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(first, recovered)
+                self.assertIn(second, recovered)
+
+            with self.subTest(mode="top_level_single_sig", first_len=first_len):
+                self.results = self.root / f"gz-top-{first_len}"
+                sigs = [(len(prefix), "gzip compressed data")]
+                result = self.run_mocked(prefix + concat_gz, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(first, recovered)
+                self.assertIn(second, recovered)
+
+    def test_split_tar_reconstructed_across_concatenated_gzip_bz2_and_xz(self):
+        prefix = make_png()
+        secret = b"TARTARUS{split_tar_reconstructed}"
+        tar_bytes = make_tar([("dir/flag.txt", secret)])
+        self.assertGreater(len(tar_bytes), 600)
+        part1, part2 = tar_bytes[:600], tar_bytes[600:]
+        cases = [
+            ("gzip", gzip.compress(part1) + gzip.compress(part2), "gzip compressed data", "split.tar.gz"),
+            ("bz2", bz2.compress(part1) + bz2.compress(part2), "bzip2 compressed data", "split.tar.bz2"),
+            (
+                "xz",
+                lzma.compress(part1, format=lzma.FORMAT_XZ)
+                + lzma.compress(part2, format=lzma.FORMAT_XZ),
+                "xz compressed data",
+                "split.tar.xz",
+            ),
+        ]
+        for kind, payload, desc, member_name in cases:
+            with self.subTest(mode="top_level", kind=kind):
+                self.results = self.root / f"split-top-{kind}"
+                sigs = [(len(prefix), desc)]
+                result = self.run_mocked(prefix + payload, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(secret, recovered)
+                self.assertIn(part1, recovered)
+                self.assertIn(part2, recovered)
+
+            with self.subTest(mode="nested_in_tar", kind=kind):
+                self.results = self.root / f"split-nested-{kind}"
+                outer_tar = make_tar([(member_name, payload)])
+                sigs = [(len(prefix), "POSIX tar archive")]
+                result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(secret, recovered)
+                self.assertIn(part1, recovered)
+                self.assertIn(part2, recovered)
+
+    def test_foremost_recomputes_remaining_deadline_after_slow_audit(self):
+        # Case 1: Slow audit consumes almost the whole budget; carving gets only remaining time.
+        now = [100.0]
+        seen_timeouts: list[tuple[str, float]] = []
+        base_mock = MockCommands([("00000001.txt", 10, b"payload")])
+
+        def slow_audit_runner(argv, cwd, timeout, **kwargs):
+            if argv[0] == "binwalk":
+                seen_timeouts.append(("binwalk", timeout))
+                return base_mock(argv, cwd, timeout, **kwargs)
+            if "-w" in argv:
+                seen_timeouts.append(("audit", timeout))
+                now[0] = 158.5  # 1.5s left before deadline at 160.0
+                return base_mock(argv, cwd, timeout, **kwargs)
+            seen_timeouts.append(("carve", timeout))
+            return base_mock(argv, cwd, timeout, **kwargs)
+
+        with (
+            patch("app.analyzers.carving.time.monotonic", side_effect=lambda: now[0]),
+            patch("app.analyzers.carving.run_tool", side_effect=slow_audit_runner),
+        ):
+            result = CarvingAnalyzer().run(self.context(make_png()))
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertEqual([step for step, _ in seen_timeouts], ["binwalk", "audit", "carve"])
+        self.assertAlmostEqual(seen_timeouts[1][1], 15.0)
+        self.assertAlmostEqual(seen_timeouts[2][1], 1.5)
+
+        # Case 2: Slow audit exhausts deadline; carving pass is skipped and returns timeout.
+        self.results = self.root / "foremost-audit-exhausted"
+        now[0] = 100.0
+        seen_steps: list[str] = []
+
+        def exhausting_audit_runner(argv, cwd, timeout, **kwargs):
+            if argv[0] == "binwalk":
+                seen_steps.append("binwalk")
+                return base_mock(argv, cwd, timeout, **kwargs)
+            if "-w" in argv:
+                seen_steps.append("audit")
+                now[0] = 160.5  # past deadline at 160.0
+                return base_mock(argv, cwd, timeout, **kwargs)
+            seen_steps.append("carve")
+            return base_mock(argv, cwd, timeout, **kwargs)
+
+        with (
+            patch("app.analyzers.carving.time.monotonic", side_effect=lambda: now[0]),
+            patch("app.analyzers.carving.run_tool", side_effect=exhausting_audit_runner),
+        ):
+            result = CarvingAnalyzer().run(self.context(make_png()))
+        self.assertEqual(result.status, "timeout", result.summary)
+        self.assertEqual(seen_steps, ["binwalk", "audit"])
+        self.assert_no_artifacts()
+
+
+    def test_multi_member_reconstruction_respects_peak_staging_byte_budget(self):
+        # Reproduce 20 KiB already staged + two 6 KiB members under a 32 KiB budget
+        # (scaled 1:1024 from 20 MiB + 6 MiB + 6 MiB <= 32 MiB) and also a split TAR
+        # reconstructed near the budget, verifying peak staging bytes never exceed budget.
+        from app.analyzers import carving as carving_mod
+
+        def dir_bytes(root: Path) -> int:
+            return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+        # Case 1: 20 KiB staged + two 6 KiB non-archive members = exact 32 KiB budget
+        work_a = self.root / "peak-budget-non-archive"
+        stage_a = work_a / "stage"
+        stage_a.mkdir(parents=True)
+        budget_a = Budget(byte_limit=32 * 1024, file_limit=100, deadline=time.monotonic() + 30)
+        artifacts_a = Artifacts(stage_a, budget_a)
+        artifacts_a.add(io.BytesIO(b"A" * (20 * 1024)), "existing.bin", "test")
+
+        multi_raw = gzip.compress(b"B" * (6 * 1024)) + gzip.compress(b"C" * (6 * 1024))
+        peak_a = [dir_bytes(work_a)]
+        orig_detect = carving_mod.detect_archive_kind_stream
+
+        def spy_detect(raw_stream):
+            peak_a[0] = max(peak_a[0], dir_bytes(work_a))
+            return orig_detect(raw_stream)
+
+        with patch.object(carving_mod, "detect_archive_kind_stream", side_effect=spy_detect):
+            carving_mod.extract_compressed_stream(
+                io.BytesIO(multi_raw),
+                "gzip",
+                artifacts_a,
+                output_name="payload.bin",
+                tool="gzip",
+            )
+        peak_a[0] = max(peak_a[0], dir_bytes(work_a))
+        self.assertEqual(artifacts_a.budget.consumed, 32 * 1024)
+        self.assertLessEqual(peak_a[0], budget_a.byte_limit)
+        self.assertEqual(peak_a[0], artifacts_a.budget.consumed)
+
+        # Case 2: Split TAR reconstructed across two compressed members near the byte limit
+        secret = b"FLAG{virtual-stream-peak-budget}" + b"X" * 1000
+        inner_tar = make_tar([("secret.txt", secret)])
+        split_at = 600
+        part1, part2 = inner_tar[:split_at], inner_tar[split_at:]
+        tar_limit = 20 * 1024 + len(inner_tar) + len(secret)
+
+        work_b = self.root / "peak-budget-split-tar"
+        stage_b = work_b / "stage"
+        stage_b.mkdir(parents=True)
+        budget_b = Budget(byte_limit=tar_limit, file_limit=100, deadline=time.monotonic() + 30)
+        artifacts_b = Artifacts(stage_b, budget_b)
+        artifacts_b.add(io.BytesIO(b"P" * (20 * 1024)), "existing.bin", "test")
+
+        peak_b = [dir_bytes(work_b)]
+        orig_extract_stream = carving_mod.extract_archive_stream
+
+        def spy_extract_stream(raw_stream, total_size, artifacts, depth=1, **kwargs):
+            peak_b[0] = max(peak_b[0], dir_bytes(work_b))
+            result_h = orig_extract_stream(raw_stream, total_size, artifacts, depth, **kwargs)
+            peak_b[0] = max(peak_b[0], dir_bytes(work_b))
+            return result_h
+
+        multi_tar = gzip.compress(part1) + gzip.compress(part2)
+        with patch.object(carving_mod, "extract_archive_stream", side_effect=spy_extract_stream):
+            carving_mod.extract_compressed_stream(
+                io.BytesIO(multi_tar),
+                "gzip",
+                artifacts_b,
+                output_name="split.tar",
+                tool="gzip",
+            )
+        peak_b[0] = max(peak_b[0], dir_bytes(work_b))
+        self.assertLessEqual(peak_b[0], budget_b.byte_limit)
+        self.assertEqual(peak_b[0], artifacts_b.budget.consumed)
+        staged_contents = [p.read_bytes() for p in stage_b.iterdir() if p.is_file()]
+        self.assertEqual(staged_contents.count(secret), 1)
+
+    def test_complete_independent_archives_in_multi_member_streams(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+        tar_s1, tar_s2 = b"FLAG{independent-tar-one}", b"FLAG{independent-tar-two}"
+        tar1 = make_tar([("first.txt", tar_s1)])
+        tar2 = make_tar([("second.txt", tar_s2)])
+
+        zip_s1, zip_s2 = b"FLAG{independent-zip-one}", b"FLAG{independent-zip-two}"
+        zip1 = make_zip([("alpha.txt", zip_s1)])
+        zip2 = make_zip([("beta.txt", zip_s2)])
+
+        for kind, compress, desc in compressors:
+            with self.subTest(archive="tar", kind=kind):
+                self.results = self.root / f"indep-tar-{kind}"
+                payload = compress(tar1) + compress(tar2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(tar_s1), 1)
+                self.assertEqual(files.count(tar_s2), 1)
+                self.assertEqual(len(files), 4)
+
+            with self.subTest(archive="zip", kind=kind):
+                self.results = self.root / f"indep-zip-{kind}"
+                payload = compress(zip1) + compress(zip2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(zip_s1), 1)
+                self.assertEqual(files.count(zip_s2), 1)
+                self.assertEqual(len(files), 4)
+
+    def test_split_archive_fragments_recovered_once_without_double_counting(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+        tar_secret = b"FLAG{split-tar-once}"
+        full_tar = make_tar([("split_tar.txt", tar_secret)])
+        tar_p1, tar_p2 = full_tar[:600], full_tar[600:]
+
+        zip_secret = b"FLAG{split-zip-once}"
+        full_zip = make_zip([("split_zip.txt", zip_secret)])
+        zip_mid = len(full_zip) // 2
+        zip_p1, zip_p2 = full_zip[:zip_mid], full_zip[zip_mid:]
+
+        for kind, compress, desc in compressors:
+            with self.subTest(archive="split_tar", kind=kind):
+                self.results = self.root / f"split-tar-once-{kind}"
+                payload = compress(tar_p1) + compress(tar_p2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(tar_secret), 1)
+                self.assertEqual(len(files), 3)
+
+            with self.subTest(archive="split_zip", kind=kind):
+                self.results = self.root / f"split-zip-once-{kind}"
+                payload = compress(zip_p1) + compress(zip_p2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(zip_secret), 1)
+                self.assertEqual(len(files), 3)
+
+
+    def test_mixed_split_fragments_and_complete_archives_both_orderings(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+
+        tar_split_secret = b"FLAG{mixed-split-tar-600}"
+        tar_complete_secret = b"FLAG{mixed-complete-tar}"
+        split_tar = make_tar([("split_member.txt", tar_split_secret)])
+        complete_tar = make_tar([("complete_member.txt", tar_complete_secret)])
+        tar_p1, tar_p2 = split_tar[:600], split_tar[600:]
+
+        zip_split_secret = b"FLAG{mixed-split-zip-45}"
+        zip_complete_secret = b"FLAG{mixed-complete-zip}"
+        split_zip = make_zip([("split_zip.txt", zip_split_secret)])
+        complete_zip = make_zip([("complete_zip.txt", zip_complete_secret)])
+        zip_p1, zip_p2 = split_zip[:45], split_zip[45:]
+
+        cases = [
+            ("tar", "split_then_complete", [tar_p1, tar_p2, complete_tar], tar_split_secret, tar_complete_secret),
+            ("tar", "complete_then_split", [complete_tar, tar_p1, tar_p2], tar_split_secret, tar_complete_secret),
+            ("zip", "split_then_complete", [zip_p1, zip_p2, complete_zip], zip_split_secret, zip_complete_secret),
+            ("zip", "complete_then_split", [complete_zip, zip_p1, zip_p2], zip_split_secret, zip_complete_secret),
+        ]
+
+        for kind, compress, desc in compressors:
+            for archive_type, order, parts, secret_a, secret_b in cases:
+                with self.subTest(archive=archive_type, order=order, kind=kind):
+                    self.results = self.root / f"mixed-{archive_type}-{order}-{kind}"
+                    payload = b"".join(compress(part) for part in parts)
+                    result = self.run_mocked(
+                        prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                    )
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(secret_a), 1)
+                    self.assertEqual(files.count(secret_b), 1)
+                    self.assertEqual(len(files), 5)
 
 
 if __name__ == "__main__":
