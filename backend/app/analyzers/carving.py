@@ -999,7 +999,7 @@ def _find_zip_end_at(raw_stream, total_size: int, start: int, budget: Budget) ->
 
 def _find_tar_end_at(raw_stream, total_size: int, start: int, budget: Budget) -> int | None:
     """Return the exact end offset of a complete TAR archive beginning at start."""
-    if start < 0 or total_size - start < 1024:
+    if start < 0 or total_size - start < 512:
         return None
     sub = _SubStream(raw_stream, start, total_size - start, budget)
     member_count = 0
@@ -1019,11 +1019,13 @@ def _find_tar_end_at(raw_stream, total_size: int, start: int, budget: Budget) ->
             eof_offset = start + int(archive.offset)
     except (tarfile.TarError, OSError, EOFError):
         return None
-    if member_count == 0 or eof_offset + 512 > total_size:
+    if member_count == 0 or not start < eof_offset <= total_size:
         return None
     raw_stream.seek(eof_offset)
     if raw_stream.read(512) != b"\x00" * 512:
-        return None
+        # TAR readers tolerate absent end records. Resume at the last
+        # complete member boundary so unrelated following archives survive.
+        return eof_offset
     end = eof_offset + 512
     while end + 512 <= total_size:
         budget.check_deadline()
@@ -1091,6 +1093,20 @@ def extract_archive_stream(
     return 0
 
 
+def _xz_padding_end(raw_stream, pos: int, budget: Budget) -> int:
+    """Find the end of a zero-padding run without buffering the run."""
+    start = pos
+    raw_stream.seek(pos)
+    while True:
+        budget.check_deadline()
+        chunk = raw_stream.read(_CHUNK)
+        zeros = len(chunk) - len(chunk.lstrip(b"\x00"))
+        pos += zeros
+        if not chunk or zeros < len(chunk):
+            break
+    return pos if (pos - start) % 4 == 0 else start
+
+
 def extract_compressed_stream(
     raw_stream,
     kind: str,
@@ -1120,6 +1136,11 @@ def extract_compressed_stream(
         if member_end <= pos:
             break
         pos = member_end
+        if kind == "xz":
+            padded = _xz_padding_end(raw_stream, pos, artifacts.budget)
+            raw_stream.seek(padded)
+            if validate_stream_magic(raw_stream.read(12), 0, kind):
+                pos = padded
         raw_stream.seek(pos)
         peek = raw_stream.read(512 if kind == "gzip" else 12)
         # Only the logical archive scanner revisits rejected bytes. Elsewhere
@@ -1137,14 +1158,17 @@ def extract_compressed_stream(
     return height, pos - start_pos
 
 
-def _zip_candidate(data: bytes, offset: int) -> bool:
+def _zip_candidate(data: bytes, offset: int, remaining: int) -> bool:
     """Distinguish record fields from a literal PK marker in plain data."""
     if data.startswith(_ZIP_START, offset):
         # A local record has a little-endian version and a nonempty filename.
+        if offset + 30 > len(data):
+            return False
+        name_len, extra_len = struct.unpack_from("<2H", data, offset + 26)
         return (
-            offset + 30 <= len(data)
-            and 0 < struct.unpack_from("<H", data, offset + 4)[0] <= 63
-            and struct.unpack_from("<H", data, offset + 26)[0] > 0
+            0 < struct.unpack_from("<H", data, offset + 4)[0] <= 63
+            and name_len > 0
+            and 30 + name_len + extra_len <= remaining
         )
     if data.startswith(_ZIP_END, offset):
         # Retain truncated or inconsistent empty records for strict validation.
@@ -1201,7 +1225,7 @@ def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
             while 0 <= offset < best:
                 # Leave the DEFLATE probe and its accounting to _scan_members.
                 valid = (
-                    _zip_candidate(data, offset) if kind == "zip"
+                    _zip_candidate(data, offset, stream.total_size - pos - offset) if kind == "zip"
                     else validate_stream_magic(data, offset, kind)
                 )
                 if valid:
@@ -1225,6 +1249,7 @@ def _scan_members(
     """Expand consecutive archives in logical byte order without restaging."""
     cursor = 0
     checked_gzip_at = -1
+    damaged_gzip_continuation = False
     max_sub_height = 1
     while cursor < combined.total_size:
         artifacts.budget.check_deadline()
@@ -1239,13 +1264,13 @@ def _scan_members(
             cursor += 1024
             while combined.read(512) == bytes(512):
                 cursor += 512
-        elif head.startswith(_ZIP_END) and _zip_candidate(head, 0):
+        elif head.startswith(_ZIP_END) and _zip_candidate(head, 0, combined.total_size - cursor):
             artifacts.budget.count_fragment_candidate()
             size = _empty_zip_size(head, combined.total_size - cursor)
             if size is None:
                 raise UnsafeCarving("Invalid empty ZIP end record")
             cursor += size
-        elif head.startswith(_ZIP_START) and _zip_candidate(head, 0):
+        elif head.startswith(_ZIP_START) and _zip_candidate(head, 0, combined.total_size - cursor):
             artifacts.budget.count_fragment_candidate()
             end = _find_zip_end_at(
                 combined, combined.total_size, cursor, artifacts.budget
@@ -1298,6 +1323,9 @@ def _scan_members(
             if sub_kind is None:
                 cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
                 continue
+            if sub_kind == "gzip" and damaged_gzip_continuation:
+                raise UnsafeCarving("Corrupt intervening gzip member")
+            damaged_gzip_continuation = False
             artifacts.budget.count_fragment_candidate()
             sub = _SubStream(
                 combined, cursor, combined.total_size - cursor, artifacts.budget
@@ -1318,6 +1346,11 @@ def _scan_members(
             if sub_kind == "gzip":
                 # The continuation check already ruled out gzip at this byte.
                 checked_gzip_at = cursor
+                combined.seek(cursor)
+                damaged_gzip_continuation = validate_stream_magic(combined.read(10), 0, "gzip")
+            continue
+        # An intervening recognized archive establishes a different boundary.
+        damaged_gzip_continuation = False
 
     # A recognized header without an exact boundary still needs the
     # standard decoder's validation (including truncation and CRC checks).

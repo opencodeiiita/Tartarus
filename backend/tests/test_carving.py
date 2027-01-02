@@ -1609,6 +1609,7 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         markers = [
             b"BZh9 is the bzip2 signature",
             b"PK\x03\x04 is a local header",
+            b"PK\x03\x04\x14\x00" + b" " * 30,
             b"PK\x05\x06 is an end record",
             b"\x1f\x8b\x08 is gzip",
             b"\xfd7zXZ\x00 is xz",
@@ -1669,6 +1670,9 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
             ("tar-gz", "gzip", gzip.compress(nested)),
             ("tar-bz", "bzip2", bz2.compress(nested)),
             ("tar-xz", "xz", lzma.compress(nested)),
+            ("raw-gz", "gzip", gzip.compress(broken)),
+            ("raw-bz", "bzip2", bz2.compress(broken)),
+            ("raw-xz", "xz", lzma.compress(broken)),
         ):
             with self.subTest(case=label):
                 self.results = self.root / label
@@ -1676,6 +1680,40 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                 result = self.run_mocked(prefix + payload, commands)
                 self.assertEqual(result.status, "error", result.summary)
                 self.assert_no_artifacts()
+
+    def test_unterminated_tar_does_not_hide_following_zip(self):
+        prefix = make_png()
+        first = make_tar([("one.txt", b"first")])[:1024]
+        second = make_zip([("two.txt", b"second")])
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for label, parts in (
+                ("same", [first + second]),
+                ("split", [first[:512], first[512:], second]),
+                ("invalid-header", [first + b"!" * 512, second]),
+            ):
+                with self.subTest(kind=kind, case=label):
+                    self.results = self.root / f"{kind}-{label}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(b"first"), 1)
+                    self.assertEqual(files.count(b"second"), 1)
+
+    def test_xz_stream_padding_preserves_split_zip(self):
+        prefix = make_png()
+        first = make_zip([("one.txt", b"first")])
+        second = make_zip([("two.txt", b"second")])
+        for padding in (4, 65536, 65540):
+            with self.subTest(padding=padding):
+                self.results = self.root / f"xz-pad-{padding}"
+                commands = MockCommands(extra_signatures=[(len(prefix), "xz compressed data")])
+                payload = lzma.compress(first + second[:43]) + bytes(padding) + lzma.compress(second[43:])
+                result = self.run_mocked(prefix + payload, commands)
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(b"first"), 1)
+                self.assertEqual(files.count(b"second"), 1)
 
     def test_gzip_probe_limit_spans_archive_gaps(self):
         prefix = make_png()
