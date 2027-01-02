@@ -1610,6 +1610,7 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
             b"BZh9 is the bzip2 signature",
             b"PK\x03\x04 is a local header",
             b"PK\x03\x04\x14\x00" + b" " * 30,
+            b"PK\x03\x04\x14\x00" + b" " * 30 + bytes(20000),
             b"PK\x05\x06 is an end record",
             b"\x1f\x8b\x08 is gzip",
             b"\xfd7zXZ\x00 is xz",
@@ -1784,6 +1785,7 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
             bz2.compress(b"data")[:-5],
             lzma.compress(b"data")[:-5],
             make_zip([("two", b"two")])[:-10],
+            make_zip([("a" * 100, b"two")])[:31],
         ]
         for data in damaged:
             with self.subTest(header=data[:6]):

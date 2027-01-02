@@ -1158,17 +1158,15 @@ def extract_compressed_stream(
     return height, pos - start_pos
 
 
-def _zip_candidate(data: bytes, offset: int, remaining: int) -> bool:
+def _zip_candidate(data: bytes, offset: int) -> bool:
     """Distinguish record fields from a literal PK marker in plain data."""
     if data.startswith(_ZIP_START, offset):
         # A local record has a little-endian version and a nonempty filename.
         if offset + 30 > len(data):
             return False
-        name_len, extra_len = struct.unpack_from("<2H", data, offset + 26)
         return (
             0 < struct.unpack_from("<H", data, offset + 4)[0] <= 63
-            and name_len > 0
-            and 30 + name_len + extra_len <= remaining
+            and struct.unpack_from("<H", data, offset + 26)[0] > 0
         )
     if data.startswith(_ZIP_END, offset):
         # Retain truncated or inconsistent empty records for strict validation.
@@ -1225,7 +1223,7 @@ def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
             while 0 <= offset < best:
                 # Leave the DEFLATE probe and its accounting to _scan_members.
                 valid = (
-                    _zip_candidate(data, offset, stream.total_size - pos - offset) if kind == "zip"
+                    _zip_candidate(data, offset) if kind == "zip"
                     else validate_stream_magic(data, offset, kind)
                 )
                 if valid:
@@ -1264,18 +1262,25 @@ def _scan_members(
             cursor += 1024
             while combined.read(512) == bytes(512):
                 cursor += 512
-        elif head.startswith(_ZIP_END) and _zip_candidate(head, 0, combined.total_size - cursor):
+        elif head.startswith(_ZIP_END) and _zip_candidate(head, 0):
             artifacts.budget.count_fragment_candidate()
             size = _empty_zip_size(head, combined.total_size - cursor)
             if size is None:
                 raise UnsafeCarving("Invalid empty ZIP end record")
             cursor += size
-        elif head.startswith(_ZIP_START) and _zip_candidate(head, 0, combined.total_size - cursor):
+        elif head.startswith(_ZIP_START) and _zip_candidate(head, 0):
             artifacts.budget.count_fragment_candidate()
             end = _find_zip_end_at(
                 combined, combined.total_size, cursor, artifacts.budget
             )
             if end is None or end <= cursor:
+                # No matching central directory, and the method is outside
+                # the range of assigned ZIP compression methods (0–99).
+                # Treat it as incidental data. Keep plausible but truncated
+                # headers on the strict error path.
+                if struct.unpack_from("<H", head, 8)[0] > 99:
+                    cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
+                    continue
                 raise UnsafeCarving("Incomplete or inconsistent ZIP archive")
             sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
             max_sub_height = max(
