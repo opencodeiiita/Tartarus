@@ -7,6 +7,7 @@ import BlossomBackdrop from '../components/BlossomBackdrop';
 import DeepAnalysisToggle from '../components/DeepAnalysisToggle';
 import DropZone from '../components/DropZone';
 import PassphraseInput from '../components/PassphraseInput';
+import { saveLocalSubmissionFilename } from '../components/results/resultHelpers';
 import {
   ANALYZER_TOOLS,
   startUpload,
@@ -172,11 +173,12 @@ export default function UploadPage() {
     try {
       const response = await req.promise;
       activeUploadRef.current = null;
+      saveLocalSubmissionFilename(response.submission_id, file.name);
       setStatus('success');
 
       redirectTimerRef.current = window.setTimeout(() => {
         navigate(`/result/${response.submission_id}`, {
-          state: { uploadResult: response },
+          state: { uploadResult: response, filename: file.name },
         });
       }, 450);
     } catch (err) {

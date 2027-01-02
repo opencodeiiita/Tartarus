@@ -202,6 +202,43 @@ def test_identical_upload_is_deduplicated(upload_client):
     assert len([p for p in directory.iterdir() if p.name != ".locks"]) == 1
 
 
+def test_duplicate_uploads_with_different_names_do_not_expose_filename(upload_client):
+    from app.api.deps import get_tool_result_repository
+
+    class EmptyToolRepo:
+        async def list_for_submission(self, submission_id):
+            return []
+
+    client, repository, _ = upload_client
+    content = image_bytes()
+    first_name = "alice-confidential-plan.png"
+    second_name = "bob-public-upload.png"
+
+    first = send_image(client, content, filename=first_name)
+    second = send_image(client, content, filename=second_name)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json()["submission_id"] == second.json()["submission_id"]
+    assert first.json()["sha256"] == second.json()["sha256"]
+    assert len(repository.submissions) == 1
+
+    sub_id = first.json()["submission_id"]
+    app.dependency_overrides[get_tool_result_repository] = lambda: EmptyToolRepo()
+    try:
+        status_resp = client.get(f"/api/submissions/{sub_id}")
+    finally:
+        app.dependency_overrides.pop(get_tool_result_repository, None)
+
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
+    assert status_body["mime"] == "image/png"
+    assert status_body["size"] == len(content)
+    assert status_body["sha256"] == first.json()["sha256"]
+    assert "filename" not in status_body
+    assert first_name not in status_resp.text
+    assert second_name not in status_resp.text
+
+
 def test_different_options_create_new_submission(upload_client):
     client, repository, directory = upload_client
     content = image_bytes()

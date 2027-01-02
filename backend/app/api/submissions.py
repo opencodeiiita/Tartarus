@@ -26,6 +26,11 @@ class SubmissionStatusResponse(BaseModel):
 
     submission_id: str
     status: PublicSubmissionStatus
+    mime: str | None = None
+    size: int | None = Field(default=None, ge=0)
+    sha256: str | None = None
+    created_at: datetime | None = None
+    expires_at: datetime | None = None
     progress: int = Field(ge=0, le=100)
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
@@ -128,6 +133,11 @@ async def get_submission_status(
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="done",
+            mime=submission.mime,
+            size=submission.size,
+            sha256=submission.sha256,
+            created_at=submission.created_at,
+            expires_at=submission.expires_at,
             progress=100,
             completed_tools=finished_tools,
             total_tools=total_tools,
@@ -141,6 +151,11 @@ async def get_submission_status(
     return SubmissionStatusResponse(
         submission_id=submission.id,
         status=submission.status,
+        mime=submission.mime,
+        size=submission.size,
+        sha256=submission.sha256,
+        created_at=submission.created_at,
+        expires_at=submission.expires_at,
         progress=progress,
         completed_tools=finished_tools,
         total_tools=total_tools,

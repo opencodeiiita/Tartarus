@@ -1,0 +1,379 @@
+/*
+ * Results page styles implementing the Abyss visual design from design/VyomVyas4765/
+ * using tokens from frontend/src/styles/tokens.css (.light and .dark).
+ */
+
+/* ---------- Ink Stamps ---------- */
+.tartarus-stamp {
+  --stamp-color: var(--crimson);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  flex: none;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--stamp-color);
+  border-radius: 5px;
+  transform: rotate(-2.5deg);
+  box-shadow:
+    inset 0 0 0 1.5px var(--stamp-color),
+    inset 0 0 0 3.5px transparent,
+    inset 0 0 0 4.5px color-mix(in srgb, var(--stamp-color) 42%, transparent);
+  user-select: none;
+}
+
+.tartarus-stamp.is-flat {
+  transform: none;
+}
+
+.tartarus-stamp-icon {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.5;
+  flex: none;
+}
+
+.tartarus-stamp.is-found {
+  --stamp-color: var(--crimson);
+  background: color-mix(in srgb, var(--crimson) 7%, transparent);
+}
+
+.tartarus-stamp.is-nothing {
+  --stamp-color: var(--green);
+}
+
+.tartarus-stamp.is-timeout {
+  --stamp-color: var(--gold);
+}
+
+.tartarus-stamp.is-error {
+  --stamp-color: var(--crimson);
+  background: var(--crimson);
+  color: var(--paper);
+  box-shadow: inset 0 0 0 1.5px var(--crimson);
+}
+
+.tartarus-stamp.is-skipped {
+  --stamp-color: var(--ink-muted);
+}
+
+.tartarus-stamp.is-running {
+  --stamp-color: var(--ink-muted);
+  transform: none;
+  box-shadow: none;
+  padding: 0;
+  letter-spacing: 0.05em;
+}
+
+/* ---------- Circular Captured Verdict Seal ---------- */
+.tartarus-seal {
+  width: 122px;
+  height: 122px;
+  border-radius: 9999px;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  transform: rotate(-12deg);
+  flex: none;
+  white-space: nowrap;
+  color: var(--crimson);
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1.08;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  box-shadow:
+    inset 0 0 0 2.5px var(--crimson),
+    inset 0 0 0 7px transparent,
+    inset 0 0 0 8.5px var(--crimson);
+}
+
+.tartarus-seal.is-clean {
+  color: var(--green);
+  box-shadow:
+    inset 0 0 0 2.5px var(--green),
+    inset 0 0 0 7px transparent,
+    inset 0 0 0 8.5px var(--green);
+}
+
+.tartarus-seal.is-warning {
+  color: var(--gold);
+  box-shadow:
+    inset 0 0 0 2.5px var(--gold),
+    inset 0 0 0 7px transparent,
+    inset 0 0 0 8.5px var(--gold);
+}
+
+.tartarus-seal.is-muted {
+  color: var(--ink-muted);
+  box-shadow:
+    inset 0 0 0 2.5px var(--ink-muted),
+    inset 0 0 0 7px transparent,
+    inset 0 0 0 8.5px var(--ink-muted);
+}
+
+.tartarus-seal-sub {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  margin-top: 4px;
+}
+
+/* ---------- Summary Header & Verdict Banner ---------- */
+.tartarus-res-head {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  gap: 20px;
+  align-items: center;
+}
+
+.tartarus-res-thumb {
+  width: 96px;
+  height: 96px;
+  border-radius: 12px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  background: var(--paper-raised);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+
+.tartarus-res-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-self: start;
+}
+
+.tartarus-capture {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 0.78fr);
+  gap: 24px;
+  align-items: center;
+  padding: 20px 24px;
+  border-radius: 16px;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+}
+
+.tartarus-capture.is-no-lead {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.tartarus-flagline {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 10px;
+  background: var(--paper-high);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: clamp(14px, 1.4vw, 19px);
+  line-height: 1.25;
+  color: var(--crimson);
+  min-width: 0;
+}
+
+/* ---------- Sliding Tab Bar ---------- */
+.tartarus-tabs-shell {
+  position: relative;
+  display: inline-flex;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tartarus-tab-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 14px;
+  font-weight: 560;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms ease;
+}
+
+.tartarus-tab-btn:hover {
+  color: var(--ink);
+}
+
+.tartarus-tab-btn[aria-selected='true'] {
+  color: var(--ink);
+}
+
+.tartarus-tab-indicator {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: 9px;
+  background: var(--paper-high);
+  box-shadow: inset 0 -2px 0 var(--crimson);
+}
+
+/* ---------- Tool Card & Evidence Code Viewer ---------- */
+.tartarus-tool-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px 16px;
+  border-radius: 12px;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.tartarus-tool-card.is-found {
+  background: color-mix(in srgb, var(--paper-raised) 92%, var(--crimson));
+  border-color: color-mix(in srgb, var(--crimson) 32%, var(--line));
+}
+
+.tartarus-tool-card.is-running::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--crimson), transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  animation: tartarus-sweep 1.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes tartarus-sweep {
+  from {
+    background-position: -40% 0;
+  }
+  to {
+    background-position: 140% 0;
+  }
+}
+
+.tartarus-code-viewer {
+  border-radius: 8px;
+  background: var(--paper-high);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.tartarus-code-scroll {
+  max-height: 280px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  padding: 8px 0;
+}
+
+.tartarus-code-line {
+  display: grid;
+  grid-template-columns: 3.25rem minmax(0, 1fr);
+  gap: 10px;
+  padding: 1px 12px 1px 8px;
+  white-space: pre;
+  min-width: max-content;
+}
+
+.tartarus-code-line.is-flagged {
+  background: color-mix(in srgb, var(--blossom) 48%, transparent);
+}
+
+.tartarus-code-lineno {
+  text-align: right;
+  color: var(--ink-muted);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.tartarus-flag-mark {
+  background: var(--blossom);
+  color: var(--ink);
+  font-weight: 650;
+  border-radius: 3px;
+  padding: 0 3px;
+  box-shadow: inset 0 -1.5px 0 var(--crimson);
+}
+
+/* ---------- Mobile Responsive Rules (390px) ---------- */
+@media (max-width: 860px) {
+  .tartarus-res-head {
+    grid-template-columns: 64px minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .tartarus-res-thumb {
+    width: 64px;
+    height: 64px;
+  }
+
+  .tartarus-res-actions {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .tartarus-res-actions > * {
+    flex: 1 1 auto;
+  }
+
+  .tartarus-capture,
+  .tartarus-capture.is-no-lead {
+    grid-template-columns: 1fr;
+    padding: 16px;
+    gap: 14px;
+  }
+
+  .tartarus-capture .tartarus-seal {
+    display: none;
+  }
+
+  .tartarus-tabs-shell {
+    width: 100%;
+  }
+
+  .tartarus-tab-btn {
+    flex: 1 1 0;
+    justify-content: center;
+    padding: 0 7px;
+    gap: 5px;
+    font-size: 12.5px;
+  }
+
+  .tartarus-tab-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tartarus-tool-card.is-running::before {
+    animation: none;
+  }
+}
