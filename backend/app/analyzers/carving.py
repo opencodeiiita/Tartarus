@@ -77,6 +77,21 @@ class Budget:
     consumed: int = 0
     entries: int = 0
     deadline: float | None = None
+    fragment_candidates: int = 0
+    gzip_probes: int = 0
+
+    def count_gzip_probe(self) -> None:
+        self.check_deadline()
+        self.gzip_probes += 1
+        if self.gzip_probes > _MAX_CANDIDATES:
+            raise UnsafeCarving("Too many possible gzip headers")
+
+    def count_fragment_candidate(self) -> None:
+        """Share the scan limit across fragment runs, including empty archives."""
+        self.check_deadline()
+        self.fragment_candidates += 1
+        if self.fragment_candidates > _MAX_CANDIDATES:
+            raise UnsafeCarving("Archive candidate limit exceeded")
 
     def check_deadline(self) -> None:
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -95,6 +110,12 @@ class Budget:
         self.consumed += amount
 
 
+@dataclass(frozen=True)
+class CompressedSpan:
+    height: int
+    member_names: frozenset[str]
+
+
 @dataclass
 class Artifacts:
     stage: Path
@@ -104,6 +125,8 @@ class Artifacts:
     used_names: set[str] = field(default_factory=set)
     # Successful archive expansions, keyed by digest, with their subtree height.
     expanded: dict[str, int] = field(default_factory=dict)
+    # (kind, header prefix) -> consumed length -> digest -> validated expansion.
+    compressed_spans: dict[tuple[str, bytes], dict[int, dict[str, CompressedSpan]]] = field(default_factory=dict)
 
     def add(self, stream, name: str, tool: str, *, count: bool = True) -> Path:
         """Write a bounded stream under an internally generated filename."""
@@ -235,15 +258,26 @@ def validate_stream_magic(data: bytes, offset: int, kind: str) -> bool:
     if offset < 0 or offset >= len(data):
         return False
     if kind == "gzip":
-        return offset + 10 <= len(data) and data[offset:offset + 3] == _GZIP_MAGIC
+        return (
+            offset + 10 <= len(data)
+            and data.startswith(_GZIP_MAGIC, offset)
+            and not data[offset + 3] & 0xE0  # reserved flag bits
+        )
     if kind == "bz2":
         return (
-            offset + 4 <= len(data)
+            offset + 10 <= len(data)
             and data[offset:offset + 3] == _BZ2_MAGIC
             and data[offset + 3] in _BZ2_LEVELS
+            # First block or end-of-stream marker for an empty stream.
+            and data[offset + 4:offset + 10] in (b"1AY&SY", b"\x17\x72\x45\x38\x50\x90")
         )
     if kind == "xz":
-        return offset + 12 <= len(data) and data[offset:offset + 6] == _XZ_MAGIC
+        return (
+            offset + 12 <= len(data)
+            and data.startswith(_XZ_MAGIC, offset)
+            and data[offset + 6] == 0
+            and data[offset + 7] < 16
+        )
     if kind == "tar":
         return is_valid_tar_header(data, offset)
     return False
@@ -800,59 +834,224 @@ class _ConcatStream(io.IOBase):
         super().close()
 
 
-def _is_complete_archive(path: Path, budget: Budget) -> str | None:
-    """Return 'zip' or 'tar' only when path is a complete standalone archive."""
-    budget.check_deadline()
-    file_size = path.stat().st_size
-    if file_size == 0:
+class _SubStream(io.IOBase):
+    """Seekable read-only bounded slice view over a seekable stream (zero disk writes)."""
+
+    def __init__(self, raw_stream, start: int, length: int, budget: Budget) -> None:
+        self._raw = raw_stream
+        self._start = start
+        self._length = max(0, length)
+        self._budget = budget
+        self._pos = 0
+
+    @property
+    def total_size(self) -> int:
+        return self._length
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._length + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if target < 0:
+            raise OSError("Negative seek position")
+        self._pos = target
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        self._budget.check_deadline()
+        if self._pos >= self._length or size == 0:
+            return b""
+        remaining = (
+            self._length - self._pos
+            if size is None or size < 0
+            else min(size, self._length - self._pos)
+        )
+        self._raw.seek(self._start + self._pos)
+        data = self._raw.read(remaining)
+        self._pos += len(data)
+        return data
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+    def close(self) -> None:
+        super().close()
+
+
+def _find_zip_end_at(raw_stream, total_size: int, start: int, budget: Budget) -> int | None:
+    """Return the exact end offset of a complete ZIP archive beginning at start."""
+    if start < 0 or total_size - start < 22:
         return None
-    with path.open("rb") as stream:
-        head = stream.read(512)
-        if head.startswith((_ZIP_START, _ZIP_END)):
-            stream.seek(0)
-            if zipfile.is_zipfile(stream):
-                try:
-                    check_zip_directory_stream(stream, file_size, budget)
-                    stream.seek(0)
-                    with zipfile.ZipFile(stream) as archive:
-                        for info in archive.infolist():
-                            budget.check_deadline()
-                            if info.header_offset < 0 or info.header_offset + 4 > file_size:
-                                return None
-                            stream.seek(info.header_offset)
-                            if stream.read(4) != _ZIP_START:
-                                return None
-                    return "zip"
-                except (zipfile.BadZipFile, OSError, EOFError, struct.error):
-                    return None
-        if is_valid_tar_header(head, 0):
-            if file_size < 1024 or file_size % 512 != 0:
-                return None
-            stream.seek(0)
-            try:
-                member_count = 0
-                with tarfile.open(fileobj=stream, mode="r:") as archive:
-                    while (member := archive.next()) is not None:
-                        budget.check_deadline()
-                        member_count += 1
-                        if member_count > _MAX_FILES:
-                            raise UnsafeCarving("Archive file count limit exceeded")
-                        archive.members.clear()
-                        if member.size < 0:
-                            return None
-                        padded_end = member.offset_data + ((member.size + 511) // 512) * 512
-                        if padded_end > file_size:
-                            return None
-                    eof_offset = int(archive.offset)
-                if member_count == 0 or eof_offset + 512 > file_size:
-                    return None
-                stream.seek(eof_offset)
-                if stream.read(512) != b"\x00" * 512:
-                    return None
-                return "tar"
-            except (tarfile.TarError, OSError, EOFError):
-                return None
+    scan_pos = start
+    carry = b""
+    attempts = 0
+    while scan_pos < total_size:
+        budget.check_deadline()
+        raw_stream.seek(scan_pos)
+        chunk = raw_stream.read(min(_CHUNK, total_size - scan_pos))
+        if not chunk:
+            break
+        window = carry + chunk
+        base_offset = scan_pos - len(carry)
+        scan_pos += len(chunk)
+        cursor = 0
+        while (idx := window.find(_ZIP_END, cursor)) != -1:
+            cursor = idx + len(_ZIP_END)
+            attempts += 1
+            if attempts > _MAX_CANDIDATES:
+                raise UnsafeCarving("Too many possible ZIP end records")
+            eocd_pos = base_offset + idx
+            if eocd_pos + 22 > total_size:
+                continue
+            raw_stream.seek(eocd_pos)
+            eocd = raw_stream.read(22)
+            if len(eocd) != 22:
+                continue
+            (
+                disk,
+                central_disk,
+                disk_entries,
+                entries,
+                cd_size,
+                cd_offset,
+                comment_len,
+            ) = struct.unpack_from("<4H2IH", eocd, 4)
+            finish = eocd_pos + 22 + comment_len
+            central = eocd_pos - cd_size
+            base = central - cd_offset
+            if (
+                disk
+                or central_disk
+                or disk_entries != entries
+                or cd_offset == 0xFFFFFFFF
+                or finish > total_size
+                or not 0 <= base <= start
+                or entries == 0
+                or central < start
+                or central + 46 > eocd_pos
+            ):
+                continue
+            raw_stream.seek(central)
+            if raw_stream.read(4) != _ZIP_CENTRAL:
+                continue
+            if entries > _MAX_FILES or cd_size > _MAX_CENTRAL_DIRECTORY:
+                raise UnsafeCarving("ZIP central directory exceeds metadata limits")
+            raw_stream.seek(central)
+            cd_data = raw_stream.read(cd_size)
+            if len(cd_data) != cd_size:
+                continue
+            cd_pos = 0
+            seen_offsets: set[int] = set()
+            valid = True
+            for _ in range(entries):
+                budget.check_deadline()
+                if cd_pos + 46 > cd_size or cd_data[cd_pos : cd_pos + 4] != _ZIP_CENTRAL:
+                    valid = False
+                    break
+                name_len, extra_len, cmt_len, entry_disk = struct.unpack_from(
+                    "<4H", cd_data, cd_pos + 28
+                )
+                compressed = struct.unpack_from("<I", cd_data, cd_pos + 20)[0]
+                relative = struct.unpack_from("<I", cd_data, cd_pos + 42)[0]
+                next_cd_pos = cd_pos + 46 + name_len + extra_len + cmt_len
+                local = base + relative
+                if (
+                    entry_disk
+                    or next_cd_pos > cd_size
+                    or local in seen_offsets
+                    or local < start
+                    or local + 30 > central
+                ):
+                    valid = False
+                    break
+                raw_stream.seek(local)
+                local_hdr = raw_stream.read(30 + name_len)
+                if len(local_hdr) != 30 + name_len or local_hdr[:4] != _ZIP_START:
+                    valid = False
+                    break
+                local_name_len, local_extra_len = struct.unpack_from("<2H", local_hdr, 26)
+                payload = local + 30 + local_name_len + local_extra_len
+                if (
+                    payload + compressed > central
+                    or local_name_len != name_len
+                    or local_hdr[30 : 30 + local_name_len]
+                    != cd_data[cd_pos + 46 : cd_pos + 46 + name_len]
+                ):
+                    valid = False
+                    break
+                seen_offsets.add(local)
+                cd_pos = next_cd_pos
+            # Append-mode ZIPs can include the prefix in their offsets.
+            if valid and cd_pos == cd_size and start in seen_offsets:
+                return finish
+        carry = window[-3:] if len(window) >= 3 else window
     return None
+
+
+def _find_tar_end_at(raw_stream, total_size: int, start: int, budget: Budget) -> int | None:
+    """Return the exact end offset of a complete TAR archive beginning at start."""
+    if start < 0 or total_size - start < 512:
+        return None
+    sub = _SubStream(raw_stream, start, total_size - start, budget)
+    member_count = 0
+    try:
+        with tarfile.open(fileobj=sub, mode="r:") as archive:
+            while (member := archive.next()) is not None:
+                budget.check_deadline()
+                member_count += 1
+                if member_count > _MAX_FILES:
+                    raise UnsafeCarving("Archive file count limit exceeded")
+                archive.members.clear()
+                if member.size < 0:
+                    return None
+                padded_end = member.offset_data + ((member.size + 511) // 512) * 512
+                if start + padded_end > total_size:
+                    return None
+            eof_offset = start + int(archive.offset)
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    if member_count == 0 or not start < eof_offset <= total_size:
+        return None
+    raw_stream.seek(eof_offset)
+    if raw_stream.read(512) != b"\x00" * 512:
+        # TAR readers tolerate absent end records. Resume at the last
+        # complete member boundary so unrelated following archives survive.
+        return eof_offset
+    end = eof_offset + 512
+    while end + 512 <= total_size:
+        budget.check_deadline()
+        raw_stream.seek(end)
+        if raw_stream.read(512) != b"\x00" * 512:
+            break
+        end += 512
+    return end
+
+
+def _empty_zip_size(head: bytes, remaining: int) -> int | None:
+    """An empty ZIP consists of a single end record and its bounded comment."""
+    if len(head) < 22 or not head.startswith(_ZIP_END):
+        return None
+    if head[4:20] != bytes(16):
+        return None
+    size = 22 + struct.unpack_from("<H", head, 20)[0]
+    return size if size <= remaining else None
 
 
 def extract_archive_stream(
@@ -902,6 +1101,80 @@ def extract_archive_stream(
     return 0
 
 
+def _xz_padding_end(raw_stream, pos: int, budget: Budget) -> int:
+    """Find the end of a zero-padding run without buffering the run."""
+    start = pos
+    raw_stream.seek(pos)
+    while True:
+        budget.check_deadline()
+        chunk = raw_stream.read(_CHUNK)
+        zeros = len(chunk) - len(chunk.lstrip(b"\x00"))
+        pos += zeros
+        if not chunk or zeros < len(chunk):
+            break
+    return pos if (pos - start) % 4 == 0 else start
+
+
+def _compressed_continuation(
+    raw_stream, end: int, kind: str, budget: Budget, scan_tail: bool,
+    checked: dict[int, tuple[int, bool]],
+) -> tuple[int, bool]:
+    """Use one boundary decision per offset for both cache and decoder."""
+    if end not in checked:
+        pos = _xz_padding_end(raw_stream, end, budget) if kind == "xz" else end
+        raw_stream.seek(pos)
+        peek = raw_stream.read(512 if kind == "gzip" else 12)
+        valid = (
+            _stream_candidate(peek, 0, kind, budget) if scan_tail
+            else validate_stream_magic(peek, 0, kind)
+        )
+        checked[end] = (pos if valid else end, valid)
+    return checked[end]
+
+
+def _cached_compressed_span(
+    raw_stream, start: int, kind: str, known: dict[int, dict[str, CompressedSpan]],
+    budget: Budget, depth: int, scan_tail: bool,
+    checked: dict[int, tuple[int, bool]],
+) -> tuple[CompressedSpan, int] | None:
+    """Match only exact, complete compressed runs, independent of sibling bytes."""
+    if not known:
+        return None
+    raw_stream.seek(0, io.SEEK_END)
+    available = int(raw_stream.tell()) - start
+    digest = hashlib.sha256()
+    hashed = 0
+    longest = None
+    for length in sorted(known):
+        if length > available:
+            break
+        raw_stream.seek(start + hashed)
+        # Hash each prefix incrementally, rather than rereading it for each length.
+        while hashed < length:
+            budget.check_deadline()
+            chunk = raw_stream.read(min(_CHUNK, length - hashed))
+            if not chunk:
+                return None
+            digest.update(chunk)
+            hashed += len(chunk)
+        span = known[length].get(digest.hexdigest())
+        if span is not None:
+            longest = span, length
+    if longest is None:
+        return None
+    # Internal boundaries of an exact cached run were already validated.
+    # Probing shorter matches here would depend on cache insertion order.
+    span, length = longest
+    end = start + length
+    _, continues = _compressed_continuation(raw_stream, end, kind, budget, scan_tail, checked)
+    if continues:
+        return None
+    if depth + span.height - 1 > _MAX_DEPTH:
+        raise UnsafeCarving("Archive nesting depth limit exceeded")
+    raw_stream.seek(end)
+    return span, length
+
+
 def extract_compressed_stream(
     raw_stream,
     kind: str,
@@ -910,6 +1183,7 @@ def extract_compressed_stream(
     output_name: str,
     tool: str,
     depth: int = 1,
+    scan_tail: bool = False,
 ) -> tuple[int, int]:
     """Decompress one or more concatenated gzip/bzip2/xz members with strict bounds.
 
@@ -918,6 +1192,19 @@ def extract_compressed_stream(
     if depth > _MAX_DEPTH:
         raise UnsafeCarving("Archive nesting depth limit exceeded")
     start_pos = int(raw_stream.tell())
+    artifacts.budget.check_deadline()
+    cache_key = (kind, raw_stream.read(10))
+    checked: dict[int, tuple[int, bool]] = {}
+    cached = _cached_compressed_span(
+        raw_stream, start_pos, kind, artifacts.compressed_spans.get(cache_key, {}),
+        artifacts.budget, depth, scan_tail, checked,
+    )
+    if cached is not None:
+        span, consumed = cached
+        for item in artifacts.items:
+            if Path(item["path"]).name in span.member_names and tool not in item["tools"]:
+                item["tools"].append(tool)
+        return span.height, consumed
     pos = start_pos
     member_paths: list[Path] = []
     while True:
@@ -929,77 +1216,263 @@ def extract_compressed_stream(
         member_end = int(raw_stream.tell()) - bounded.unused_bytes
         if member_end <= pos:
             break
-        pos = member_end
-        raw_stream.seek(pos)
-        peek = raw_stream.read(12)
-        if not peek or not validate_stream_magic(peek, 0, kind):
+        # Only the logical archive scanner revisits rejected bytes. Elsewhere
+        # let the decoder report a corrupt continuation instead of losing it.
+        pos, continues = _compressed_continuation(
+            raw_stream, member_end, kind, artifacts.budget, scan_tail, checked
+        )
+        if not continues:
             break
 
-    def _flush_fragments(fragments: list[Path]) -> int:
-        if not fragments:
-            return 1
-        if len(fragments) == 1:
-            nested_kind = detect_archive_kind(fragments[0])
-            if nested_kind is not None:
-                return 1 + extract_archive(
-                    fragments[0],
-                    artifacts,
-                    depth + 1,
-                    kind=nested_kind,
-                    original_name=output_name,
-                )
-            return 1
-        with _ConcatStream(fragments, artifacts.budget) as combined:
-            combined_kind = detect_archive_kind_stream(combined)
-            if combined_kind is not None:
-                return 1 + extract_archive_stream(
-                    combined,
-                    combined.total_size,
-                    artifacts,
-                    depth + 1,
-                    kind=combined_kind,
-                    original_name=output_name,
-                )
-        frag_height = 1
-        for frag_path in fragments:
-            nested_kind = detect_archive_kind(frag_path)
-            if nested_kind is not None:
-                frag_height = max(
-                    frag_height,
-                    1 + extract_archive(
-                        frag_path,
-                        artifacts,
-                        depth + 1,
-                        kind=nested_kind,
-                        original_name=output_name,
-                    ),
-                )
-        return frag_height
+    # Compression boundaries can coincide with a nested file. Resolve the
+    # enclosing archive first, even when one member is a valid archive alone.
+    with _ConcatStream(member_paths, artifacts.budget) as combined:
+        height = _scan_members(combined, artifacts, depth, output_name)
+    consumed = pos - start_pos
+    if consumed > 0:
+        span = _SubStream(raw_stream, start_pos, consumed, artifacts.budget)
+        digest = _stream_sha256(span, artifacts.budget)
+        artifacts.compressed_spans.setdefault(cache_key, {}).setdefault(consumed, {})[digest] = CompressedSpan(
+            height, frozenset(path.name for path in member_paths)
+        )
+    return height, consumed
 
-    max_height = 1
-    if len(member_paths) == 1:
-        max_height = max(max_height, _flush_fragments(member_paths))
-    elif len(member_paths) > 1:
-        pending_fragments: list[Path] = []
-        for member_path in member_paths:
-            complete_kind = _is_complete_archive(member_path, artifacts.budget)
-            if complete_kind is not None:
-                max_height = max(max_height, _flush_fragments(pending_fragments))
-                pending_fragments.clear()
-                max_height = max(
-                    max_height,
-                    1 + extract_archive(
-                        member_path,
-                        artifacts,
-                        depth + 1,
-                        kind=complete_kind,
-                        original_name=output_name,
-                    ),
+
+def _zip_candidate(data: bytes, offset: int) -> bool:
+    """Distinguish record fields from a literal PK marker in plain data."""
+    if data.startswith(_ZIP_START, offset):
+        # A local record has a little-endian version and a nonempty filename.
+        if offset + 30 > len(data):
+            return False
+        return (
+            0 < struct.unpack_from("<H", data, offset + 4)[0] <= 63
+            and struct.unpack_from("<H", data, offset + 26)[0] > 0
+        )
+    if data.startswith(_ZIP_END, offset):
+        # Retain truncated or inconsistent empty records for strict validation.
+        return data[offset + 4:offset + 8] == bytes(4) or data[offset + 8:offset + 20] == bytes(12)
+    return False
+
+
+def _stream_candidate(data: bytes, offset: int, kind: str, budget: Budget) -> bool:
+    """Apply the same bounded check at boundaries and inside unstructured data."""
+    if not validate_stream_magic(data, offset, kind):
+        return False
+    if kind != "gzip":
+        return True
+    budget.count_gzip_probe()
+    try:
+        if not data[offset + 3] & 0x1E:
+            # No optional fields. Probe raw DEFLATE so checksum failures
+            # remain the responsibility of the real gzip decoder.
+            probe = zlib.decompressobj(-zlib.MAX_WBITS)
+            probe.decompress(data[offset + 10:offset + 512], 64)
+            return True
+        probe = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        for i in range(offset, min(offset + 512, len(data))):
+            if probe.decompress(data[i:i + 1], 1) or probe.eof:
+                return True
+    except zlib.error:
+        return False
+    # Long optional headers are inconclusive. Let the bounded decoder decide.
+    return True
+
+
+def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
+    """Search the logical bytes, independent of the compressor's split points."""
+    while pos < stream.total_size:
+        budget.check_deadline()
+        stream.seek(pos)
+        # Include enough lookahead for a full TAR header at the last byte.
+        data = stream.read(_CHUNK + 511)
+        stop = min(len(data), _CHUNK)
+        best = stop
+        # Bound the search by the first valid TAR header before spending
+        # probe budget on bytes that belong to its contents.
+        magic = data.find(b"ustar", 257)
+        while magic >= 0 and magic - 257 < best:
+            if is_valid_tar_header(data, magic - 257):
+                best = magic - 257
+                break
+            magic = data.find(b"ustar", magic + 1)
+        for marker, kind in (
+            (_ZIP_START, "zip"), (_ZIP_END, "zip"), (_XZ_MAGIC, "xz"),
+            (_BZ2_MAGIC, "bz2"), (_GZIP_MAGIC, "gzip"),
+        ):
+            offset = data.find(marker)
+            while 0 <= offset < best:
+                # Leave the DEFLATE probe and its accounting to _scan_members.
+                valid = (
+                    _zip_candidate(data, offset) if kind == "zip"
+                    else validate_stream_magic(data, offset, kind)
                 )
-            else:
-                pending_fragments.append(member_path)
-        max_height = max(max_height, _flush_fragments(pending_fragments))
-    return max_height, pos - start_pos
+                if valid:
+                    best = offset
+                    break
+                offset = data.find(marker, offset + 1)
+        if best < stop:
+            return pos + best
+        if not stop:
+            break
+        pos += stop
+    return stream.total_size
+
+
+def _check_rejected_gzip_tail(stream: _ConcatStream, start: int, end: int) -> None:
+    """Fail closed on binary continuations rejected by the DEFLATE probe.
+
+    In unstructured input, allow a bare marker with an impossible first
+    block type followed by plain text and optional NUL padding. Never infer
+    a trailer from the last bytes of a gap: siblings and EOF are equivalent.
+    This exception applies only to failed probes, never decoder/CRC errors.
+    """
+    stream.seek(start)
+    header = stream.read(11)
+    if len(header) == 11 and not header[3] & 0x1E and header[10] & 6 == 6:
+        remaining = end - start - 11
+        saw_text = False
+        padding = False
+        while remaining > 0:
+            chunk = stream.read(min(remaining, _CHUNK))
+            if not chunk:
+                break
+            text = chunk.rstrip(b"\x00")
+            if text:
+                if padding or re.search(rb"[^\t\r\n -~]", text):
+                    break
+                saw_text = True
+            padding = len(text) < len(chunk)
+            remaining -= len(chunk)
+        if not remaining and saw_text:
+            return
+    raise UnsafeCarving("Corrupt gzip continuation")
+
+
+def _scan_members(
+    combined: _ConcatStream,
+    artifacts: Artifacts,
+    depth: int,
+    output_name: str,
+) -> int:
+    """Expand consecutive archives in logical byte order without restaging."""
+    cursor = 0
+    checked_gzip_at = -1
+    max_sub_height = 1
+    while cursor < combined.total_size:
+        artifacts.budget.check_deadline()
+        combined.seek(cursor)
+        head = combined.read(512)
+        if not head:
+            break
+        if head == bytes(512) and combined.read(512) == bytes(512):
+            # Two zero records mark an empty TAR. A single zero block
+            # may instead be a plain member before another archive.
+            artifacts.budget.count_fragment_candidate()
+            cursor += 1024
+            while combined.read(512) == bytes(512):
+                cursor += 512
+        elif head.startswith(_ZIP_END) and _zip_candidate(head, 0):
+            artifacts.budget.count_fragment_candidate()
+            size = _empty_zip_size(head, combined.total_size - cursor)
+            if size is None:
+                raise UnsafeCarving("Invalid empty ZIP end record")
+            cursor += size
+        elif head.startswith(_ZIP_START) and _zip_candidate(head, 0):
+            artifacts.budget.count_fragment_candidate()
+            end = _find_zip_end_at(
+                combined, combined.total_size, cursor, artifacts.budget
+            )
+            if end is None or end <= cursor:
+                # No matching central directory, and the method is outside
+                # the range of assigned ZIP compression methods (0–99).
+                # Treat it as incidental data. Keep plausible but truncated
+                # headers on the strict error path.
+                if struct.unpack_from("<H", head, 8)[0] > 99:
+                    cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
+                    continue
+                raise UnsafeCarving("Incomplete or inconsistent ZIP archive")
+            sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
+            max_sub_height = max(
+                max_sub_height,
+                1
+                + extract_archive_stream(
+                    sub,
+                    sub.total_size,
+                    artifacts,
+                    depth + 1,
+                    kind="zip",
+                    original_name=output_name,
+                ),
+            )
+            cursor = end
+        elif is_valid_tar_header(head, 0):
+            artifacts.budget.count_fragment_candidate()
+            end = _find_tar_end_at(
+                combined, combined.total_size, cursor, artifacts.budget
+            )
+            if end is None or end <= cursor:
+                break
+            sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
+            max_sub_height = max(
+                max_sub_height,
+                1
+                + extract_archive_stream(
+                    sub,
+                    sub.total_size,
+                    artifacts,
+                    depth + 1,
+                    kind="tar",
+                    original_name=output_name,
+                ),
+            )
+            cursor = end
+        else:
+            sub_kind = None
+            for candidate_kind in ("xz", "gzip", "bz2"):
+                if candidate_kind == "gzip" and cursor == checked_gzip_at:
+                    continue
+                if _stream_candidate(head, 0, candidate_kind, artifacts.budget):
+                    sub_kind = candidate_kind
+                    break
+            if sub_kind is None:
+                next_start = _next_archive_start(combined, cursor + 1, artifacts.budget)
+                if cursor == checked_gzip_at and validate_stream_magic(head, 0, "gzip"):
+                    _check_rejected_gzip_tail(combined, cursor, next_start)
+                cursor = next_start
+                continue
+            artifacts.budget.count_fragment_candidate()
+            sub = _SubStream(
+                combined, cursor, combined.total_size - cursor, artifacts.budget
+            )
+            sub_height, consumed = extract_compressed_stream(
+                sub,
+                sub_kind,
+                artifacts,
+                output_name=_decompressed_name(output_name or "archive", sub_kind),
+                tool=sub_kind,
+                depth=depth + 1,
+                scan_tail=True,
+            )
+            if consumed <= 0:
+                break
+            max_sub_height = max(max_sub_height, 1 + sub_height)
+            cursor += consumed
+            if sub_kind == "gzip":
+                # The continuation check already ruled out gzip at this byte.
+                checked_gzip_at = cursor
+
+    # A recognized header without an exact boundary still needs the
+    # standard decoder's validation (including truncation and CRC checks).
+    if cursor < combined.total_size:
+        tail = _SubStream(combined, cursor, combined.total_size - cursor, artifacts.budget)
+        tail_kind = detect_archive_kind_stream(tail)
+        if tail_kind is not None:
+            height = extract_archive_stream(
+                tail, tail.total_size, artifacts, depth + 1, kind=tail_kind,
+                original_name=output_name,
+            )
+            max_sub_height = max(max_sub_height, 1 + height)
+    return max_sub_height
 
 
 def extract_compressed(
