@@ -32,6 +32,8 @@ _MAX_DEPTH = 3
 _MAX_CANDIDATES = 100
 _AUDIT_LIMIT = 256 * 1024
 _MAX_CENTRAL_DIRECTORY = 256 * 1024
+_MAX_DEDUP_NAMES = 20
+_IN_MEMORY_STAGE_LIMIT = 256 * 1024
 _CHUNK = 64 * 1024
 _SIGNATURE = re.compile(r"^\s*(\d+)\s+0x([0-9a-fA-F]+)\s+(.+?)\s*$")
 _AUDIT_ROW = re.compile(
@@ -87,26 +89,72 @@ class Artifacts:
         path = self.stage / f"{len(self.items):03d}{suffix.group().lower() if suffix else '.bin'}"
         digest = hashlib.sha256()
         written = 0
+        buffered: list[bytes] | None = []
+        output = None
+        can_seek = False
         try:
-            with path.open("xb") as output:
-                while chunk := stream.read(_CHUNK):
-                    self.budget.reserve(len(chunk), written)
+            can_seek = callable(getattr(stream, "seekable", None)) and stream.seekable()
+        except OSError:
+            can_seek = False
+
+        try:
+            while chunk := stream.read(_CHUNK):
+                self.budget.reserve(len(chunk), written)
+                digest.update(chunk)
+                written += len(chunk)
+                if output is not None:
                     output.write(chunk)
-                    digest.update(chunk)
-                    written += len(chunk)
+                elif buffered is not None and written <= _IN_MEMORY_STAGE_LIMIT:
+                    buffered.append(chunk)
+                elif can_seek:
+                    # Large seekable stream: finish hashing before touching disk.
+                    buffered = None
+                else:
+                    output = path.open("xb")
+                    if buffered:
+                        output.writelines(buffered)
+                        buffered = None
+                    output.write(chunk)
+
+            sha = digest.hexdigest()
+            if sha in self.by_hash:
+                if output is not None:
+                    output.close()
+                    output = None
+                    path.unlink(missing_ok=True)
+                old = self.by_hash[sha]
+                if tool not in old["tools"] and len(old["tools"]) < _MAX_DEDUP_NAMES:
+                    old["tools"].append(tool)
+                bounded_name = name[:200]
+                if bounded_name not in old["names"] and len(old["names"]) < _MAX_DEDUP_NAMES:
+                    old["names"].append(bounded_name)
+                return self.stage / Path(old["path"]).name
+
+            if output is None:
+                output = path.open("xb")
+                if buffered is not None:
+                    output.writelines(buffered)
+                else:
+                    stream.seek(0)
+                    remaining = written
+                    while remaining > 0 and (chunk := stream.read(min(_CHUNK, remaining))):
+                        output.write(chunk)
+                        remaining -= len(chunk)
         except BaseException:
+            if output is not None:
+                output.close()
+                output = None
             path.unlink(missing_ok=True)
             raise
-        sha = digest.hexdigest()
-        if sha in self.by_hash:
-            path.unlink()
-            old = self.by_hash[sha]
-            if tool not in old["tools"]:
-                old["tools"].append(tool)
-            return self.stage / Path(old["path"]).name
+        finally:
+            if output is not None:
+                output.close()
+
+        bounded_name = name[:200]
         item = {
             "path": f"carving/{path.name}",
-            "name": name[:200],
+            "name": bounded_name,
+            "names": [bounded_name],
             "tool": tool,
             "tools": [tool],
             "size": written,

@@ -21,6 +21,8 @@ from PIL import Image
 
 from app.analyzers.base import AnalyzerContext
 from app.analyzers.carving import (
+    _IN_MEMORY_STAGE_LIMIT,
+    _MAX_DEDUP_NAMES,
     Artifacts,
     Budget,
     CarvingAnalyzer,
@@ -31,7 +33,11 @@ from app.analyzers.carving import (
     safe_member,
     zip_ranges,
 )
-from app.analyzers.registry import get_default_registry, run_analyzer
+from app.analyzers.registry import (
+    discover_analyzers,
+    get_default_registry,
+    run_analyzer,
+)
 from app.utils.runner import RunResult, run_tool
 
 SAMPLES = Path(__file__).resolve().parents[2] / "samples"
@@ -209,6 +215,98 @@ class CarvingTests(unittest.TestCase):
         self.assertEqual(len(result.files), 2)
         raw = next(item for item in result.meta["files"] if item["name"].endswith(".zip"))
         self.assertEqual(set(raw["tools"]), {"foremost", "binwalk"})
+        self.assertEqual(len(raw["names"]), 2)
+        self.assertIn("00000001.zip", raw["names"])
+
+    def test_dedup_metadata_bounds_names_and_avoids_redundant_writes(self):
+        stage = self.root / "dedup_stage"
+        stage.mkdir()
+        small_payload = b"S" * 4096
+        large_payload = b"L" * (_IN_MEMORY_STAGE_LIMIT + 8192)
+        budget = Budget(
+            byte_limit=len(small_payload) * (_MAX_DEDUP_NAMES + 6) + len(large_payload) * 2,
+            file_limit=50,
+        )
+        artifacts = Artifacts(stage, budget=budget)
+
+        # First write creates the file on disk; subsequent duplicates should not open a new file for write.
+        artifacts.add(io.BytesIO(small_payload), "first_small.bin", "binwalk")
+        artifacts.add(io.BytesIO(large_payload), "first_large.bin", "binwalk")
+
+        write_opens = 0
+        orig_open = Path.open
+
+        def tracked_open(path_obj, mode="r", *args, **kwargs):
+            nonlocal write_opens
+            if "x" in mode or "w" in mode:
+                write_opens += 1
+            return orig_open(path_obj, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", tracked_open):
+            for idx in range(_MAX_DEDUP_NAMES + 5):
+                long_name = f"dup_{idx:02d}_" + ("x" * 250) + ".bin"
+                artifacts.add(io.BytesIO(small_payload), long_name, "foremost")
+            artifacts.add(io.BytesIO(large_payload), "dup_large.bin", "foremost")
+
+        self.assertEqual(write_opens, 0)
+        self.assertEqual(len(artifacts.items), 2)
+        small_item, large_item = artifacts.items
+        self.assertEqual(len(small_item["names"]), _MAX_DEDUP_NAMES)
+        self.assertTrue(all(len(n) <= 200 for n in small_item["names"]))
+        self.assertEqual(set(small_item["tools"]), {"binwalk", "foremost"})
+        self.assertEqual(large_item["names"], ["first_large.bin", "dup_large.bin"])
+        expected_consumed = len(small_payload) * (_MAX_DEDUP_NAMES + 6) + len(large_payload) * 2
+        self.assertEqual(artifacts.budget.consumed, expected_consumed)
+        with self.assertRaises(UnsafeCarving):
+            artifacts.add(io.BytesIO(large_payload), "over_budget.bin", "foremost")
+
+    def test_published_files_metadata_sizes_and_hashes_agree(self):
+        archive = make_zip([("flag.txt", b"TARTARUS{meta_check}"), ("notes.txt", b"hello world")])
+        data = make_png() + archive
+        result = self.run_mocked(data)
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.files, [item["path"] for item in result.meta["files"]])
+        for item in result.meta["files"]:
+            target = self.results / item["path"]
+            self.assertTrue(target.is_file())
+            content = target.read_bytes()
+            self.assertEqual(len(content), item["size"])
+            self.assertEqual(hashlib.sha256(content).hexdigest(), item["sha256"])
+
+    def test_legitimate_embedded_image_survives_cover_filtering(self):
+        cover = make_png()
+        embedded_buf = io.BytesIO()
+        Image.new("RGB", (6, 6), "#ff3355").save(embedded_buf, "PNG")
+        embedded = embedded_buf.getvalue()
+        data = cover + embedded
+        commands = MockCommands([
+            ("00000000.png", 0, cover),
+            ("00000001.png", len(cover), embedded),
+        ])
+        result = self.run_mocked(data, commands)
+        self.assertEqual(result.status, "found")
+        self.assertEqual(len(result.files), 1)
+        published = self.results / result.files[0]
+        self.assertEqual(published.read_bytes(), embedded)
+        self.assertEqual(result.meta["files"][0]["sha256"], hashlib.sha256(embedded).hexdigest())
+
+    def test_registry_discovery_and_isolated_execution(self):
+        discovered = discover_analyzers()
+        analyzer = next(a for a in discovered if a.name == "carving")
+        self.assertIsInstance(analyzer, CarvingAnalyzer)
+        # Isolated execution via run_analyzer (skips non-image MIME without invoking CLIs)
+        skip_ctx = self.context(make_png(), "text/plain")
+        skip_result = run_analyzer(analyzer, skip_ctx)
+        self.assertEqual(skip_result.status, "skipped")
+        # Direct execution with mocked CLIs
+        archive = make_zip([("flag.txt", b"TARTARUS{isolated_ok}")])
+        data = make_png() + archive
+        ctx = self.context(data, "image/png")
+        with patch("app.analyzers.carving.run_tool", side_effect=MockCommands()):
+            result = analyzer.run(ctx)
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.files, [item["path"] for item in result.meta["files"]])
+        self.assertTrue(any(b"TARTARUS{isolated_ok}" in (self.results / p).read_bytes() for p in result.files))
 
     def test_multiple_zips_and_trailing_bytes(self):
         first = make_zip([("a.txt", b"one")])
@@ -520,6 +618,21 @@ class RealBinaryTests(unittest.TestCase):
             image.write_bytes(make_png())
             result = CarvingAnalyzer().run(AnalyzerContext(image, root / "results", "image/png"))
             self.assertEqual(result.status, "nothing", result.summary)
+
+    def test_real_registry_discovery_and_isolated_execution(self):
+        discovered = discover_analyzers()
+        analyzer = next(a for a in discovered if a.name == "carving")
+        self.assertIsInstance(analyzer, CarvingAnalyzer)
+        archive = make_zip([("flag.txt", b"TARTARUS{real_isolated}")])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "input.png"
+            image.write_bytes(make_png() + archive)
+            results = root / "results"
+            result = run_analyzer(analyzer, AnalyzerContext(image, results, "image/png"))
+            self.assertEqual(result.status, "found", result.summary)
+            self.assertEqual(result.files, [item["path"] for item in result.meta["files"]])
+            self.assertTrue(any(b"TARTARUS{real_isolated}" in (results / p).read_bytes() for p in result.files))
 
     def test_real_upstream_samples(self):
         total = 0
