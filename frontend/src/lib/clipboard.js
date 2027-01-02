@@ -5,6 +5,10 @@ function copyWithSelection(text) {
   field.readOnly = true;
   field.style.position = 'fixed';
   field.style.opacity = '0';
+  field.addEventListener('copy', (event) => {
+    event.preventDefault();
+    event.clipboardData.setData('text/plain', text);
+  });
   document.body.appendChild(field);
   field.select();
   let copied;
@@ -19,11 +23,11 @@ function copyWithSelection(text) {
 }
 
 export async function copyText(text) {
-  if (!navigator.clipboard?.writeText) return copyWithSelection(text);
+  if (copyWithSelection(text)) return true;
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    return copyWithSelection(text);
+    return false;
   }
 }

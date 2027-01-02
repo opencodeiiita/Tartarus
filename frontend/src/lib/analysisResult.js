@@ -48,7 +48,7 @@ export function getAnalyzerState(result) {
 
 export function getOutputText(result) {
   const text = result?.output?.text;
-  return typeof text === 'string' ? text.replace(/\s+$/, '') : '';
+  return typeof text === 'string' ? text : '';
 }
 
 export function getMeta(result) {
@@ -210,8 +210,16 @@ export function splitLines(text) {
   return text ? text.split(/\r\n|\n|\r/) : [];
 }
 
+export function getDisplayLines(text) {
+  return splitLines(text.trimEnd());
+}
+
+export function isLongLine(line) {
+  return line.length > MAX_LINE_CHARS;
+}
+
 function clipLine(line, flags) {
-  if (line.length <= MAX_LINE_CHARS) return line;
+  if (!isLongLine(line)) return line;
   const hits = flags.map((flag) => (flag ? line.indexOf(flag) : -1)).filter((hit) => hit >= 0);
   const firstHit = hits.length > 0 ? Math.min(...hits) : 0;
   const start =
@@ -220,30 +228,27 @@ function clipLine(line, flags) {
   return `${start > 0 ? '…' : ''}${line.slice(start, end)}${end < line.length ? '…' : ''}`;
 }
 
-export function toSegments(line, flags = []) {
-  const clipped = clipLine(line, flags);
+function findFlags(text, flags) {
+  const sources = flags
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((flag) => flag.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'));
+  return sources.length > 0 ? text.matchAll(new RegExp(sources.join('|'), 'g')) : [];
+}
+
+export function toSegments(line, flags = [], full = false) {
+  const text = full ? line : clipLine(line, flags);
   const segments = [];
   let position = 0;
-  while (position < clipped.length) {
-    let start = -1;
-    let match = '';
-    for (const flag of flags) {
-      const index = flag ? clipped.indexOf(flag, position) : -1;
-      if (index < 0) continue;
-      if (start < 0 || index < start || (index === start && flag.length > match.length)) {
-        start = index;
-        match = flag;
-      }
-    }
-    if (start < 0) break;
-    if (start > position) {
-      segments.push({ text: revealInvisible(clipped.slice(position, start)), flag: false });
+  for (const { 0: match, index } of findFlags(text, flags)) {
+    if (index > position) {
+      segments.push({ text: revealInvisible(text.slice(position, index)), flag: false });
     }
     segments.push({ text: revealInvisible(match), flag: true });
-    position = start + match.length;
+    position = index + match.length;
   }
-  if (position < clipped.length || segments.length === 0) {
-    segments.push({ text: revealInvisible(clipped.slice(position)), flag: false });
+  if (position < text.length || segments.length === 0) {
+    segments.push({ text: revealInvisible(text.slice(position)), flag: false });
   }
   return segments;
 }

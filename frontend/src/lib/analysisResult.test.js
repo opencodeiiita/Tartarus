@@ -15,6 +15,7 @@ import {
   formatTimeLeft,
   getAnalyzerState,
   getDimensions,
+  getDisplayLines,
   getFirstLimit,
   getLineWindow,
   getOutputText,
@@ -26,6 +27,7 @@ import {
   getVerdict,
   groupPixelChunks,
   hasInvisible,
+  isLongLine,
   revealInvisible,
   safeDownloadName,
   shortHash,
@@ -143,8 +145,14 @@ test('splits a line into plain and flag segments', () => {
 test('splits every kind of line ending', () => {
   assert.deepEqual(splitLines('a\r\nb\nc\rd'), ['a', 'b', 'c', 'd']);
   assert.deepEqual(splitLines(''), []);
-  assert.equal(getOutputText({ output: { text: 'x\n\n' } }), 'x');
+});
+
+test('trims trailing whitespace for display only', () => {
+  const text = 'x \t\n  y \t \n\n';
+  assert.equal(getOutputText({ output: { text } }), text);
   assert.equal(getOutputText({ output: { text: 5 } }), '');
+  assert.deepEqual(getDisplayLines(text), ['x \t', '  y']);
+  assert.deepEqual(getDisplayLines(' \t\n'), []);
 });
 
 test('builds artifact links only from plain relative paths', () => {
@@ -316,6 +324,28 @@ test('keeps a flag visible deep inside a long line', () => {
   const segments = toSegments(line, ['CTF{deep_one}']);
   assert.ok(segments.some((segment) => segment.flag && segment.text === 'CTF{deep_one}'));
   assert.ok(segments.reduce((sum, { text }) => sum + text.length, 0) <= MAX_LINE_CHARS + 2);
+});
+
+test('shows both flags of a long line once the full line is open', () => {
+  const flags = ['CTF{first_one}', 'CTF{second_one}'];
+  const line = `${flags[0]}${'.'.repeat(2500)}${flags[1]}`;
+  assert.deepEqual(extractFlags(tool('strings', 'found', { text: line })), flags);
+  assert.equal(isLongLine(line), true);
+  assert.equal(isLongLine('x'.repeat(MAX_LINE_CHARS)), false);
+
+  const marked = (segments) => segments.filter(({ flag }) => flag).map(({ text }) => text);
+  assert.deepEqual(marked(toSegments(line, flags)), [flags[0]]);
+
+  const full = toSegments(line, flags, true);
+  assert.deepEqual(marked(full), flags);
+  assert.equal(full.map(({ text }) => text).join(''), line);
+});
+
+test('marks the longest flag when two start at the same place', () => {
+  const flags = ['CTF{a.b}', 'CTF{a.b}+', 'CTF{a*b}'];
+  const marked = toSegments('CTF{a.b}+ CTF{axb} CTF{a*b}', flags).filter(({ flag }) => flag);
+  const found = marked.map(({ text }) => text);
+  assert.deepEqual(found, ['CTF{a.b}+', 'CTF{a*b}']);
 });
 
 test('opens far enough to include the first flag', () => {

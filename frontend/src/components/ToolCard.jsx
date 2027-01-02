@@ -1,4 +1,4 @@
-import { useId, useMemo } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Binary, ChevronDown, FileDown, Layers } from 'lucide-react';
 import { motion } from 'motion/react';
 import CopyButton from './CopyButton';
@@ -10,10 +10,10 @@ import {
   extractFlags,
   formatDuration,
   getAnalyzerState,
+  getDisplayLines,
   getOutputText,
   getToolTitle,
   plural,
-  splitLines,
 } from '../lib/analysisResult';
 
 const MotionCard = motion.article;
@@ -31,13 +31,19 @@ export default function ToolCard({
   const state = getAnalyzerState(result);
   const title = getToolTitle(result.tool);
   const text = getOutputText(result);
-  const lines = useMemo(() => splitLines(text), [text]);
+  const lines = useMemo(() => getDisplayLines(text), [text]);
   const flags = useMemo(() => extractFlags(result), [result]);
+  const [openLines, setOpenLines] = useState([]);
   const found = state === 'found';
   const canExpand = lines.length > (found ? COLLAPSED_LINES : 0);
   const showOutput = lines.length > 0 && (found || expanded);
   const fileCount = Array.isArray(result.files) ? result.files.length : 0;
   const isBitPlanes = result.tool === 'bitplanes';
+
+  const toggleLine = (number) =>
+    setOpenLines((current) =>
+      current.includes(number) ? current.filter((item) => item !== number) : [...current, number],
+    );
 
   return (
     <MotionCard
@@ -67,6 +73,8 @@ export default function ToolCard({
             lines={lines}
             flags={flags}
             expanded={expanded}
+            openLines={openLines}
+            onToggleLine={toggleLine}
             label={`${title} output`}
           />
         )}
@@ -91,7 +99,7 @@ export default function ToolCard({
             </span>
           </button>
         )}
-        {lines.length > 0 && (
+        {text && (
           <CopyButton value={text} context={`of ${title}`}>
             Copy output
           </CopyButton>
