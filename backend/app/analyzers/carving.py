@@ -110,6 +110,12 @@ class Budget:
         self.consumed += amount
 
 
+@dataclass(frozen=True)
+class CompressedSpan:
+    height: int
+    member_names: frozenset[str]
+
+
 @dataclass
 class Artifacts:
     stage: Path
@@ -119,8 +125,8 @@ class Artifacts:
     used_names: set[str] = field(default_factory=set)
     # Successful archive expansions, keyed by digest, with their subtree height.
     expanded: dict[str, int] = field(default_factory=dict)
-    # (kind, tool, header prefix) -> consumed length -> digest -> subtree height.
-    compressed_spans: dict[tuple[str, str, bytes], dict[int, dict[str, int]]] = field(default_factory=dict)
+    # (kind, header prefix) -> consumed length -> digest -> validated expansion.
+    compressed_spans: dict[tuple[str, bytes], dict[int, dict[str, CompressedSpan]]] = field(default_factory=dict)
 
     def add(self, stream, name: str, tool: str, *, count: bool = True) -> Path:
         """Write a bounded stream under an internally generated filename."""
@@ -1109,10 +1115,28 @@ def _xz_padding_end(raw_stream, pos: int, budget: Budget) -> int:
     return pos if (pos - start) % 4 == 0 else start
 
 
+def _compressed_continuation(
+    raw_stream, end: int, kind: str, budget: Budget, scan_tail: bool,
+    checked: dict[int, tuple[int, bool]],
+) -> tuple[int, bool]:
+    """Use one boundary decision per offset for both cache and decoder."""
+    if end not in checked:
+        pos = _xz_padding_end(raw_stream, end, budget) if kind == "xz" else end
+        raw_stream.seek(pos)
+        peek = raw_stream.read(512 if kind == "gzip" else 12)
+        valid = (
+            _stream_candidate(peek, 0, kind, budget) if scan_tail
+            else validate_stream_magic(peek, 0, kind)
+        )
+        checked[end] = (pos if valid else end, valid)
+    return checked[end]
+
+
 def _cached_compressed_span(
-    raw_stream, start: int, kind: str, known: dict[int, dict[str, int]],
-    budget: Budget, depth: int,
-) -> tuple[int, int] | None:
+    raw_stream, start: int, kind: str, known: dict[int, dict[str, CompressedSpan]],
+    budget: Budget, depth: int, scan_tail: bool,
+    checked: dict[int, tuple[int, bool]],
+) -> tuple[CompressedSpan, int] | None:
     """Match only exact, complete compressed runs, independent of sibling bytes."""
     if not known:
         return None
@@ -1132,20 +1156,19 @@ def _cached_compressed_span(
                 return None
             digest.update(chunk)
             hashed += len(chunk)
-        height = known[length].get(digest.hexdigest())
-        if height is None:
+        span = known[length].get(digest.hexdigest())
+        if span is None:
             continue
         end = start + length
-        continuation = _xz_padding_end(raw_stream, end, budget) if kind == "xz" else end
-        raw_stream.seek(continuation)
-        if validate_stream_magic(raw_stream.read(12), 0, kind):
+        _, continues = _compressed_continuation(raw_stream, end, kind, budget, scan_tail, checked)
+        if continues:
             # A matching prefix can be part of a longer concatenated run.
             # Leave possible continuations (even corrupt ones) to the decoder.
             continue
-        if depth + height - 1 > _MAX_DEPTH:
+        if depth + span.height - 1 > _MAX_DEPTH:
             raise UnsafeCarving("Archive nesting depth limit exceeded")
         raw_stream.seek(end)
-        return height, length
+        return span, length
     return None
 
 
@@ -1167,13 +1190,18 @@ def extract_compressed_stream(
         raise UnsafeCarving("Archive nesting depth limit exceeded")
     start_pos = int(raw_stream.tell())
     artifacts.budget.check_deadline()
-    cache_key = (kind, tool, raw_stream.read(10))
+    cache_key = (kind, raw_stream.read(10))
+    checked: dict[int, tuple[int, bool]] = {}
     cached = _cached_compressed_span(
         raw_stream, start_pos, kind, artifacts.compressed_spans.get(cache_key, {}),
-        artifacts.budget, depth,
+        artifacts.budget, depth, scan_tail, checked,
     )
     if cached is not None:
-        return cached
+        span, consumed = cached
+        for item in artifacts.items:
+            if Path(item["path"]).name in span.member_names and tool not in item["tools"]:
+                item["tools"].append(tool)
+        return span.height, consumed
     pos = start_pos
     member_paths: list[Path] = []
     while True:
@@ -1185,20 +1213,12 @@ def extract_compressed_stream(
         member_end = int(raw_stream.tell()) - bounded.unused_bytes
         if member_end <= pos:
             break
-        pos = member_end
-        if kind == "xz":
-            padded = _xz_padding_end(raw_stream, pos, artifacts.budget)
-            raw_stream.seek(padded)
-            if validate_stream_magic(raw_stream.read(12), 0, kind):
-                pos = padded
-        raw_stream.seek(pos)
-        peek = raw_stream.read(512 if kind == "gzip" else 12)
         # Only the logical archive scanner revisits rejected bytes. Elsewhere
         # let the decoder report a corrupt continuation instead of losing it.
-        if scan_tail:
-            if not _stream_candidate(peek, 0, kind, artifacts.budget):
-                break
-        elif not validate_stream_magic(peek, 0, kind):
+        pos, continues = _compressed_continuation(
+            raw_stream, member_end, kind, artifacts.budget, scan_tail, checked
+        )
+        if not continues:
             break
 
     # Compression boundaries can coincide with a nested file. Resolve the
@@ -1209,7 +1229,9 @@ def extract_compressed_stream(
     if consumed > 0:
         span = _SubStream(raw_stream, start_pos, consumed, artifacts.budget)
         digest = _stream_sha256(span, artifacts.budget)
-        artifacts.compressed_spans.setdefault(cache_key, {}).setdefault(consumed, {})[digest] = height
+        artifacts.compressed_spans.setdefault(cache_key, {}).setdefault(consumed, {})[digest] = CompressedSpan(
+            height, frozenset(path.name for path in member_paths)
+        )
     return height, consumed
 
 
@@ -1411,6 +1433,9 @@ def _scan_members(
             continue
         # An intervening recognized archive establishes a different boundary.
         damaged_gzip_continuation = False
+
+    if damaged_gzip_continuation:
+        raise UnsafeCarving("Corrupt terminal gzip member")
 
     # A recognized header without an exact boundary still needs the
     # standard decoder's validation (including truncation and CRC checks).

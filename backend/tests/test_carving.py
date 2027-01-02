@@ -1665,6 +1665,7 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         first, middle, last = map(gzip.compress, (b"first", b"middle", b"last"))
         # Reserved DEFLATE block type after an intact gzip header.
         broken = first + middle[:10] + bytes([middle[10] | 6]) + middle[11:] + last
+        broken_final = broken[:-len(last)]
         nested = make_tar([("report.gz", broken)])
         for label, kind, payload in (
             ("direct", "gzip", broken),
@@ -1674,6 +1675,9 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
             ("raw-gz", "gzip", gzip.compress(broken)),
             ("raw-bz", "bzip2", bz2.compress(broken)),
             ("raw-xz", "xz", lzma.compress(broken)),
+            ("final-gz", "gzip", gzip.compress(broken_final)),
+            ("final-bz", "bzip2", bz2.compress(broken_final)),
+            ("final-xz", "xz", lzma.compress(broken_final)),
         ):
             with self.subTest(case=label):
                 self.results = self.root / label
@@ -1787,6 +1791,48 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                 with self.assertRaisesRegex(UnsafeCarving, "Truncated"):
                     expand(first + padding + later[:-3])
 
+    def test_nested_cache_accepts_incidental_header_in_either_order(self):
+        prefix = make_png()
+        payload = b"A" * (16 * 1024 * 1024)
+        inner = gzip.compress(payload, mtime=0)
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        left = (gzip.compress(inner + make_zip([("one.txt", b"first")])), "gzip")
+        right = (bz2.compress(inner + noise + make_zip([("two.txt", b"second")])), "bzip2")
+        for (first, kind1), (second, kind2) in ((left, right), (right, left)):
+            with self.subTest(order=kind1):
+                self.results = self.root / kind1
+                commands = MockCommands(extra_signatures=[
+                    (len(prefix), f"{kind1} compressed data"),
+                    (len(prefix) + len(first), f"{kind2} compressed data"),
+                ])
+                result = self.run_mocked(prefix + first + second, commands)
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                for expected in (payload, b"first", b"second"):
+                    self.assertEqual(files.count(expected), 1)
+
+    def test_compressed_cache_shares_tools_and_preserves_attribution(self):
+        prefix = make_png()
+        payload = b"A" * (16 * 1024 * 1024)
+        inner = gzip.compress(payload, mtime=0)
+        wrapper = gzip.compress(inner + make_zip([("one.txt", b"first")]))
+        gap = b"notes"
+        for label, first, second in (("direct-first", inner, wrapper), ("nested-first", wrapper, inner)):
+            with self.subTest(order=label):
+                self.results = self.root / label
+                commands = MockCommands(extra_signatures=[
+                    (len(prefix), "gzip compressed data"),
+                    (len(prefix) + len(first) + len(gap), "gzip compressed data"),
+                ])
+                result = self.run_mocked(prefix + first + gap + second, commands)
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(payload), 1)
+                self.assertEqual(files.count(b"first"), 1)
+                digest = hashlib.sha256(payload).hexdigest()
+                item = next(item for item in result.meta["files"] if item["sha256"] == digest)
+                self.assertEqual(set(item["tools"]), {"binwalk", "gzip"})
+
     def test_compressed_span_cache_cannot_bypass_depth(self):
         from app.analyzers import carving as carving_mod
 
@@ -1816,10 +1862,14 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
             with self.subTest(count=count):
                 self.results = self.root / f"pair-{count}"
                 commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
-                result = self.run_mocked(prefix + gzip.compress(pair + noise * count), commands)
+                # A following valid independent archive disambiguates incidental
+                # noise from a damaged terminal gzip continuation.
+                tail = make_zip([("after.txt", b"after")])
+                result = self.run_mocked(prefix + gzip.compress(pair + noise * count + tail), commands)
                 if count == 98:
                     self.assertEqual(result.status, "found", result.summary)
                     self.assertIn(b"last", self.recovered_bytes(result))
+                    self.assertIn(b"after", self.recovered_bytes(result))
                 else:
                     self.assertEqual(result.status, "error", result.summary)
                     self.assertIn("Too many possible gzip headers", result.summary)
