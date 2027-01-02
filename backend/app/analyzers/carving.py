@@ -1144,6 +1144,7 @@ def _cached_compressed_span(
     available = int(raw_stream.tell()) - start
     digest = hashlib.sha256()
     hashed = 0
+    longest = None
     for length in sorted(known):
         if length > available:
             break
@@ -1157,19 +1158,21 @@ def _cached_compressed_span(
             digest.update(chunk)
             hashed += len(chunk)
         span = known[length].get(digest.hexdigest())
-        if span is None:
-            continue
-        end = start + length
-        _, continues = _compressed_continuation(raw_stream, end, kind, budget, scan_tail, checked)
-        if continues:
-            # A matching prefix can be part of a longer concatenated run.
-            # Leave possible continuations (even corrupt ones) to the decoder.
-            continue
-        if depth + span.height - 1 > _MAX_DEPTH:
-            raise UnsafeCarving("Archive nesting depth limit exceeded")
-        raw_stream.seek(end)
-        return span, length
-    return None
+        if span is not None:
+            longest = span, length
+    if longest is None:
+        return None
+    # Internal boundaries of an exact cached run were already validated.
+    # Probing shorter matches here would depend on cache insertion order.
+    span, length = longest
+    end = start + length
+    _, continues = _compressed_continuation(raw_stream, end, kind, budget, scan_tail, checked)
+    if continues:
+        return None
+    if depth + span.height - 1 > _MAX_DEPTH:
+        raise UnsafeCarving("Archive nesting depth limit exceeded")
+    raw_stream.seek(end)
+    return span, length
 
 
 def extract_compressed_stream(
@@ -1315,6 +1318,36 @@ def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
     return stream.total_size
 
 
+def _check_rejected_gzip_tail(stream: _ConcatStream, start: int, end: int) -> None:
+    """Fail closed on binary continuations rejected by the DEFLATE probe.
+
+    In unstructured input, allow a bare marker with an impossible first
+    block type followed by plain text and optional NUL padding. Never infer
+    a trailer from the last bytes of a gap: siblings and EOF are equivalent.
+    This exception applies only to failed probes, never decoder/CRC errors.
+    """
+    stream.seek(start)
+    header = stream.read(11)
+    if len(header) == 11 and not header[3] & 0x1E and header[10] & 6 == 6:
+        remaining = end - start - 11
+        saw_text = False
+        padding = False
+        while remaining > 0:
+            chunk = stream.read(min(remaining, _CHUNK))
+            if not chunk:
+                break
+            text = chunk.rstrip(b"\x00")
+            if text:
+                if padding or re.search(rb"[^\t\r\n -~]", text):
+                    break
+                saw_text = True
+            padding = len(text) < len(chunk)
+            remaining -= len(chunk)
+        if not remaining and saw_text:
+            return
+    raise UnsafeCarving("Corrupt gzip continuation")
+
+
 def _scan_members(
     combined: _ConcatStream,
     artifacts: Artifacts,
@@ -1324,7 +1357,6 @@ def _scan_members(
     """Expand consecutive archives in logical byte order without restaging."""
     cursor = 0
     checked_gzip_at = -1
-    damaged_gzip_continuation = False
     max_sub_height = 1
     while cursor < combined.total_size:
         artifacts.budget.check_deadline()
@@ -1403,11 +1435,11 @@ def _scan_members(
                     sub_kind = candidate_kind
                     break
             if sub_kind is None:
-                cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
+                next_start = _next_archive_start(combined, cursor + 1, artifacts.budget)
+                if cursor == checked_gzip_at and validate_stream_magic(head, 0, "gzip"):
+                    _check_rejected_gzip_tail(combined, cursor, next_start)
+                cursor = next_start
                 continue
-            if sub_kind == "gzip" and damaged_gzip_continuation:
-                raise UnsafeCarving("Corrupt intervening gzip member")
-            damaged_gzip_continuation = False
             artifacts.budget.count_fragment_candidate()
             sub = _SubStream(
                 combined, cursor, combined.total_size - cursor, artifacts.budget
@@ -1428,14 +1460,6 @@ def _scan_members(
             if sub_kind == "gzip":
                 # The continuation check already ruled out gzip at this byte.
                 checked_gzip_at = cursor
-                combined.seek(cursor)
-                damaged_gzip_continuation = validate_stream_magic(combined.read(10), 0, "gzip")
-            continue
-        # An intervening recognized archive establishes a different boundary.
-        damaged_gzip_continuation = False
-
-    if damaged_gzip_continuation:
-        raise UnsafeCarving("Corrupt terminal gzip member")
 
     # A recognized header without an exact boundary still needs the
     # standard decoder's validation (including truncation and CRC checks).

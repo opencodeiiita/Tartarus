@@ -6,6 +6,7 @@ import bz2
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import lzma
 import os
@@ -1858,22 +1859,82 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         prefix = make_png()
         noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
         pair = gzip.compress(b"first") + gzip.compress(b"last")
-        for count in (98, 99):
-            with self.subTest(count=count):
-                self.results = self.root / f"pair-{count}"
+        for count, tail in itertools.product((98, 99), (b"", make_zip([("after.txt", b"after")]))):
+            with self.subTest(count=count, zip_tail=bool(tail)):
+                self.results = self.root / f"pair-{count}-{len(tail)}"
                 commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
-                # A following valid independent archive disambiguates incidental
-                # noise from a damaged terminal gzip continuation.
-                tail = make_zip([("after.txt", b"after")])
                 result = self.run_mocked(prefix + gzip.compress(pair + noise * count + tail), commands)
                 if count == 98:
                     self.assertEqual(result.status, "found", result.summary)
                     self.assertIn(b"last", self.recovered_bytes(result))
-                    self.assertIn(b"after", self.recovered_bytes(result))
+                    if tail:
+                        self.assertIn(b"after", self.recovered_bytes(result))
                 else:
                     self.assertEqual(result.status, "error", result.summary)
                     self.assertIn("Too many possible gzip headers", result.summary)
                     self.assert_no_artifacts()
+
+    def test_cached_prefix_probe_budget_is_order_independent(self):
+        prefix = make_png()
+        first = gzip.compress(b"first")
+        pair = first + gzip.compress(b"second")
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        a = make_zip([("one.txt", b"one")])
+        b = make_zip([("two.txt", b"two")])
+        # Three initial probes and one continuation on the first expansion
+        # of the pair. Its duplicate must not probe the internal boundary.
+        for count in (95, 96, 97):
+            wrappers = (
+                ("gzip", gzip.compress(first + a)),
+                ("bzip2", bz2.compress(pair + b)),
+                ("xz", lzma.compress(pair + b + b"notes" + noise * count)),
+            )
+            for index, order in enumerate(itertools.permutations(wrappers)):
+                with self.subTest(count=count, order=index):
+                    self.results = self.root / f"prefix-{count}-{index}"
+                    data = prefix
+                    signatures = []
+                    for kind, wrapper in order:
+                        signatures.append((len(data), f"{kind} compressed data"))
+                        data += wrapper + b"notes"
+                    result = self.run_mocked(data, MockCommands(extra_signatures=signatures))
+                    if count <= 96:
+                        self.assertEqual(result.status, "found", result.summary)
+                        files = self.recovered_bytes(result)
+                        for value in (b"one", b"two", b"first", b"second"):
+                            self.assertEqual(files.count(value), 1)
+                    else:
+                        self.assertEqual(result.status, "error")
+                        self.assertIn("Too many possible gzip headers", result.summary)
+                        self.assert_no_artifacts()
+
+    def test_rejected_gzip_continuation_is_independent_of_following_archive(self):
+        prefix = make_png()
+        first = gzip.compress(b"first")
+        member = gzip.compress(b"middle")
+        broken = member[:10] + bytes([member[10] | 6]) + member[11:]
+        crc = member[:-8] + bytes([member[-8] ^ 1]) + member[-7:]
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        tails = (
+            b"", b"notes", bytes(4), make_zip([("last", b"last")]),
+            make_tar([("last", b"last")]), gzip.compress(b"last"),
+            bz2.compress(b"last"), lzma.compress(b"last"),
+        )
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for index, (gap, tail) in enumerate(itertools.product((broken, crc, noise), tails)):
+                with self.subTest(kind=kind, case=index):
+                    self.results = self.root / f"boundary-{kind}-{index}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + compress(first + gap + tail), commands)
+                    if gap == noise:
+                        self.assertEqual(result.status, "found", result.summary)
+                        files = self.recovered_bytes(result)
+                        self.assertIn(b"first", files)
+                        if tail not in (b"", b"notes", bytes(4)):
+                            self.assertIn(b"last", files)
+                    else:
+                        self.assertEqual(result.status, "error", result.summary)
+                        self.assert_no_artifacts()
 
     def test_gzip_probe_limit_still_applies_to_unstructured_input(self):
         prefix = make_png()
