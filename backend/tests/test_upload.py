@@ -13,7 +13,11 @@ from PIL import Image
 from pydantic import SecretStr
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from app.api.deps import get_job_enqueuer, get_submission_repository
+from app.api.deps import (
+    get_job_enqueuer,
+    get_submission_repository,
+    get_tool_result_repository,
+)
 from app.config import settings
 from app.db.repository import SUBMISSIONS, SubmissionRepository
 from app.main import app
@@ -186,20 +190,43 @@ def test_path_traversal_is_harmless(upload_client):
     ]
 
     submission = next(iter(repository.submissions.values()))
-    assert submission.filename == "x.png"
+    assert submission.filename == "upload.bin"
 
 
 def test_identical_upload_is_deduplicated(upload_client):
     client, repository, directory = upload_client
     content = image_bytes()
 
-    first = send_image(client, content)
-    second = send_image(client, content, "another.png")
+    first = send_image(client, content, "first-private.png")
+    second = send_image(client, content, "second-private.png")
 
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
     assert len(repository.submissions) == 1
     assert len([p for p in directory.iterdir() if p.name != ".locks"]) == 1
+
+    submission = next(iter(repository.submissions.values()))
+    assert submission.filename == "upload.bin"
+
+    class NoResults:
+        async def list_for_submission(self, submission_id):
+            return []
+
+    app.dependency_overrides[get_tool_result_repository] = lambda: NoResults()
+    try:
+        # Simulate a pre-fix legacy DB record. Shared responses must
+        # stay safe even if one previously stored the first user's name.
+        submission.filename = "first-private.png"
+        status = client.get(f"/api/submissions/{submission.id}")
+        assert status.status_code == 200
+        assert "filename" not in status.json()
+        for name in ("first-private.png", "second-private.png"):
+            assert name not in first.text
+            assert name not in second.text
+            assert name not in status.text
+        assert status.json()["sha256"] == submission.sha256
+    finally:
+        app.dependency_overrides.pop(get_tool_result_repository, None)
 
 
 def test_different_options_create_new_submission(upload_client):

@@ -251,7 +251,6 @@ function uploadWithMock({ file, format, passphrase, deepAnalysis, onProgress }) 
         const suffix = Math.random().toString(36).slice(2, 8);
         resolve({
           submission_id: `demo-${suffix}`,
-          fileName: file.name,
           format,
           size: file.size,
           deep: Boolean(deepAnalysis),
@@ -285,7 +284,7 @@ export function startUpload({ file, format, passphrase, deepAnalysis, onProgress
   const endpoint = import.meta.env?.VITE_UPLOAD_API_URL;
   if (endpoint) {
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('file', file, 'upload.bin'); // Keep the original name in this browser only.
     if (passphrase) formData.append('password', passphrase);
     formData.append('deep', String(Boolean(deepAnalysis)));
     return uploadWithXhr(endpoint, formData, onProgress);

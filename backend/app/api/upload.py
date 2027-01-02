@@ -22,7 +22,6 @@ from app.services.storage import (
     UnsupportedImage,
     UploadTooLarge,
     publish_image,
-    safe_filename,
     stage_image,
 )
 from app.workers.queue import QueueFullError
@@ -39,8 +38,6 @@ async def upload_image(
     password: Annotated[str | None, Form()] = None,
     deep: Annotated[bool, Form()] = False,
 ):
-    # Validate filenames before writing any file to disk.
-    filename = safe_filename(file.filename)
     encrypted_password = None
     password_fingerprint = None
 
@@ -84,7 +81,8 @@ async def upload_image(
             now = datetime.now(UTC)
             submission = Submission(
                 sha256=stored.sha256,
-                filename=filename,
+                # Deduplicated records are shared; never store an uploader’s name.
+                filename="upload.bin",
                 mime=stored.mime,
                 size=stored.size,
                 created_at=now,

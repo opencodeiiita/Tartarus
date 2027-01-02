@@ -7,6 +7,7 @@ import CopyButton from '../components/CopyButton';
 import ResultFiles, { HexPanel } from '../components/ResultFiles';
 import { artifactUrl, fileSize, r0Preview, readResult, summarizeVerdict } from '../lib/results';
 import { ROUTES } from '../lib/routes';
+import { uploadDisplayName, sharedReport } from '../lib/uploadName';
 import './result.css';
 
 const tabs = [
@@ -15,7 +16,7 @@ const tabs = [
 
 function ReportButton({ submission }) {
   function download() {
-    const blob = new Blob([JSON.stringify(submission, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(sharedReport(submission), null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'tartarus-' + submission.submission_id + '.json';
@@ -26,12 +27,12 @@ function ReportButton({ submission }) {
 }
 
 function Summary({ submission, meta }) {
-  const { filename, mime, size, sha256 } = submission;
+  const { mime, size, sha256 } = submission;
   return (
     <header className="report-head">
       <div className="report-icon" aria-hidden><Image size={34} strokeWidth={1.4} /></div>
       <div>
-        <h1>{filename || 'Analysis results'}</h1>
+        <h1>{uploadDisplayName(submission.submission_id)}</h1>
         <div className="report-meta">
           {mime && <span>{mime.replace(/^image\//, '').toUpperCase()}{meta?.source_mode && ', ' + meta.source_mode}</span>}
           {meta?.width && meta?.height && <span>{meta.width} × {meta.height}</span>}
@@ -90,7 +91,7 @@ function Verdict({ tools, submission, onPlanes, preview }) {
   );
 }
 
-export default function Result({ id, submission, planes }) {
+export default function Result({ id, submission, planes, onRateLimit }) {
   const [params, setParams] = useSearchParams();
   const refs = useRef([]);
   const [direction, setDirection] = useState(1);
@@ -122,7 +123,8 @@ export default function Result({ id, submission, planes }) {
   const panels = [
     tools.length ? <div className="tool-grid">{tools.map(tool =>
       <ToolCard key={tool.tool} result={tool} />)}</div> : <p>No tools have reported yet.</p>,
-    planes, <HexPanel files={files} />, <ResultFiles files={files} />,
+    planes, <HexPanel files={files} onRateLimit={onRateLimit} />,
+    <ResultFiles files={files} onRateLimit={onRateLimit} />,
   ];
 
   return (

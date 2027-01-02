@@ -836,7 +836,7 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     body2 = r2.json()
     assert body2["status"] == "running"
     assert body2["progress"] == 50
-    assert body2["filename"] == sub.filename
+    assert "filename" not in body2
     assert body2["mime"] == sub.mime
     assert body2["size"] == sub.size
     assert body2["sha256"] == sub.sha256

@@ -30,7 +30,6 @@ class SubmissionStatusResponse(BaseModel):
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
     results: list[ToolResult]
-    filename: str | None = None
     mime: str | None = None
     size: int | None = None
     sha256: str | None = None
@@ -140,7 +139,7 @@ async def get_submission_status(
     return SubmissionStatusResponse(
         submission_id=submission.id,
         status="done" if completed else submission.status,
-        filename=submission.filename,
+        # Legacy records may contain another uploader’s name. Never serialize it.
         mime=submission.mime,
         size=submission.size,
         sha256=submission.sha256,

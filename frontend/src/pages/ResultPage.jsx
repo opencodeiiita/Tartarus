@@ -302,7 +302,7 @@ function SubmissionPage() {
       )}
 
       {showResults
-        ? <Result id={id} submission={submission} planes={renderBitPlanesContent()} />
+        ? <Result id={id} submission={submission} planes={renderBitPlanesContent()} onRateLimit={reportReadLimit} />
         : renderBitPlanesContent()}
     </div>
   );
