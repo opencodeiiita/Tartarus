@@ -27,6 +27,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { useDownloads } from '../hooks/useDownloads';
 import {
   CHANNEL_GROUPS,
   appendRetryParam,
@@ -332,10 +333,12 @@ function PlaneTile({
 
       <button
         type="button"
-        disabled={downloadDisabled}
+        disabled={!plane.available}
+        aria-disabled={downloadDisabled}
+        aria-busy={isDownloading}
         onClick={(e) => {
           e.stopPropagation();
-          onDownload(plane);
+          if (!downloadDisabled) onDownload(plane, e.currentTarget);
         }}
         title={
           !plane.available
@@ -450,8 +453,10 @@ function CompareViewport({
           </button>
           <button
             type="button"
-            disabled={downloadDisabled}
-            onClick={() => onDownload(plane)}
+            disabled={!plane.available}
+            aria-disabled={downloadDisabled}
+            aria-busy={isDownloading}
+            onClick={(e) => !downloadDisabled && onDownload(plane, e.currentTarget)}
             title={
               !plane.available
                 ? `Artifact unavailable for ${plane.title}`
@@ -542,7 +547,7 @@ function LightboxModal({
   suspended,
   activeIndex,
   pixelated,
-  downloadingKey,
+  downloads,
   downloadError,
   onDismissDownloadError,
   onTogglePixelated,
@@ -757,7 +762,7 @@ function LightboxModal({
 
   if (!plane) return null;
 
-  const isDownloading = downloadingKey === plane.key;
+  const isDownloading = Boolean(downloads[plane.key]?.busy);
   const downloadDisabled = !plane.available || isDownloading;
 
   return (
@@ -847,8 +852,10 @@ function LightboxModal({
 
           <button
             type="button"
-            disabled={downloadDisabled}
-            onClick={() => onDownload(plane)}
+            disabled={!plane.available}
+            aria-disabled={downloadDisabled}
+            aria-busy={isDownloading}
+            onClick={(e) => !downloadDisabled && onDownload(plane, e.currentTarget)}
             title={
               !plane.available
                 ? 'Artifact unavailable'
@@ -1018,7 +1025,7 @@ function LightboxModal({
 export default function BitPlaneViewer({ onRateLimit, ...props }) {
   return (
     <ReadLimitContext value={onRateLimit}>
-      <PlaneViewer {...props} />
+      <PlaneViewer key={props.submissionId} {...props} />
     </ReadLimitContext>
   );
 }
@@ -1045,8 +1052,19 @@ function PlaneViewer({
   const [compareZoom, setCompareZoom] = useState(1);
   const [comparePan, setComparePan] = useState({ x: 0, y: 0 });
   const [lightboxKey, setLightboxKey] = useState(null);
-  const [downloadingKey, setDownloadingKey] = useState(null);
-  const [downloadError, setDownloadError] = useState(null);
+  const savePlane = useCallback(
+    (plane, signal) => downloadPlaneImage(plane, submissionId, signal),
+    [submissionId],
+  );
+  const { jobs: downloads, start, dismiss } = useDownloads(savePlane, reportLimit);
+  const failed = Object.values(downloads).find((job) => job?.error);
+  const downloadError = failed && { plane: failed.item, message: failed.error.message };
+  const retryTarget = Object.values(downloads).find((job) => job?.retry)?.trigger;
+
+  useLayoutEffect(() => {
+    // The same plane can have buttons in the grid, comparison and lightbox.
+    if (!lightboxKey || retryTarget?.closest('[role="dialog"]')) retryTarget?.focus();
+  }, [retryTarget, lightboxKey]);
 
   const compareDragRef = useRef(null);
   const comparePointersRef = useRef(new Map());
@@ -1113,31 +1131,10 @@ function PlaneViewer({
   }, []);
 
   const handleDownload = useCallback(
-    async function download(plane) {
-      if (!plane?.available) {
-        setDownloadError({
-          plane,
-          message: `Cannot download ${plane?.title || 'plane'}: artifact is unavailable.`,
-        });
-        return;
-      }
-      setDownloadError(null);
-      setDownloadingKey(plane.key);
-      try {
-        await downloadPlaneImage(plane, submissionId);
-      } catch (err) {
-        if (err.rateLimit && reportLimit?.(err.rateLimit, () => download(plane))) {
-          return;
-        }
-        setDownloadError({
-          plane,
-          message: err?.message || `Failed to download ${plane.title}.`,
-        });
-      } finally {
-        setDownloadingKey((current) => (current === plane.key ? null : current));
-      }
+    (plane, trigger) => {
+      if (plane?.available) start(plane.key, plane, trigger);
     },
-    [submissionId, reportLimit],
+    [start],
   );
 
   const handleCompareReset = useCallback(() => {
@@ -1362,7 +1359,7 @@ function PlaneViewer({
             )}
             <button
               type="button"
-              onClick={() => setDownloadError(null)}
+              onClick={() => dismiss(failed.key)}
               aria-label="Dismiss download error"
               className="btn btn-ghost btn-sm h-7 px-2"
             >
@@ -1451,7 +1448,7 @@ function PlaneViewer({
               zoom={compareZoom}
               pan={comparePan}
               pixelated={pixelated}
-              isDownloading={Boolean(comparePlaneA && downloadingKey === comparePlaneA.key)}
+              isDownloading={Boolean(downloads[comparePlaneA?.key]?.busy)}
               onPanStart={handleComparePanStart}
               onPanMove={handleComparePanMove}
               onPanEnd={handleComparePanEnd}
@@ -1474,7 +1471,7 @@ function PlaneViewer({
               zoom={compareZoom}
               pan={comparePan}
               pixelated={pixelated}
-              isDownloading={Boolean(comparePlaneB && downloadingKey === comparePlaneB.key)}
+              isDownloading={Boolean(downloads[comparePlaneB?.key]?.busy)}
               onPanStart={handleComparePanStart}
               onPanMove={handleComparePanMove}
               onPanEnd={handleComparePanEnd}
@@ -1522,7 +1519,7 @@ function PlaneViewer({
                   compareSlot={compareSlot}
                   compareMode={compareMode}
                   pixelated={pixelated}
-                  isDownloading={downloadingKey === plane.key}
+                  isDownloading={Boolean(downloads[plane.key]?.busy)}
                   onSelect={handleTileSelect}
                   onDownload={handleDownload}
                 />
@@ -1557,7 +1554,7 @@ function PlaneViewer({
                   compareSlot={compareSlot}
                   compareMode={compareMode}
                   pixelated={pixelated}
-                  isDownloading={downloadingKey === plane.key}
+                  isDownloading={Boolean(downloads[plane.key]?.busy)}
                   onSelect={handleTileSelect}
                   onDownload={handleDownload}
                 />
@@ -1574,9 +1571,9 @@ function PlaneViewer({
           suspended={suspended}
           activeIndex={lightboxIndex}
           pixelated={pixelated}
-          downloadingKey={downloadingKey}
+          downloads={downloads}
           downloadError={downloadError}
-          onDismissDownloadError={() => setDownloadError(null)}
+          onDismissDownloadError={() => dismiss(failed.key)}
           onTogglePixelated={() => setPixelated((p) => !p)}
           onNavigate={(idx) => setLightboxKey(catalog.items[idx]?.key || null)}
           onClose={handleCloseLightbox}

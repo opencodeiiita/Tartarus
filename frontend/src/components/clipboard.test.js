@@ -21,7 +21,7 @@ function setup(clipboard) {
 test('copy preserves raw output, replaces the old timer and cancels on unmount', async () => {
   const writes = [];
   const { feedback, messages, timers } = setup({ writeText: (text) => writes.push(text) });
-  const raw = 'line\r\n'.repeat(10000);
+  const raw = 'line\r\n'.repeat(10000) + '  \t\r\n\n';
   await feedback.copy(raw);
   assert.equal(writes[0], raw);
   assert.equal(messages.at(-1), 'Copied');

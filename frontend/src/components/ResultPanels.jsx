@@ -1,5 +1,8 @@
 import { lazy, Suspense, useState, useSyncExternalStore } from 'react';
-import { Download, FileText } from 'lucide-react';
+import { FileText } from 'lucide-react';
+import { useDownloads } from '../hooks/useDownloads';
+import { downloadFile } from '../lib/artifacts';
+import DownloadButton from './DownloadButton';
 import ToolCard from './ToolCard';
 
 const BitPlaneViewer = lazy(() => import('./BitPlaneViewer'));
@@ -20,8 +23,9 @@ function watchWidth(update) {
   return () => narrow?.removeEventListener('change', update);
 }
 
-export function ToolsPanel({ result, openPlanes, demo }) {
+export function ToolsPanel({ result, openPlanes, demo, onRateLimit }) {
   const { tools, files, pending, planes } = result;
+  const downloads = useDownloads(downloadFile, onRateLimit);
   const mobile = useSyncExternalStore(
     watchWidth,
     () => narrow?.matches,
@@ -100,7 +104,8 @@ export function ToolsPanel({ result, openPlanes, demo }) {
                   expanded={isOpen(tool)}
                   onToggle={() => setExpanded({ ...expanded, [tool.key]: !isOpen(tool) })}
                   openPlanes={tool === planes && result.planeCount ? openPlanes : null}
-                  download={
+                  downloads={downloads}
+                  file={
                     tool.raw.files?.length === 1 && files.find((file) => file.path === tool.raw.files[0])
                   }
                 />
@@ -137,8 +142,9 @@ export function PlanesPanel({ result, id, demo, onExitDemo, onRateLimit, suspend
   );
 }
 
-export function FilesPanel({ result, id, demo }) {
+export function FilesPanel({ result, id, demo, onRateLimit }) {
   const { files, pending } = result;
+  const downloads = useDownloads(downloadFile, onRateLimit);
   return (
     <>
       {!files.length ? (
@@ -149,30 +155,35 @@ export function FilesPanel({ result, id, demo }) {
         </Empty>
       ) : (
         <ul className="divide-y divide-line rounded-xl bg-paper-raised px-4">
-          {files.map(({ href, path, tool }) => (
-            <li key={href} className="flex items-center gap-3 py-3 text-sm">
+          {files.map((file) => (
+            <li key={file.href} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-3 text-sm">
               <FileText size={18} className="shrink-0 text-ink-muted" aria-hidden="true" />
               <div className="min-w-0 flex-1">
-                <b className="font-semibold">{path}</b>
-                <code className="block text-xs text-ink-muted">{tool}</code>
+                <b className="font-semibold">{file.path}</b>
+                <code className="block text-xs text-ink-muted">{file.tool}</code>
               </div>
-              <a className="btn btn-outline btn-sm" href={href} download aria-label={'Download ' + path}>
-                <Download size={15} aria-hidden="true" />
+              <DownloadButton
+                className="btn btn-outline btn-sm"
+                file={file}
+                downloads={downloads}
+                label={'Download ' + file.path}
+              >
                 Download
-              </a>
+              </DownloadButton>
             </li>
           ))}
         </ul>
       )}
       {!demo && (
-        <a
-          className="btn btn-secondary btn-sm mt-4"
-          href={'/api/submissions/' + encodeURIComponent(id)}
-          download="report.json"
-        >
-          <Download size={15} aria-hidden="true" />
-          Report (JSON)
-        </a>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <DownloadButton
+            className="btn btn-secondary btn-sm"
+            file={{ href: '/api/submissions/' + encodeURIComponent(id), path: 'report.json', reportId: id }}
+            downloads={downloads}
+          >
+            Report (JSON)
+          </DownloadButton>
+        </div>
       )}
     </>
   );

@@ -1,17 +1,9 @@
-import { parseRateLimit } from '../lib/rateLimit.js';
+import { fetchArtifact } from '../lib/artifacts.js';
 
 const LIMIT = 4096;
 
 export async function readHexPreview(href, signal) {
-  const response = await fetch(href, { signal, headers: { Range: `bytes=0-${LIMIT - 1}` } });
-  signal.throwIfAborted();
-  if (response.status === 429) {
-    const body = await response.json().catch(() => null);
-    signal.throwIfAborted();
-    const error = new Error('Too many artifact requests.');
-    error.rateLimit = parseRateLimit(response.headers.get('Retry-After'), body, 'reads');
-    throw error;
-  }
+  const response = await fetchArtifact(href, signal, { Range: `bytes=0-${LIMIT - 1}` });
   if (!response.ok) throw new Error('Artifact unavailable');
   if (!response.body) return 'Empty file';
 

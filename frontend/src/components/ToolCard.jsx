@@ -1,7 +1,8 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Clock, Download, Layers, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Clock, Layers, X } from 'lucide-react';
 import { AnimatePresence, motion as Motion, useReducedMotion } from 'motion/react';
 import CopyButton from './CopyButton';
+import DownloadButton from './DownloadButton';
 import { highlightParts, outputPages } from './resultHelpers';
 
 const titles = {
@@ -103,7 +104,7 @@ function Output({ tool }) {
   );
 }
 
-export default function ToolCard({ tool, expanded, onToggle, openPlanes, download }) {
+export default function ToolCard({ tool, expanded, onToggle, openPlanes, file, downloads }) {
   const { name, summary, status, output, highlights, duration } = tool;
   const id = useId();
   const reduced = useReducedMotion();
@@ -192,11 +193,15 @@ export default function ToolCard({ tool, expanded, onToggle, openPlanes, downloa
             Open bit planes
           </button>
         )}
-        {download && (
-          <a className="btn btn-ghost btn-sm" href={download.href} download>
-            <Download size={15} aria-hidden="true" />
+        {file && (
+          <DownloadButton
+            className="btn btn-ghost btn-sm"
+            file={file}
+            downloads={downloads}
+            label={(preview ? 'Full output for ' : 'Download file for ') + name}
+          >
             {preview ? 'Full output' : 'Download file'}
-          </a>
+          </DownloadButton>
         )}
         {duration != null && (
           <span className="ml-auto font-mono text-[12.5px] text-ink-muted">

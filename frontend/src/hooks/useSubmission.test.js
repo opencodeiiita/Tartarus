@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { useArtifactPreview } from './useArtifactPreview.js';
+import { useDownloads } from './useDownloads.js';
 import {
   MAX_SSE_RECONNECT_ATTEMPTS,
   POLL_INTERVAL_MS,
@@ -92,6 +93,7 @@ function createHookHarness(hookFn, initialArgs) {
       },
     };
 
+    internals.H.useLayoutEffect = internals.H.useEffect;
     try {
       currentResult = hookFn(...currentArgs);
     } finally {
@@ -519,6 +521,57 @@ describe('useSubmission hook lifecycle', () => {
     assert.equal(report({ scope: 'reads', until }, retryArtifact), false);
     assert.equal(harness.current.rateLimit, null);
     harness.unmount();
+  });
+
+  it('keeps the blocked download through a panel rerender without reloading the report', async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const read = t.mock.fn(async () => makeJsonResponse({ submission_id: 's', status: 'done' }));
+    globalThis.fetch = read;
+    const page = createHookHarness(useSubmission, ['s']);
+    await env.flushMicrotasks();
+    const snapshot = page.current.submission;
+    const item = { href: '/s/files/strings.txt' };
+    const save = t.mock.fn(async () => {
+      if (now < 3000) throw Object.assign(new Error('429'), { rateLimit: { scope: 'reads', until: 3000 } });
+    });
+    const panel = createHookHarness(useDownloads, [save, page.current.reportReadLimit]);
+    const trigger = {};
+    await panel.current.start(item.href, item, trigger);
+    panel.rerender(save, page.current.reportReadLimit);
+    page.current.retry();
+    assert.equal(save.mock.callCount(), 1);
+    now = 3000;
+    page.current.retry();
+    assert.equal(panel.current.jobs[item.href].retry, true);
+    assert.equal(panel.current.jobs[item.href].trigger, trigger);
+    await env.flushMicrotasks();
+    assert.deepEqual(save.mock.calls.map((call) => call.arguments[0]), [item, item]);
+    assert.equal(panel.current.jobs[item.href], undefined);
+    assert.equal(page.current.submission, snapshot);
+    assert.equal(read.mock.callCount(), 1);
+    panel.unmount();
+    page.unmount();
+  });
+
+  it('deduplicates overlapping saves by file and cancels them when leaving the panel', async (t) => {
+    const first = Promise.withResolvers();
+    const save = t.mock.fn(async (key) => {
+      if (key === 'R6') await first.promise;
+    });
+    const onLimit = t.mock.fn();
+    const panel = createHookHarness(useDownloads, [save, onLimit]);
+    const pending = panel.current.start('R6', 'R6');
+    await panel.current.start('R5', 'R5');
+    await panel.current.start('R6', 'R6');
+    assert.equal(save.mock.callCount(), 2);
+    assert.equal(panel.current.jobs.R6.busy, true);
+    assert.equal(panel.current.jobs.R5, undefined);
+    panel.unmount();
+    assert.equal(save.mock.calls[0].arguments[1].aborted, true);
+    first.reject(Object.assign(new Error('late 429'), { rateLimit: { until: 5000 } }));
+    await pending;
+    assert.equal(onLimit.mock.callCount(), 0);
   });
 
   it('pauses live updates, retries the selected preview once, then recovers missed reports', async (t) => {

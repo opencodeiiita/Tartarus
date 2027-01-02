@@ -160,6 +160,16 @@ test('multiple flags, literal metacharacters and hostile markup round-trip witho
   assert.deepEqual(flagged('hello!', ['hell', 'hello!', '', 'hello']), ['hello!']);
 });
 
+test('both flags on a long line stay highlighted and copy retains trailing whitespace', () => {
+  const flags = ['flag{first}', 'flag{second}'];
+  const line = flags.join('x'.repeat(2500));
+  const text = line + '  \t\r\n\n';
+  const result = tool({ status: 'ok', flags, output: { text } });
+  const [page] = outputPages(result.output, result.highlights);
+  assert.deepEqual(flagged(page.lines.join('\n'), result.highlights, page.spans), flags);
+  assert.equal(result.output, text);
+});
+
 test('metadata-only flags outside the preview are deduplicated and ranked above weak guesses', () => {
   const hit = (value, confidence) => ({
     status: 'ok',
