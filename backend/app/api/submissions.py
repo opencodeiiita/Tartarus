@@ -30,6 +30,10 @@ class SubmissionStatusResponse(BaseModel):
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
     results: list[ToolResult]
+    mime: str | None = None
+    size: int | None = None
+    sha256: str | None = None
+    expires_at: datetime | None = None
 
 
 def _is_expired(status: str, expires_at: datetime) -> bool:
@@ -120,6 +124,12 @@ async def get_submission_status(
             results=[],
         )
 
+    file_facts = {
+        "mime": submission.mime,
+        "size": submission.size,
+        "sha256": submission.sha256,
+        "expires_at": submission.expires_at,
+    }
     results = await tools.list_for_submission(submission_id)
     finished_tools = len({result.tool for result in results})
     total_tools = max(submission.planned_analyzers, finished_tools)
@@ -132,6 +142,7 @@ async def get_submission_status(
             completed_tools=finished_tools,
             total_tools=total_tools,
             results=results,
+            **file_facts,
         )
 
     progress = 0
@@ -145,6 +156,7 @@ async def get_submission_status(
         completed_tools=finished_tools,
         total_tools=total_tools,
         results=results,
+        **file_facts,
     )
 
 
@@ -180,5 +192,9 @@ async def get_submission_artifact(
         path=artifact,
         media_type=media_type,
         filename=artifact.name,
-        headers={"Cache-Control": "private, no-cache, must-revalidate", "Pragma": "no-cache"},
+        headers={
+            "Cache-Control": "private, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
     )

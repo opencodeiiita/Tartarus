@@ -176,7 +176,7 @@ export default function UploadPage() {
 
       redirectTimerRef.current = window.setTimeout(() => {
         navigate(`/result/${response.submission_id}`, {
-          state: { uploadResult: response },
+          state: { uploadResult: response, fileName: file.name },
         });
       }, 450);
     } catch (err) {
