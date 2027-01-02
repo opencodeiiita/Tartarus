@@ -217,6 +217,7 @@ def test_artifact_response_disallows_stale_cache_after_expiry(artifact_client):
     assert res.status_code == 200
     cache_control = res.headers.get("cache-control", "").lower()
     assert "no-cache" in cache_control
+    assert res.headers.get("x-content-type-options") == "nosniff"
     assert "must-revalidate" in cache_control
     assert "max-age=300" not in cache_control
 
@@ -458,3 +459,46 @@ def test_cross_segment_passphrase_redacts_dir_and_name_in_files_and_meta(
 @pytest.fixture(autouse=True)
 def isolate_http_tests(monkeypatch):
     monkeypatch.setattr("app.middleware.ratelimit.RateLimitMiddleware.check", lambda *_: None)
+
+
+def _get_status(submission: Submission) -> dict:
+    app.dependency_overrides[get_submission_repository] = lambda: FakeSubmissionRepository(
+        {submission.id: submission}
+    )
+    app.dependency_overrides[get_tool_result_repository] = lambda: FakeToolResultRepository()
+    try:
+        response = TestClient(app).get(f"/api/submissions/{submission.id}")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "completed"])
+def test_status_includes_file_facts(status: str):
+    submission = _make_submission("sub-facts", status=status)
+    body = _get_status(submission)
+
+    assert body["mime"] == "image/png"
+    assert body["size"] == 1024
+    assert body["sha256"] == "a" * 64
+    assert datetime.fromisoformat(body["expires_at"]) == submission.expires_at
+
+
+def test_status_hides_file_facts_after_expiry():
+    body = _get_status(_make_submission("sub-expired-facts", expired=True))
+
+    assert body["status"] == "expired"
+    for field in ("mime", "size", "sha256", "expires_at"):
+        assert body[field] is None
+
+
+def test_status_never_exposes_private_upload_details():
+    submission = _make_submission("sub-secret")
+    submission.encrypted_password = "ciphertext"
+    submission.options = {"deep": True}
+    body = _get_status(submission)
+
+    assert "ciphertext" not in str(body)
+    assert submission.filename not in str(body)
+    assert not {"encrypted_password", "filename", "options", "options_hash", "attempt_id"} & set(body)
