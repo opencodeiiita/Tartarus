@@ -20,6 +20,20 @@ test('preview and download 429s expose the shared read cooldown', async (t) => {
   await assert.rejects(downloadPlaneImage(plane, 'sub-A'), expected);
 });
 
+test('leaving the viewer cancels a plane download while its body is pending', async (t) => {
+  const controller = new AbortController();
+  t.mock.method(globalThis, 'fetch', async () => ({
+    status: 200,
+    headers: new Headers(),
+    async blob() {
+      controller.abort();
+      return new Blob(['image']);
+    },
+  }));
+  const plane = { title: 'Red', filename: 'red.png', fullSrc: '/red.png' };
+  await assert.rejects(downloadPlaneImage(plane, 'sub-A', controller.signal), { name: 'AbortError' });
+});
+
 test('preview preserves image data and ordinary HTTP failures', async (t) => {
   const request = t.mock.method(globalThis, 'fetch', async () =>
     new Response('image bytes', { headers: { 'Content-Type': 'image/png' } }),
@@ -27,6 +41,8 @@ test('preview preserves image data and ordinary HTTP failures', async (t) => {
   assert.equal(await (await fetchPlaneBlob('/preview.png', 'Red')).text(), 'image bytes');
   request.mock.mockImplementation(async () => new Response(null, { status: 404 }));
   await assert.rejects(fetchPlaneBlob('/preview.png', 'Red'), /HTTP 404/);
+  request.mock.mockImplementation(async () => new Response('partial', { status: 206 }));
+  await assert.rejects(fetchPlaneBlob('/preview.png', 'Red'), /HTTP 206/);
 });
 
 test('preview-only file without structured metadata is not labelled full resolution', () => {

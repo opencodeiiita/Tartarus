@@ -1,4 +1,4 @@
-import { parseRateLimit } from '../lib/rateLimit.js';
+import { fetchArtifact, saveFile } from '../lib/artifacts.js';
 
 /**
  * Bit-plane catalogue, backend result normalization, download helper,
@@ -524,14 +524,8 @@ export function buildDownloadFilename(plane, submissionId, isPreviewFallback = f
 }
 
 export async function fetchPlaneBlob(src, title, signal) {
-  const response = await fetch(src, { signal });
-  if (response.status === 429) {
-    const body = await response.json().catch(() => null);
-    const error = new Error('Too many artifact requests.');
-    error.rateLimit = parseRateLimit(response.headers.get('Retry-After'), body, 'reads');
-    throw error;
-  }
-  if (!response.ok) {
+  const response = await fetchArtifact(src, signal);
+  if (response.status !== 200) {
     throw new Error(`Request failed for ${title} (HTTP ${response.status}).`);
   }
 
@@ -541,13 +535,14 @@ export async function fetchPlaneBlob(src, title, signal) {
   }
 
   const blob = await response.blob();
+  signal?.throwIfAborted();
   if (!blob || blob.size === 0) {
     throw new Error(`Downloaded artifact for ${title} was empty.`);
   }
   return blob;
 }
 
-export async function downloadPlaneImage(plane, submissionId) {
+export async function downloadPlaneImage(plane, submissionId, signal) {
   if (!plane) {
     throw new Error('No bit plane selected for download.');
   }
@@ -563,23 +558,12 @@ export async function downloadPlaneImage(plane, submissionId) {
 
   const downloadName = buildDownloadFilename(plane, submissionId, isPreviewFallback);
 
-  const triggerAnchor = (href) => {
-    const link = document.createElement('a');
-    link.href = href;
-    link.download = downloadName;
-    link.rel = 'noopener';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  };
-
   if (src.startsWith('data:') || src.startsWith('blob:')) {
-    triggerAnchor(src);
+    saveFile(src, downloadName);
     return;
   }
 
-  const blob = await fetchPlaneBlob(src, plane.title);
-  const objectUrl = URL.createObjectURL(blob);
-  triggerAnchor(objectUrl);
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
+  const blob = await fetchPlaneBlob(src, plane.title, signal);
+  signal?.throwIfAborted();
+  saveFile(blob, downloadName);
 }

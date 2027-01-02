@@ -47,8 +47,8 @@ export function mergeSubmissionSnapshot(current, snapshot) {
 
   if (snapshot.status === 'expired') {
     return {
-      ...(base || {}),
-      ...snapshot,
+      // Do not carry original upload details into an expired snapshot.
+      submission_id: snapshot.submission_id ?? base?.submission_id,
       status: 'expired',
       progress: 0,
       completed_tools: 0,
@@ -75,7 +75,7 @@ export function mergeSubmissionSnapshot(current, snapshot) {
     results.length,
   );
   const totalTools = Math.max(
-    typeof snapshot.total_tools === 'number' ? snapshot.total_tools : 0,
+    typeof snapshot.total_tools === 'number' ? snapshot.total_tools : base?.total_tools ?? 0,
     completedTools,
   );
 
@@ -176,7 +176,7 @@ export function mergeProgressUpdate(current, payload) {
       );
 
   return {
-    ...base,
+    ...(isExpired ? {} : base),
     submission_id: payload.submission_id ?? base.submission_id,
     status: payload.status ?? base.status,
     progress: isExpired
@@ -473,7 +473,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         });
         if (disposed || paused || activeController !== controller) return;
 
-        if (!res.ok) {
+        if (!res.ok && res.status !== 410) {
           let detail = `Server returned HTTP ${res.status}.`;
           let payload;
           try {
@@ -505,8 +505,24 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
           return;
         }
 
-        const data = await res.json();
+        const data = res.status === 410
+          ? { submission_id: submissionId, status: 'expired' }
+          : await res.json();
         if (disposed || paused || activeController !== controller) return;
+
+        if (
+          (!isTerminalStatus(data?.status) && !['queued', 'running'].includes(data?.status)) ||
+          (data.submission_id != null && data.submission_id !== submissionId) ||
+          (data.results != null && !Array.isArray(data.results))
+        ) {
+          teardownAll();
+          setSubmission(null);
+          setTransientNotice('');
+          setErrorDetail('Invalid response for this submission.');
+          setFetchState('error');
+          setConnectionMode('closed');
+          return;
+        }
 
         setRateLimit(null);
         transientFailures = 0;

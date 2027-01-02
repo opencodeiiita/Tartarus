@@ -15,6 +15,7 @@ from app.api.deps import get_submission_repository, get_tool_result_repository
 from app.config import settings
 from app.db.repository import SubmissionRepository, ToolResultRepository
 from app.models import ToolResult
+from app.services.events import compute_submission_progress
 
 router = APIRouter(tags=["submissions"])
 
@@ -22,10 +23,13 @@ PublicSubmissionStatus = Literal["queued", "running", "done", "failed", "expired
 
 
 class SubmissionStatusResponse(BaseModel):
-    """Status, progress percentage, and completed tool results for one submission."""
+    """Deduplicated reports share content metadata, never an uploader's filename."""
 
     submission_id: str
     status: PublicSubmissionStatus
+    mime: str | None = None
+    size: int | None = None
+    sha256: str | None = None
     progress: int = Field(ge=0, le=100)
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
@@ -99,7 +103,11 @@ def _collect_allowed_artifacts(results: list[ToolResult]) -> set[str]:
     return allowed
 
 
-@router.get("/submissions/{submission_id}", response_model=SubmissionStatusResponse)
+@router.get(
+    "/submissions/{submission_id}",
+    response_model=SubmissionStatusResponse,
+    response_model_exclude_none=True,
+)
 async def get_submission_status(
     submission_id: str,
     submissions: Annotated[SubmissionRepository, Depends(get_submission_repository)],
@@ -110,7 +118,7 @@ async def get_submission_status(
     if submission is None:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    if _is_expired(submission.status, submission.expires_at):
+    def expired_response() -> SubmissionStatusResponse:
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="expired",
@@ -120,27 +128,25 @@ async def get_submission_status(
             results=[],
         )
 
+    if _is_expired(submission.status, submission.expires_at):
+        return expired_response()
+
     results = await tools.list_for_submission(submission_id)
+    # As with live snapshots, the submission can expire while we read its reports.
+    if _is_expired(submission.status, submission.expires_at):
+        return expired_response()
+
     finished_tools = len({result.tool for result in results})
-    total_tools = max(submission.planned_analyzers, finished_tools)
-
-    if submission.status == "completed":
-        return SubmissionStatusResponse(
-            submission_id=submission.id,
-            status="done",
-            progress=100,
-            completed_tools=finished_tools,
-            total_tools=total_tools,
-            results=results,
-        )
-
-    progress = 0
-    if submission.status == "running" and submission.planned_analyzers > 0:
-        progress = min(99, (100 * finished_tools) // submission.planned_analyzers)
+    status, progress, total_tools = compute_submission_progress(
+        submission.status, finished_tools, submission.planned_analyzers
+    )
 
     return SubmissionStatusResponse(
         submission_id=submission.id,
-        status=submission.status,
+        status=status,
+        mime=submission.mime,
+        size=submission.size,
+        sha256=submission.sha256,
         progress=progress,
         completed_tools=finished_tools,
         total_tools=total_tools,

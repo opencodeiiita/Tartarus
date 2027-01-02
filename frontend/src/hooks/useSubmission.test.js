@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
+import { useArtifactPreview } from './useArtifactPreview.js';
+import { useDownloads } from './useDownloads.js';
 import {
   MAX_SSE_RECONNECT_ATTEMPTS,
   POLL_INTERVAL_MS,
@@ -91,6 +93,7 @@ function createHookHarness(hookFn, initialArgs) {
       },
     };
 
+    internals.H.useLayoutEffect = internals.H.useEffect;
     try {
       currentResult = hookFn(...currentArgs);
     } finally {
@@ -415,6 +418,22 @@ describe('useSubmission state reducers', () => {
     assert.equal(expired.progress, 0);
   });
 
+  it('keeps REST upload details through live updates and discards them on either expiry event', () => {
+    const upload = { mime: 'image/png', size: 12, sha256: 'a'.repeat(64) };
+    const queued = { submission_id: 's', status: 'queued', total_tools: 2, ...upload };
+    const running = mergeSubmissionSnapshot(queued, { submission_id: 's', status: 'running' });
+    const partial = mergeToolResult(running, { result: { tool: 'file', status: 'ok' } });
+    assert.equal(partial.total_tools, 2);
+    const done = mergeProgressUpdate(partial, { status: 'done' });
+    for (const [key, value] of Object.entries(upload)) assert.equal(done[key], value);
+    for (const merge of [mergeSubmissionSnapshot, mergeProgressUpdate]) {
+      const expired = merge(done, { status: 'expired', ...upload });
+      for (const key of Object.keys(upload)) assert.equal(Object.hasOwn(expired, key), false);
+      assert.equal(expired.submission_id, 's');
+      assert.deepEqual(expired.results, []);
+    }
+  });
+
   it('clears cached results and counters immediately on an expired snapshot', () => {
     const cached = {
       submission_id: 'sub-exp',
@@ -502,6 +521,109 @@ describe('useSubmission hook lifecycle', () => {
     assert.equal(report({ scope: 'reads', until }, retryArtifact), false);
     assert.equal(harness.current.rateLimit, null);
     harness.unmount();
+  });
+
+  it('keeps the blocked download through a panel rerender without reloading the report', async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const read = t.mock.fn(async () => makeJsonResponse({ submission_id: 's', status: 'done' }));
+    globalThis.fetch = read;
+    const page = createHookHarness(useSubmission, ['s']);
+    await env.flushMicrotasks();
+    const snapshot = page.current.submission;
+    const item = { href: '/s/files/strings.txt' };
+    const save = t.mock.fn(async () => {
+      if (now < 3000) throw Object.assign(new Error('429'), { rateLimit: { scope: 'reads', until: 3000 } });
+    });
+    const panel = createHookHarness(useDownloads, [save, page.current.reportReadLimit]);
+    const trigger = {};
+    await panel.current.start(item.href, item, trigger);
+    panel.rerender(save, page.current.reportReadLimit);
+    page.current.retry();
+    assert.equal(save.mock.callCount(), 1);
+    now = 3000;
+    page.current.retry();
+    assert.equal(panel.current.jobs[item.href].retry, true);
+    assert.equal(panel.current.jobs[item.href].trigger, trigger);
+    await env.flushMicrotasks();
+    assert.deepEqual(save.mock.calls.map((call) => call.arguments[0]), [item, item]);
+    assert.equal(panel.current.jobs[item.href], undefined);
+    assert.equal(page.current.submission, snapshot);
+    assert.equal(read.mock.callCount(), 1);
+    panel.unmount();
+    page.unmount();
+  });
+
+  it('deduplicates overlapping saves by file and cancels them when leaving the panel', async (t) => {
+    const first = Promise.withResolvers();
+    const save = t.mock.fn(async (key) => {
+      if (key === 'R6') await first.promise;
+    });
+    const onLimit = t.mock.fn();
+    const panel = createHookHarness(useDownloads, [save, onLimit]);
+    const pending = panel.current.start('R6', 'R6');
+    await panel.current.start('R5', 'R5');
+    await panel.current.start('R6', 'R6');
+    assert.equal(save.mock.callCount(), 2);
+    assert.equal(panel.current.jobs.R6.busy, true);
+    assert.equal(panel.current.jobs.R5, undefined);
+    panel.unmount();
+    assert.equal(save.mock.calls[0].arguments[1].aborted, true);
+    first.reject(Object.assign(new Error('late 429'), { rateLimit: { until: 5000 } }));
+    await pending;
+    assert.equal(onLimit.mock.callCount(), 0);
+  });
+
+  it('pauses live updates, retries the selected preview once, then recovers missed reports', async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const snapshots = [
+      { status: 'running', results: [] },
+      { status: 'done', results: [{ tool: 'strings', status: 'ok' }] },
+    ];
+    globalThis.fetch = async () => makeJsonResponse(snapshots.shift());
+    const job = createHookHarness(useSubmission, ['job']);
+    await env.flushMicrotasks();
+    const load = t.mock.fn(async (href) => {
+      if (now < 3000) throw Object.assign(new Error('429'), { rateLimit: { scope: 'reads', until: 3000 } });
+      return 'loaded ' + href;
+    });
+    const preview = createHookHarness(useArtifactPreview, ['/second', load, job.current.reportReadLimit]);
+    await env.flushMicrotasks();
+    assert.ok(env.eventSources[0].closed);
+    job.current.retry();
+    await env.advanceTimersByTime(POLL_INTERVAL_MS * 2);
+    assert.equal(load.mock.callCount(), 1);
+    assert.equal(snapshots.length, 1);
+    now = 3000;
+    job.current.retry();
+    await env.flushMicrotasks();
+    assert.equal(preview.current.data, 'loaded /second');
+    assert.equal(job.current.rateLimit, null);
+    assert.equal(snapshots.length, 1);
+    await env.advanceTimersByTime(POLL_INTERVAL_MS);
+    assert.equal(job.current.submission.results[0].tool, 'strings');
+    assert.equal(load.mock.callCount(), 2);
+    assert.equal(env.timers.size, 0);
+    preview.unmount();
+    job.unmount();
+  });
+
+  it('cannot retry an old preview after selecting another artifact', async (t) => {
+    const report = t.mock.fn(() => true);
+    const load = t.mock.fn(async (href) => {
+      if (href === '/old') throw Object.assign(new Error('429'), { rateLimit: { until: 1000 } });
+      return 'fresh';
+    });
+    const preview = createHookHarness(useArtifactPreview, ['/old', load, report]);
+    await env.flushMicrotasks();
+    const retryOld = report.mock.calls[0].arguments[1];
+    preview.rerender('/new', load, report);
+    await retryOld();
+    await env.flushMicrotasks();
+    assert.equal(load.mock.callCount(), 2);
+    assert.equal(preview.current.data, 'fresh');
+    preview.unmount();
   });
 
   it('shows the read cooldown and clears it when leaving and returning to a submission', async () => {
@@ -918,6 +1040,40 @@ describe('useSubmission hook lifecycle', () => {
       ['exif', 'strings', 'entropy'],
     );
 
+    harness.unmount();
+  });
+
+  it('treats HTTP 410 as terminal even without JSON or a working event stream', async () => {
+    globalThis.fetch = async () => ({ ok: false, status: 410 });
+    const harness = createHookHarness(useSubmission, ['gone']);
+    await env.flushMicrotasks();
+    assert.equal(harness.current.submission.status, 'expired');
+    assert.equal(harness.current.connectionMode, 'closed');
+    assert.equal(env.eventSources.length, 0);
+    assert.equal(env.timers.size, 0);
+    harness.unmount();
+  });
+
+  it('rejects malformed or mismatched reports and allows a fresh manual retry', async () => {
+    const responses = [
+      null,
+      { status: 'done', submission_id: 'wrong' },
+      { status: 'running', results: {} },
+      { status: 'done', submission_id: 'right' },
+    ];
+    globalThis.fetch = async () => makeJsonResponse(responses.shift());
+    const harness = createHookHarness(useSubmission, ['right']);
+    for (let i = 0; i < 3; i++) {
+      await env.flushMicrotasks();
+      assert.equal(harness.current.fetchState, 'error');
+      assert.equal(harness.current.submission, null);
+      assert.equal(env.eventSources.length, 0);
+      harness.current.retry();
+    }
+    await env.flushMicrotasks();
+    assert.equal(harness.current.fetchState, 'loaded');
+    assert.equal(harness.current.submission.submission_id, 'right');
+    assert.equal(harness.current.errorDetail, '');
     harness.unmount();
   });
 

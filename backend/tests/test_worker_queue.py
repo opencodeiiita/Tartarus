@@ -798,7 +798,7 @@ def test_enqueue_submission_job_id_valid_in_real_rq() -> None:
 
 
 def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
-    sub = _make_submission(tmp_path, submission_id="sub-api")
+    sub = _make_submission(tmp_path, submission_id="sub-api", encrypted_password="private")
     sub_repo = InMemorySubmissionRepo([sub])
     tool_repo = InMemoryToolResultRepo()
 
@@ -847,7 +847,25 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r3.json()["status"] == "done"
     assert r3.json()["progress"] == 100
 
-    # Past expires_at -> mapped to "expired" and hides results before TTL reaper deletes doc
+    # Shared links only expose content metadata, regardless of analysis status.
+    sub.status = "failed"
+    failed = client.get("/api/submissions/sub-api")
+    assert failed.json()["status"] == "failed"
+    assert failed.json()["progress"] == 50  # Same as the live snapshot.
+    metadata = {
+        "mime": sub.mime,
+        "size": sub.size,
+        "sha256": sub.sha256,
+    }
+    for response in (r1, r2, r3, failed):
+        body = response.json()
+        assert {key: body[key] for key in metadata} == metadata
+        assert {"filename", "encrypted_password", "options", "options_hash"}.isdisjoint(body)
+
+    # Hide file details and results both at expiry and after an explicit status change.
+    sub.status = "expired"
+    expired = client.get("/api/submissions/sub-api").json()
+    sub.status = "completed"
     sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     r4 = client.get("/api/submissions/sub-api")
     assert r4.status_code == 200
@@ -857,6 +875,18 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body4["completed_tools"] == 0
     assert body4["total_tools"] == 0
     assert body4["results"] == []
+    assert metadata.keys().isdisjoint(body4)
+    assert "filename" not in body4
+    assert expired == body4
+
+    class ExpiringRepo(InMemoryToolResultRepo):
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            return await tool_repo.list_for_submission(submission_id)
+
+    sub.expires_at = datetime.now(UTC) + timedelta(hours=1)
+    test_app.dependency_overrides[get_tool_result_repository] = ExpiringRepo
+    assert client.get("/api/submissions/sub-api").json() == expired
 
 
 def test_process_submission_runs_merged_file_size_analyzer_end_to_end(
